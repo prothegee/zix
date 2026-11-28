@@ -137,24 +137,24 @@ gRPC over HTTP/2. h2c cleartext by default, h2-over-TLS when `tls` is set.
 | tls_port | 0 | companion gRPC-over-TLS bind port for the dual listener (ADR-060) | one worker fleet serves h2c + TLS | set with tls to serve both from one server | 0 keeps single-listener behavior | | requires tls set, must differ from port |
 | logger | null | optional logger, lifecycle plus per-rpc | | attach for logging | | | |
 
-## TCP (`TcpServerConfig`)
+## TCP (`zix.Tcp.ServerConfig`)
 
 | field | default | controls | perf impact | how to tweak | if lower | if higher | knob consequence |
 | :- | :- | :- | :- | :- | :- | :- | :- |
 | io | required | std.Io backend | | | | | |
 | ip | required | bind address | | | | | |
-| port | required | bind port, non-zero | | | | | zero is rejected |
-| dispatch_model | required | concurrency model | picks the strategy | `.EPOLL`/`.URING` on Linux for scale | | | off Linux only `.ASYNC` runs |
+| port | required | bind port, non-zero | | | | | zero is rejected at init |
+| dispatch_model | required | concurrency model | picks the strategy | `.EPOLL`/`.URING` on Linux for scale | | | off Linux only `.ASYNC` runs, `.IOCP` and `.KQUEUE` are rejected |
 | kernel_backlog | 4096 | TCP listen backlog | kernel accept queue | raise under storms | dropped connections | more kernel memory | too low drops connections |
-| workers | 0 | accept thread count, 0 = cpu_count | parallelism | leave 0 (auto) | fewer cores | context-switching | ignored by `.ASYNC` |
-| worker_stack_size_bytes | 524288 | worker thread stack for the .EPOLL/.URING handler threads | per-thread RSS (demand-paged) | raise for deep handlers, lower to trim RSS | stack overflow in deep handlers | wasted RSS per worker | cost is low until the depth is used |
-| reuseport_cbpf | false | SO_ATTACH_REUSEPORT_CBPF steering (.EPOLL / .URING): a new connection goes to listener index = receiving CPU mod workers instead of the 4-tuple hash | connection placement (per SYN, zero hot-path cost) | enable on multi-core hosts so a connection is served on the core that received it | | | no-op when the kernel lacks the option (pre-4.5) |
-| max_recv_buf | 4096 | max payload bytes per frame, over-size closes the connection | per-conn memory and max frame | raise for larger frames | large frames close the connection | more memory per connection | too low closes valid large frames |
-| uring_send_buf_size | 65536 | per-connection send buffer for the .URING framed model (max_recv_buf covers recv) | per-conn memory under .URING | raise for larger frames, lower to shrink per-conn memory | more buffer growth on big frames | more memory per connection | no effect under other dispatch models |
+| workers | 0 | worker count for .EPOLL / .URING, 0 = cpu_count | parallelism | leave 0 (auto) | fewer cores | context-switching | ignored by `.ASYNC` |
+| worker_stack_size_bytes | 524288 | stack of each .EPOLL / .URING worker thread (accept loop or ring). A HandlerFn runs as an io task, not on this stack | per-thread RSS (demand-paged) | raise for a deep FrameFn on .URING, lower to trim RSS | stack overflow in a deep FrameFn | wasted RSS per worker | cost is low until the depth is used |
+| reuseport_cbpf | false | reserved, no dispatch model reads it | none | | | | kept so existing callers compile, setting it changes nothing |
+| max_recv_buf | 4096 | per-connection receive buffer of the .URING framed path, a frame larger than max_recv_buf - 4 closes the connection | per-conn memory under .URING | raise for larger frames on .URING | large frames close the connection | more memory per connection | echoHandler keeps its own 4096 cap, the blocking frame loop caps at 1 MiB |
+| uring_send_buf_size | 65536 | per-connection send buffer for the .URING framed model (max_recv_buf covers recv) | per-conn memory under .URING | raise for larger replies, lower to shrink per-conn memory | larger replies skip the buffer and write directly | more memory per connection | no effect under other dispatch models |
 | uring_max_conns_per_worker | 65536 | max concurrent connections one .URING worker tracks (fd-indexed slab) | per-worker slab, demand-paged | raise for very high concurrency, lower to shrink the slab | connections rejected past the cap | larger upfront slab (demand-paged) | only the .URING model |
-| recv_timeout_ms | 0 | socket receive timeout per connection (SO_RCVTIMEO), 0 = disabled | blocks recv past this | set to drop stalled peers | peers dropped sooner | slow peers tolerated longer | 0 waits indefinitely |
-| send_timeout_ms | 0 | socket send timeout per connection (SO_SNDTIMEO), 0 = disabled | blocks send past this | set to drop slow consumers | consumers dropped sooner | slow consumers tolerated longer | 0 waits indefinitely |
-| logger | null | optional logger, lifecycle plus per-connection close | | attach for logging | | | |
+| recv_timeout_ms | 0 | socket receive timeout per connection (SO_RCVTIMEO) under .ASYNC / .EPOLL, 0 = disabled | blocks recv past this | set to drop stalled peers | peers dropped sooner | slow peers tolerated longer | 0 waits indefinitely, the .URING ring does not apply it |
+| send_timeout_ms | 0 | socket send timeout per connection (SO_SNDTIMEO) under .ASYNC / .EPOLL, 0 = disabled | blocks send past this | set to drop slow consumers | consumers dropped sooner | slow consumers tolerated longer | 0 waits indefinitely, the .URING ring does not apply it |
+| logger | null | optional logger, lifecycle plus per-connection close under .ASYNC / .EPOLL | | attach for logging | | | |
 
 ## UDP (`UdpServerConfig`)
 
