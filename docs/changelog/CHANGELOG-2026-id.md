@@ -117,7 +117,7 @@ __**Update:**__
   client-nya.
 
 - `zix.utils.IgnoreSigpipe` mengabaikan SIGPIPE untuk seluruh proses. `run()` milik
-  `zix.Http1`, `zix.Http2`, `zix.Grpc`, `zix.Uds`, dan `zix.Tcp` memanggilnya.
+  `zix.Http1`, `zix.Http2`, `zix.Grpc`, `zix.Uds`, `zix.Tcp`, dan `zix.Fix` memanggilnya.
 
     ---
 
@@ -289,6 +289,40 @@ __**Update:**__
 
     ---
 
+- **`zix.Fix`** (server):
+    - Di-port ke `src/zix/tcp/fix/` untuk Zig 0.17, di `.ASYNC`, `.EPOLL`, dan `.URING`.
+    - Breaking: error mengikuti `ZixFix_<Module>_<Condition>`. `error.ZixPortNotConfigured`
+      sekarang `ZixFix_Server_PortNotConfigured`, `error.ZixDispatchModelUnsupported`
+      sekarang `ZixFix_Server_DispatchModelUnsupported`, `error.ZixFixListenFailed`
+      sekarang `ZixFix_Server_ListenFailed`, dan `error.ZixFixWorkerSetupFailed` sekarang
+      `ZixFix_Server_SetupFailed`.
+    - Breaking: `res.sendMessage` mengembalikan `ZixFix_Response_MessageTooLarge` atau
+      `ZixFix_Response_BrokenPipe` (dulu `error.ZixFixMessageTooLarge` atau
+      `error.BrokenPipe`). `parseFields` mengembalikan `ZixFix_Parser_BadTag` atau
+      `ZixFix_Parser_TooManyFields`, `buildMessage` mengembalikan
+      `ZixFix_Builder_MessageTooLarge` (dulu `error.NoSpaceLeft`), dan `serveConn`
+      mengembalikan `ZixFix_Serve_MessageTooLarge` (dulu `error.ZixMessageTooLarge`).
+    - Breaking: `zix.Fix.Client` dan `zix.Fix.ClientConfig` dihapus, client pindah ke
+      `zix.Client.Fix` (belum di-port).
+    - `.URING` tanpa fallback: ring yang tidak bisa dibuat menggagalkan `run()` dengan
+      `ZixFix_Server_SetupFailed` (dulu fallback ke `.EPOLL`).
+    - `.URING` mengirim heartbeat idle (TestRequest, lalu Logout) lewat timer ring per
+      worker. Dulu tidak dijalankan di ring.
+    - `.EPOLL` dan `.URING` mem-bind semua listener worker sebelum worker mana pun mulai,
+      sehingga kegagalan bind kembali dari `run()`. Worker di-pin per CPU dan
+      `reuseport_cbpf` memasang CPU steering.
+    - `serveConn` membaca satu fill ter-buffer setiap kali (dulu satu `takeByte` per byte).
+    - `.ASYNC` mencatat accept yang gagal di WARN dan tetap menerima koneksi, hanya listener
+      yang di-cancel atau ditutup yang mengakhiri `run()` (dulu: setiap error accept selain
+      `ConnectionAborted` mengakhirinya). Sesi yang masih terbuka di-cancel saat `run()`
+      kembali.
+    - Contoh: `examples/fix_server.zig` (9048) dan `examples/fix_server_trading.zig` (9053),
+      di-build dengan `zig build zix-example-fix`. Contoh trading menulis `orders.jsonl` di
+      semua target (dulu dilewati di Windows).
+    - Docs: `docs/hld-fix-*.md`, `docs/lld-fix-*.md`, dan bagian FIX di README.
+
+    ---
+
 - **`zix.Uds`** (server):
     - Di-port ke `src/zix/uds/` untuk Zig 0.17.
     - Breaking: `zix.Uds.Server` adalah struct biasa. `init(handler, config)`
@@ -420,6 +454,9 @@ __**Fix:**__
   `BufferFull`, `UnexpectedEOF`, dan `FieldNumberTooLarge`.
 
 - `grpc-timeout` panic pada nilai di luar jangkauan (`99999999H`). Sekarang `Overflow`.
+
+- Logon `zix.Fix`: SenderCompID yang lebih dari 64 byte ditulis melewati buffer sesi.
+  Logon itu sekarang ditolak dan koneksi ditutup.
 
 <br>
 
