@@ -51,6 +51,17 @@ test {
     _ = @import("multiplexers/slab.zig");
     _ = @import("multiplexers/tls_conn/conn_table.zig");
     _ = @import("shared/dispatch.zig");
+    _ = @import("tcp/Config.zig");
+    _ = @import("tcp/ConnArgs.zig");
+    _ = @import("tcp/RespSink.zig");
+    _ = @import("tcp/Server.zig");
+    _ = @import("tcp/Tcp.zig");
+    _ = @import("tcp/args.zig");
+    _ = @import("tcp/connection.zig");
+    _ = @import("tcp/dispatch/async.zig");
+    _ = @import("tcp/frame.zig");
+    _ = @import("tcp/handler.zig");
+    _ = @import("tcp/log.zig");
     _ = @import("tcp/http1/BodyInfo.zig");
     _ = @import("tcp/http1/ChunkedFrame.zig");
     _ = @import("tcp/http1/ChunkedRead.zig");
@@ -81,6 +92,9 @@ test {
     _ = @import("tcp/http1/date.zig");
     _ = @import("tcp/http1/dispatch/async.zig");
     if (builtin.target.os.tag == .linux) {
+        _ = @import("tcp/dispatch/UringWorker.zig");
+        _ = @import("tcp/dispatch/epoll.zig");
+        _ = @import("tcp/dispatch/uring.zig");
         _ = @import("tcp/http1/dispatch/epoll.zig");
         _ = @import("tcp/http1/dispatch/uring.zig");
         _ = @import("multiplexers/tls_conn.zig");
