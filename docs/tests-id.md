@@ -33,11 +33,24 @@ Sumber: `src/lib.zig`. Setiap modul diuji melalui `std.testing.refAllDecls`, yan
 
 ### zix.Tcp (raw)
 
+Sejak 0.6.x pengujian ini ada di setiap berkas sumber di bawah `src/zix/tcp/` dan dijalankan lewat `src/zix/test.zig` (`zig build zix-unit_edge-test`). Pengujian ini juga mencakup isi berkas TCP integration, behaviour, dan edge yang lama. Pengujian client menyusul bersama `zix.Client.Tcp`.
+
 | Modul | Cakupan |
 | :- | :- |
-| `tcp/config.zig` | `refAllDecls` + perilaku: default `TcpServerConfig` (kernel_backlog=4096, max_recv_buf=4096, workers=0) dengan dispatch_model wajib (disetel eksplisit), nilai backing `DispatchModel` gapless dengan hanya tiga model yang dirawat, nama POOL / MIXED yang dilepas tidak lagi resolve, default `TcpClientConfig` (max_recv_buf=4096) |
-| `tcp/server.zig` | `refAllDecls` + perilaku: port nol menghasilkan `error.ZixPortNotConfigured`, konfigurasi valid berhasil dan deinit aman, konfigurasi EPOLL valid berhasil dan deinit aman |
-| `tcp/client.zig` | `refAllDecls` |
+| `tcp/Config.zig` | setiap default (kernel_backlog 4096, workers 0, worker_stack_size_bytes 512 KiB, reuseport_cbpf false, max_recv_buf 4096, uring_send_buf_size 64 KiB, uring_max_conns_per_worker 65536, timeout 0, logger null), override eksplisit, port nol tetap disimpan record, nilai maksimum u31 dan u32 |
+| `tcp/args.zig` | parsePort (valid, di atas maksimum u16, malformed, kosong), override `--ip` dan `--port`, nilai salah atau hilang mempertahankan config, flag tidak dikenal dilewati, flag berulang memakai nilai terakhir, nama program dilewati, args kosong |
+| `tcp/frame.zig` | `FRAME_LEN_PREFIX` dan `FRAME_MAX_PAYLOAD`, readFrame (satu frame, frame berurutan, panjang nol adalah Empty, di atas buffer adalah TooLarge, sama dengan buffer, prefix dan payload terpotong adalah Closed), writeFrame (prefix dan payload, payload kosong, tanpa ruang adalah WriteFailed, di atas maksimum u32 adalah TooLarge), writeAllDirectFD (semua byte, kosong no-op, fd buruk adalah BrokenPipe), frameRespond (prefix dan payload, fd buruk, di atas maksimum u32), writeAllFD dengan dan tanpa sink, sink gagal adalah BrokenPipe |
+| `tcp/RespSink.zig` | mulai kosong, append men-stage, isi pas tidak flush, flush sebelum overflow, append oversize flush lalu write langsung, flush coalesced, flush kosong no-op, failed pada fd buruk, buf panjang nol write langsung |
+| `tcp/handler.zig` | echoHandler cocok dengan HandlerFn, ukuran buffer, memantulkan satu frame, frame berurutan, payload tepat di batas 4096, menutup di atas batas, menutup pada frame kosong, kembali saat peer menutup lebih dulu, kembali pada prefix terpotong |
+| `tcp/log.zig` | logSystem menulis ke logger yang terpasang, fallback ke std.log |
+| `tcp/ConnArgs.zig` | callback dan logger default null, menyimpan handler, menyimpan frame callback, menyimpan handle stream |
+| `tcp/connection.zig` | msToTimeval pemisahan dan batas, elapsedMs kecil dan 0 untuk start di masa depan, applyConnTimeout no-op, SO_RCVTIMEO, SO_SNDTIMEO, recv saja (Linux), getPeerAddr pada fd buruk dan loopback, dispatchConn menjalankan handler, merutekan frame ke frame_fn, memilih frame_fn saat keduanya terisi, frame loop menutup pada frame kosong, tanpa callback menutup stream, koneksi yang ditutup dicatat |
+| `tcp/dispatch/async.zig` | connArgs menyalin callback dan logger, run ResolveFailed dan ListenFailed, frame dipantulkan lewat handler, frame dilayani lewat frame_fn (loopback, lalu cancel) |
+| `tcp/dispatch/epoll.zig` (Linux) | workerCount, setNonBlock pada fd buruk, failSetup, run ResolveFailed dan ListenFailed, workerMain memantulkan lewat handler, melayani frame lewat frame_fn, melayani koneksi satu per satu, kembali saat stop diisi |
+| `tcp/dispatch/UringWorker.zig` (Linux) | round trip user_data (setiap field, fd negatif, gen maksimum u24), batas frameFits, dispatch (satu frame utuh, balasan coalesced, frame parsial dipertahankan, prefix parsial menunggu, panjang nol menutup, di atas buf menutup, frame sebelum frame buruk tetap dilayani, sink dikosongkan, balasan oversize gagal menutup), init dan deinit, service lewat listener loopback (dilewati tanpa io_uring) |
+| `tcp/dispatch/uring.zig` (Linux) | workerCount, failSetup, run ResolveFailed dan ListenFailed, workerMain melayani satu frame lalu berhenti (dilewati tanpa io_uring) |
+| `tcp/Server.zig` | PortNotConfigured pada init dan initFramed, config disimpan, init hanya mengisi handler, initFramed hanya mengisi frame callback, override port initArgs dan override ke 0, override ip initFramedArgs, deinit aman, gateDispatchModel (ASYNC, EPOLL dan URING di Linux, IOCP dan KQUEUE ditolak), run dengan KQUEUE adalah DispatchModelUnsupported, ResolveFailed di setiap model dan bentuk, ListenFailed, roundtrip echo dan framed di ASYNC, tabel translasi error |
+| `tcp/Tcp.zig` | nama yang di-export, identitas ServerConfig dan DispatchModel, bentuk HandlerFn dan FrameFn, identitas echoHandler dan frameRespond, tanpa re-export Http, port nol ditolak lewat namespace |
 
 ### zix.Http1
 
@@ -293,15 +306,7 @@ Sumber: `tests/integration/`. Setiap berkas adalah executable pengujian mandiri 
 
 ### tests/integration/tcp/
 
-#### `config_test.zig`
-
-| Pengujian | Yang diverifikasi |
-| :- | :- |
-| `TcpServer.init` konfigurasi valid | init dengan ip dan port nyata berhasil, deinit aman |
-| `TcpServer.init` dispatch model EPOLL | init dengan dispatch model `.EPOLL` berhasil, deinit aman |
-| `TcpServer.init` port nol | menghasilkan `error.ZixPortNotConfigured` |
-| Pemeriksaan tipe `HandlerFn` | `zix.Tcp.echoHandler` memenuhi `zix.Tcp.HandlerFn` |
-| `TcpClient.connect` port nol | menghasilkan `error.ZixPortNotConfigured` sebelum pemanggilan socket apa pun |
+Tidak di-wire di 0.6.x. Kasus TCP ini sekarang ada di dalam berkas, lihat [Unit Tests: zix.Tcp (raw)](#zixtcp-raw).
 
 ### tests/integration/http1/
 
@@ -498,19 +503,7 @@ Kontrak platform `DispatchModel` lintas-engine (ADR-065), dipastikan sekali untu
 
 ### tests/behaviour/tcp/
 
-#### `config_test.zig`
-
-| Pengujian | Yang diverifikasi |
-| :- | :- |
-| Default dispatch_model `TcpServerConfig` | `.ASYNC` (nilai nol) |
-| Default kernel_backlog `TcpServerConfig` | 4096 |
-| Default max_recv_buf `TcpServerConfig` | 4096 |
-| Default workers `TcpServerConfig` | 0 (otomatis) |
-| Default max_recv_buf `TcpClientConfig` | 4096 |
-| Header panjang frame TCP | u32 big-endian 4-byte di-encode dan di-decode dengan benar |
-| Payload panjang nol frame TCP | di-encode sebagai empat byte nol |
-| Ukuran header frame TCP | selalu tepat 4 byte |
-| `DispatchModel.ASYNC` adalah nilai nol | `@intFromEnum(.ASYNC) == 0` |
+Tidak di-wire di 0.6.x. Kasus TCP ini sekarang ada di dalam berkas, lihat [Unit Tests: zix.Tcp (raw)](#zixtcp-raw).
 
 ### tests/behaviour/http1/
 
@@ -688,14 +681,7 @@ Sumber: `tests/edge/`. Setiap berkas memverifikasi kondisi batas dan jalur error
 
 ### tests/edge/tcp/
 
-#### `config_test.zig`
-
-| Pengujian | Yang diverifikasi |
-| :- | :- |
-| `TcpServer.init` port nol | menghasilkan `error.ZixPortNotConfigured` |
-| Nilai backing `DispatchModel` stabil | ASYNC=0, EPOLL=1, URING=2 |
-| Nama `DispatchModel` yang dilepas hilang | `stringToEnum` mengembalikan null untuk POOL dan MIXED |
-| Panjang frame TCP maksimum u32 | `maxInt(u32)` di-encode dan di-decode dengan benar melalui big-endian |
+Tidak di-wire di 0.6.x. Kasus TCP ini sekarang ada di dalam berkas, lihat [Unit Tests: zix.Tcp (raw)](#zixtcp-raw).
 
 ### tests/edge/websocket/
 
