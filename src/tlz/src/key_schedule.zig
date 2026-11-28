@@ -43,6 +43,9 @@ const LABEL_PREFIX = "tls13 ";
 // --------------------------------------------------------- //
 // Public:
 
+/// The running handshake transcript hash (RFC 8446 4.4.1).
+pub const Transcript = @import("key_schedule/Transcript.zig");
+
 pub const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256;
 pub const Sha256 = std.crypto.hash.sha2.Sha256;
 
