@@ -111,7 +111,7 @@
 | [`docs/lld-tcp-en.md`](docs/lld-tcp-en.md) | TCP: internal data structures and algorithms |
 | [`docs/lld-udp-en.md`](docs/lld-udp-en.md) | UDP: internal data structures and algorithms |
 | [`docs/lld-uds-en.md`](docs/lld-uds-en.md) | UDS: internal server/client structure and frame handling |
-| [`docs/lld-fix-en.md`](docs/lld-fix-en.md) | FIX: internal data structures and serveConn algorithm |
+| [`docs/lld-fix-en.md`](docs/lld-fix-en.md) | FIX: internal data structures, session loop, and ring worker |
 | [`docs/lld-channel-en.md`](docs/lld-channel-en.md) | Channel: ring buffer internals, locking, send/recv algorithms |
 | [`docs/lld-logger-en.md`](docs/lld-logger-en.md) | Logger: internal write buffer, spinlock, rotation algorithm |
 | [`src/tlz/docs/lld-en.md`](src/tlz/docs/lld-en.md) | TLS (tlz): wire / handshake / key-schedule / record internals, tlz.Context validate, zix serve paths |
@@ -395,9 +395,7 @@ terminator or sidecar required.
 
 __*10. FIX 4.x:*__
 
-> TBD: not ported to zix 0.6.x yet. This section still describes zix 0.5.x.
-
-FixContext, a MsgType struct (47 constants), session-oriented routing, trading examples.
+`zix.Fix.Context`, a MsgType namespace (44 constants), session-oriented routing, a trading example.
 
 > Domain-specific financial messaging as a citizen of the engine, not bolted onto raw
 TCP.
@@ -1737,11 +1735,11 @@ var server = try zix.Tcp.Server.initArgs(myHandler, .{
 
 ### FIX 4.x
 
-> TBD: not ported to zix 0.6.x yet. This section still describes zix 0.5.x.
+> TBD: the FIX client (`zix.Client.Fix`) is not ported to zix 0.6.x yet. The server below is.
 
-`zix.Fix` is a FIX 4.x session layer server and client. SOH-delimited (0x01) framing. Session handling (Logon/Logout/Heartbeat) is built in. Application messages are dispatched to a comptime router or echoed when no routes are registered.
+`zix.Fix` is a FIX 4.x session layer server. SOH-delimited (0x01) framing. The engine answers Logon, Logout, Heartbeat, and TestRequest itself. Application messages go to one optional handler, usually a comptime router, or are echoed when there is no handler. `io` is a config field, so `run()` takes no argument.
 
-Echo mode (no routing):
+Echo mode (no handler):
 
 ```zig
 const std = @import("std");
@@ -1749,14 +1747,15 @@ const zix = @import("zix");
 
 pub fn main(process: std.process.Init) !void {
     var server = try zix.Fix.Server.init(null, .{
-        .io                   = process.io,
-        .ip                   = "127.0.0.1",
-        .port                 = 9500,
-        .comp_id              = "SERVER",
-        .dispatch_model       = .ASYNC,
+        .io = process.io,
+        .ip = "127.0.0.1",
+        .port = 9048,
+        .comp_id = "ZIX",
+        .dispatch_model = .ASYNC,
         .heartbeat_timeout_ms = 30_000, // 0 = disabled (default)
     });
     defer server.deinit();
+
     try server.run();
 }
 ```
@@ -1764,55 +1763,50 @@ pub fn main(process: std.process.Init) !void {
 Router mode (application message dispatch):
 
 ```zig
-fn handleNewOrder(req: *zix.Fix.Request, res: *zix.Fix.Response, ctx: *zix.Fix.Context) !void {
+fn handleNewOrder(
+    req: *zix.Fix.Request,
+    res: *zix.Fix.Response,
+    ctx: *zix.Fix.Context,
+) anyerror!void {
     if (ctx.isExpired()) return;
+
     const symbol = req.getField(.Symbol) orelse return;
-    res.sendMessage(zix.Fix.MsgType.ExecutionReport, &[_]zix.Fix.BuildField{
-        .{ .tag = .Symbol, .value = symbol },
-        .{ .tag = .OrdStatus, .value = "0" },
+
+    try res.sendMessage(zix.Fix.MsgType.ExecutionReport, &[_]zix.Fix.BuildField{
+        .{
+            .tag = .Symbol,
+            .value = symbol,
+        },
+        .{
+            .tag = .OrdStatus,
+            .value = "0",
+        },
     });
 }
 
-const router = zix.Fix.Router(&[_]zix.Fix.Route{
-    .{ .msg_type = zix.Fix.MsgType.NewOrderSingle, .handler = handleNewOrder, .timeout_ms = 500 },
-});
-
-var server = try zix.Fix.Server.init(
-    router.dispatch,
+const Routes = zix.Fix.Router(&[_]zix.Fix.Route{
     .{
-        .io             = process.io,
-        .ip             = "0.0.0.0",
-        .port           = 9500,
-        .comp_id        = "BROKER",
-        .dispatch_model = .ASYNC,
-        .handler_timeout_ms    = 200,
-        .conn_timeout_ms       = 60_000,
+        .msg_type = zix.Fix.MsgType.NewOrderSingle,
+        .handler = handleNewOrder,
+        .timeout_ms = 500,
     },
-);
-```
-
-`FixClient`:
-
-```zig
-var client = try zix.Fix.Client.connect(.{
-    .ip             = "127.0.0.1",
-    .port           = 9500,
-    .comp_id        = "CLIENT",
-    .target_comp_id = "SERVER",
-}, io);
-defer client.deinit(io);
-
-try client.logon(io, 30);
-try client.sendMessage(io, zix.Fix.MsgType.NewOrderSingle, &[_]zix.Fix.BuildField{
-    .{ .tag = .ClOrdID,  .value = "order-001" },
-    .{ .tag = .Symbol,   .value = "AAPL" },
-    .{ .tag = .Side,     .value = "1" },
-    .{ .tag = .OrderQty, .value = "100" },
 });
-const msg = try client.recvMessage(io);
-_ = msg;
-try client.logout(io);
+
+var server = try zix.Fix.Server.init(Routes.dispatch, .{
+    .io = process.io,
+    .ip = "0.0.0.0",
+    .port = 9053,
+    .comp_id = "BROKER",
+    .dispatch_model = .ASYNC,
+    .handler_timeout_ms = 200,
+    .conn_timeout_ms = 60_000,
+});
+defer server.deinit();
+
+try server.run();
 ```
+
+**Client:** the FIX client moves to `zix.Client.Fix` and is not ported yet.
 
 **Session messages handled automatically:**
 
@@ -1822,21 +1816,18 @@ try client.logout(io);
 | `5` (Logout) | Reply with Logout, then close |
 | `0` (Heartbeat) | Reply with Heartbeat |
 | `1` (TestRequest) | Reply with Heartbeat |
-| any other (routes non-empty) | Dispatch to matching route handler |
-| any other (routes empty) | Echo unchanged |
+| any other, handler set, after Logon | Run the handler |
+| any other, no handler or before Logon | Echo the body back |
 
-**`zix.Fix.MsgType`**: namespace struct of 47 compile-time string constants for FIX MsgType values (FIX 4.0-4.4). Use named constants instead of raw strings: `MsgType.NewOrderSingle` (`"D"`), `MsgType.ExecutionReport` (`"8"`), `MsgType.Logon` (`"A"`), etc.
+**`zix.Fix.MsgType`**: namespace of 44 compile-time string constants for FIX MsgType values (FIX 4.0-4.4). Use named constants instead of raw strings: `MsgType.NewOrderSingle` (`"D"`), `MsgType.ExecutionReport` (`"8"`), `MsgType.Logon` (`"A"`), etc.
 
-**Dispatch models:** `.ASYNC` (suited to long-lived FIX sessions and the only portable model), `.EPOLL`, `.URING` (both Linux-only: shared-nothing per-core workers). Off Linux, `run()` returns `error.ZixDispatchModelUnsupported`: pick `.ASYNC` there.
+**Dispatch models:** `.ASYNC` (every platform), `.EPOLL`, `.URING` (both Linux-only: shared-nothing workers pinned per core, `.URING` runs the session and the heartbeat timer on the ring). Off Linux, `run()` returns `ZixFix_Server_DispatchModelUnsupported`: pick `.ASYNC` there.
 
 **When to use:** use `zix.Fix` to integrate with financial counterparties over FIX 4.x: order entry, execution reports, market-data sessions. Session mechanics (Logon/Logout/Heartbeat/TestRequest, sequence handling) are built in, so only application-message handlers are written. Use echo mode for a conformance harness and router mode for real trading logic. For any non-financial protocol use `zix.Tcp` instead.
 
 **Examples:**
 - [examples/fix_server.zig](examples/fix_server.zig)
 - [examples/fix_server_trading.zig](examples/fix_server_trading.zig)
-- [examples/fix_client.zig](examples/fix_client.zig)
-- [examples/fix_client_raw.zig](examples/fix_client_raw.zig)
-- [examples/fix_client_trading.zig](examples/fix_client_trading.zig)
 
 [`docs/hld-fix-en.md`](docs/hld-fix-en.md) for details.
 
