@@ -1,40 +1,57 @@
 # HLD: zix.Tcp (raw stream)
 
-Server dan client raw TCP stream. Byte-stream generik melalui IP dengan framing yang didefinisikan oleh pengguna. Handler per-connection berjalan di bawah ASYNC (portabel) dan EPOLL (khusus Linux). Jalur callback per-frame terpisah (`initFramed`) menambah ring io_uring `.URING` native (ADR-037). Untuk handler per-connection, `.URING` melipat ke `.EPOLL` (ADR-038).
+Server raw TCP stream. Byte-stream generik melalui IP, dengan format frame length-prefixed untuk handler bawaan dan jalur framed. Server dibangun dalam salah satu dari dua bentuk: `HandlerFn` per-connection yang memiliki stream, atau `FrameFn` per-frame yang dipanggil engine sekali per frame. Bentuk `FrameFn` adalah satu-satunya yang berjalan native di ring io_uring (`.URING`).
+
+Client TCP tidak lagi bagian dari `zix.Tcp`. Client pindah ke `zix.Client.Tcp`, yang belum di-port.
 
 ---
 
 ## Status
 
-Sudah diimplementasi. Lihat ADR-022 untuk dasar keputusan desain.
+Server sudah diimplementasi. Client belum di-port (`zix.Client.Tcp`). Lihat ADR-022 untuk dasar keputusan desain awal.
 
 ---
 
 ## Tujuan
 
 - Eksplisit daripada implisit: pola config dan dispatch model yang sama seperti `zix.Http1`.
-- Pengguna memiliki handler: `HandlerFn = *const fn(stream, io) void`, dibakukan ke dalam tipe server pada `init` (ADR-038), identik bentuknya dengan `zix.Uds.HandlerFn`.
-- Framing dengan length-prefix sudah terintegrasi di echo handler default dan API client (big-endian, network byte order).
-- Dispatch model ASYNC dan EPOLL untuk handler per-connection: semantik sama seperti HTTP. EPOLL khusus Linux dan `run()` menolaknya di luar Linux dengan `error.ZixDispatchModelUnsupported` (ADR-065). Callback per-frame `FrameFn` (`initFramed`) menambah jalur ring `.URING` native (ADR-037, ADR-038).
-- `initArgs()` pada server maupun client agar `--ip` dan `--port` dapat diganti saat runtime tanpa perlu build ulang.
-- Tidak ada dependensi lintas protokol: `src/tcp/server.zig`, `src/tcp/client.zig`, `src/tcp/config.zig` tidak mengimpor dari `src/tcp/http/`.
+- Pemanggil memiliki handler: `HandlerFn = *const fn (stream: std.Io.net.Stream, io: std.Io) void`, bentuknya sama dengan `zix.Uds.HandlerFn`.
+- Satu format frame, dipakai bersama oleh `echoHandler`, frame loop blocking, dan ring worker (`frame.zig`).
+- `.ASYNC` di semua platform, `.EPOLL` dan `.URING` di Linux. `run()` menolak model yang tidak bisa dijalankan target dengan `ZixTcp_Server_DispatchModelUnsupported`, sebelum ada yang di-bind.
+- `initArgs` dan `initFramedArgs` mengganti `--ip` dan `--port` saat runtime, tanpa build ulang.
+- Tidak ada dependensi lintas protokol: berkas di `src/zix/tcp/` tidak mengimpor `http1/` atau `http2/`.
 
 ---
 
 ## Struktur Berkas
 
 ```
-src/tcp/
-    config.zig    // TcpServerConfig, TcpClientConfig, DispatchModel
-    server.zig    // Server (comptime factory), HandlerFn, FrameFn, echoHandler, ConnQueue
-    client.zig    // TcpClient
-    Tcp.zig       // namespace aggregator (juga me-re-export Http)
+src/zix/tcp
+|
+|___/dispatch
+|   |___UringWorker.zig      (satu ring io_uring: accept, recv, parse frame, send)
+|   |___async.zig            (.ASYNC: satu accept loop, satu io task per koneksi)
+|   |___epoll.zig            (.EPOLL: worker epoll shared-nothing)
+|   |___uring.zig            (.URING framed: bind, spawn, dan join ring worker)
+|
+|___/http1                   (zix.Http1, engine terpisah)
+|___/http2                   (zix.Http2 dan zix.Grpc, engine terpisah)
+|___Config.zig               (config server, di-export sebagai ServerConfig)
+|___ConnArgs.zig             (yang dibutuhkan satu koneksi yang diterima)
+|___RespSink.zig             (buffer balasan coalescing untuk jalur ring)
+|___Server.zig               (Server: varian init, gate model, run)
+|___Tcp.zig                  (namespace: zix.Tcp)
+|___args.zig                 (override --ip dan --port)
+|___connection.zig           (melayani satu koneksi, timeout socket, nama peer)
+|___frame.zig                (format frame, FrameFn, frameRespond)
+|___handler.zig              (HandlerFn, echoHandler)
+|___log.zig                  (baris lifecycle ke logger atau std.log)
 ```
 
-Export dari `src/lib.zig`:
+Export dari `src/zix/lib.zig`:
+
 ```zig
 pub const Tcp = @import("tcp/Tcp.zig");
-// zix.Tcp.Server, zix.Tcp.Client, zix.Tcp.Http.*, ...
 ```
 
 ---
@@ -43,106 +60,138 @@ pub const Tcp = @import("tcp/Tcp.zig");
 
 | Simbol | Tipe | Deskripsi |
 | :- | :- | :- |
-| `zix.Tcp.Server` | namespace | `init(handler, config)` / `initArgs(handler, config, args)` (per-connection), `initFramed(frame_fn, config)` / `initFramedArgs(frame_fn, config, args)` (per-frame ring), masing-masing mengembalikan server dengan `run()` / `deinit()` |
-| `zix.Tcp.Client` | struct | `connect(config, io)` / `connectArgs(config, io, args)` / `sendMsg(io, msg)` / `recvMsg(io, buf)` / `deinit(io)` |
-| `zix.Tcp.ServerConfig` | struct | `io`, `ip`, `port`, `dispatch_model` (.ASYNC), `kernel_backlog` (4096), `max_recv_buf` (4096), `workers` (0), `worker_stack_size_bytes` (512 KiB), `reuseport_cbpf` (false), `uring_send_buf_size` (64 KiB), `uring_max_conns_per_worker` (65536), `recv_timeout_ms` (0), `send_timeout_ms` (0), `logger` (null) |
-| `zix.Tcp.ClientConfig` | struct | `ip`, `port`, `max_recv_buf` (4096) |
-| `zix.Tcp.DispatchModel` | enum(u8) | `ASYNC=0`, `EPOLL=1`, `URING=2`. Handler per-connection: ASYNC dan EPOLL native, URING melipat ke EPOLL. Jalur framed: URING native. |
-| `zix.Tcp.HandlerFn` | tipe | `*const fn(stream: std.Io.net.Stream, io: std.Io) void` (per-connection, memiliki stream) |
-| `zix.Tcp.FrameFn` | tipe | `*const fn(payload: []const u8, fd: std.posix.fd_t) void` (per-frame, engine memiliki koneksi, tidak pernah blocking, berjalan di ring `.URING`) |
-| `zix.Tcp.echoHandler` | fn | Echo handler default: membaca frame length-prefixed dan memantulkan setiap frame kembali. Dilewatkan secara eksplisit ke `init` |
+| `zix.Tcp.Server` | struct | `init(handler, config)`, `initArgs(handler, config, args)`, `initFramed(frame_fn, config)`, `initFramedArgs(frame_fn, config, args)`, lalu `run()` dan `deinit()`. Field: `config`, `handler`, `frame_fn` |
+| `zix.Tcp.ServerConfig` | struct | `io`, `ip`, `port`, `dispatch_model` (wajib), `kernel_backlog` (4096), `workers` (0), `worker_stack_size_bytes` (512 KiB), `reuseport_cbpf` (false, reserved), `max_recv_buf` (4096), `uring_send_buf_size` (64 KiB), `uring_max_conns_per_worker` (65536), `recv_timeout_ms` (0), `send_timeout_ms` (0), `logger` (null) |
+| `zix.Tcp.DispatchModel` | enum(u8) | Enum model bersama: `ASYNC=0`, `EPOLL=1`, `URING=2`, `IOCP=3`, `KQUEUE=4`. TCP menjalankan `ASYNC`, `EPOLL`, dan `URING` |
+| `zix.Tcp.HandlerFn` | tipe | `*const fn (stream: std.Io.net.Stream, io: std.Io) void` (per-connection, memiliki dan menutup stream) |
+| `zix.Tcp.FrameFn` | tipe | `*const fn (payload: []const u8, fd: std.posix.fd_t) void` (per-frame, tidak pernah memiliki koneksi) |
+| `zix.Tcp.frameRespond` | fn | `fn (fd: std.posix.fd_t, payload: []const u8) Error!void`: mengirim satu balasan length-prefixed dari `FrameFn` |
+| `zix.Tcp.echoHandler` | fn | `HandlerFn` bawaan: membaca frame length-prefixed dan memantulkan setiap frame kembali. Dilewatkan secara eksplisit ke `init` |
+
+Dihapus dari surface lama:
+
+| Simbol lama | Sekarang |
+| :- | :- |
+| `zix.Tcp.Client`, `zix.Tcp.ClientConfig` | `zix.Client.Tcp`, `zix.Client.Tcp.Config` (belum di-port) |
+| `zix.Tcp.Http` | dihapus, dulu menunjuk ke engine HTTP lama |
 
 ---
 
 ## Constructor
 
-`zix.Tcp.Server` adalah namespace tanpa field dengan empat constructor: dua model handler, masing-masing dengan varian polos dan varian CLI-arg.
+`zix.Tcp.Server` adalah struct biasa dengan empat constructor: dua bentuk callback, masing-masing dengan varian polos dan varian CLI-arg.
 
-| Constructor | Model handler | Tambahan |
+| Constructor | Bentuk callback | Tambahan |
 | :- | :- | :- |
-| `init(handler, config)` | `HandlerFn` per-connection (memiliki stream, blocking) | default, dipakai contoh |
-| `initArgs(handler, config, args)` | `HandlerFn` per-connection | mem-parsing `--ip` / `--port` dari `args`, menimpa `config.ip` / `config.port` saat runtime |
-| `initFramed(frame_fn, config)` | `FrameFn` per-frame (engine memiliki koneksi, tidak pernah blocking) | satu-satunya jalur yang berjalan native di ring `.URING` |
-| `initFramedArgs(frame_fn, config, args)` | `FrameFn` per-frame | mem-parsing `--ip` / `--port` dari `args` |
+| `init(handler, config)` | `HandlerFn` per-connection (memiliki stream, boleh blocking) | mengisi `handler` |
+| `initArgs(handler, config, args)` | `HandlerFn` per-connection | menerapkan `--ip` dan `--port` dari `args` lebih dulu |
+| `initFramed(frame_fn, config)` | `FrameFn` per-frame (tidak pernah memiliki koneksi) | mengisi `frame_fn`, satu-satunya bentuk yang berjalan di ring `.URING` |
+| `initFramedArgs(frame_fn, config, args)` | `FrameFn` per-frame | menerapkan `--ip` dan `--port` dari `args` lebih dulu |
 
-- Handler atau callback dibakukan ke dalam tipe server pada `init` (comptime), dan `io` adalah field config, sehingga `run()` tidak menerima argumen (ADR-038, ADR-039).
-- `initFramed` adalah kontrak yang benar-benar berbeda, bukan wrapper kenyamanan. `HandlerFn` per-connection memiliki socket dan blocking pada read sinkron, yang tidak bisa digerakkan loop completion single-threaded, jadi jalur ring memerlukan `FrameFn` per-frame yang non-blocking. Untuk handler per-connection, `.URING` melipat ke `.EPOLL`.
-- `initArgs` / `initFramedArgs` hanya menambah parsing `--ip` / `--port`, sehingga satu binary yang sudah di-build bisa bind ke address atau port berbeda tanpa rebuild. Contoh memakai `init` / `initFramed` polos. Pakai varian `Args` saat kamu ingin override runtime.
-- `zix.Udp` punya split `init` / `initArgs` yang sama. Enam engine server (`zix.Http1`, `zix.Http2`, `zix.Http3`, `zix.Webrtc`, `zix.Grpc`, `zix.Fix`) hanya punya `init`.
+- Setiap constructor mengisi tepat satu dari `handler` dan `frame_fn`. Callback adalah field runtime, parameter `comptime` dipertahankan agar call site yang sudah ada tidak berubah.
+- Setiap constructor mengembalikan `ZixTcp_Server_PortNotConfigured` saat port akhirnya 0. Tidak ada socket yang dibuka sebelum `run()`.
+- `io` adalah field config, sehingga `run()` tidak menerima argumen.
+- `initFramed` adalah kontrak yang berbeda, bukan wrapper kenyamanan. `HandlerFn` memiliki socket dan blocking pada read, yang tidak bisa digerakkan loop completion single-threaded. `FrameFn` hanya menerima satu payload dan membalas lewat `frameRespond`, sehingga ring bisa menjalankannya.
 
 ---
 
 ## Format Frame
 
-Baik `echoHandler` bawaan maupun `TcpClient.sendMsg`/`recvMsg` menggunakan frame length-prefix sederhana:
+`echoHandler`, frame loop blocking, dan ring worker memakai satu frame length-prefixed:
 
 ```
 [ u32 payload_len, 4 bytes, big-endian (network byte order) ]
 [ payload bytes, payload_len bytes ]
 ```
 
-Big-endian digunakan karena TCP adalah protokol jaringan: network byte order adalah pilihan konvensional dan sesuai dengan cara sebagian besar library protokol mengkodekan integer multi-byte melalui jaringan. `zix.Uds` memakai format frame big-endian yang sama (ADR-010), walau bersifat lokal saja.
+Big-endian adalah network byte order, pilihan umum untuk protokol jaringan. `zix.Uds` memakai format frame yang sama.
 
-Frame dengan `payload_len == 0` atau `payload_len > max_recv_buf` (default 4096) menutup koneksi.
+Kapan sebuah frame menutup koneksi:
+
+| Jalur | Menutup saat |
+| :- | :- |
+| `echoHandler` | `payload_len == 0` atau `payload_len > 4096` |
+| frame loop (`FrameFn` di `.ASYNC` dan `.EPOLL`) | `payload_len == 0` atau `payload_len > FRAME_MAX_PAYLOAD` (1 MiB) |
+| ring worker (`FrameFn` di `.URING`) | `payload_len == 0`, `payload_len > FRAME_MAX_PAYLOAD`, atau `4 + payload_len > max_recv_buf` |
 
 ---
 
 ## Model Dispatch
 
+| Model | Server `HandlerFn` | Server `FrameFn` | Platform |
+| :- | :- | :- | :- |
+| `.ASYNC` | satu accept loop, satu io task per koneksi | sama, task menjalankan frame loop | semua platform |
+| `.EPOLL` | worker epoll shared-nothing, satu io task per koneksi | sama, task menjalankan frame loop | Linux |
+| `.URING` | berjalan di model `.EPOLL` | satu ring io_uring per worker | Linux |
+| `.IOCP`, `.KQUEUE` | ditolak | ditolak | tidak didukung `zix.Tcp` |
+
 ### ASYNC
 
-Satu accept thread mendispatch setiap koneksi melalui `io.async()`. Tidak ada pool thread atau antrian bersama.
+Satu accept loop menyerahkan setiap koneksi ke io task konkuren. `workers` diabaikan.
 
 ```mermaid
 flowchart TD
-    A["server.run()"] --> B["listen on ip:port"]
+    A["server.run()"] --> B["resolve dan listen di ip:port"]
     B --> C["accept loop"]
     C --> D["stream = accept(io)"]
-    D --> E["io.async(dispatchConn, task)"]
-    E --> C
-    E --> F["handler(stream, io) in async task"]
-    F --> G["stream.close(io)"]
+    D --> E["applyConnTimeout"]
+    E --> F["group.concurrent(dispatchConn)"]
+    F --> C
+    F --> G["handler(stream, io) atau frame loop"]
+    G --> H["stream ditutup"]
 ```
 
-- `workers` diabaikan (selalu tepat satu accept thread).
-- Lebih cocok ketika koneksi bersifat long-lived, dan satu-satunya model yang tersedia di semua platform.
+- Saat io tidak punya sisa konkurensi, koneksi berjalan inline di accept loop.
+- Kegagalan accept dicatat dan loop tetap menerima koneksi. Listener yang di-cancel atau di-shutdown mengakhiri `run()`, dan koneksi yang masih terbuka ikut di-cancel.
 
 ### EPOLL
 
-Shared-nothing: setiap worker memiliki satu `SO_REUSEPORT` listener dan satu epoll instance. Kernel menyeimbangkan koneksi yang diterima ke worker tanpa antrian bersama. Setiap koneksi tetap menjalankan `HandlerFn` per-connection yang blocking. Khusus Linux dan native: `workers = 0` menghasilkan `cpu_count` worker. Di luar Linux, `run()` mengembalikan `error.ZixDispatchModelUnsupported`, jadi pakai `.ASYNC` di sana.
+Shared-nothing: setiap worker memiliki satu listener `SO_REUSEPORT` dan satu epoll instance, dan kernel menyebar koneksi baru ke semua listener.
+
+- Semua listener di-bind di `run()` sebelum worker mana pun mulai, sehingga kegagalan bind kembali dari `run()` sebagai `ZixTcp_Server_ListenFailed`.
+- Worker hanya melakukan accept. Setiap koneksi yang diterima berjalan sebagai io task, sehingga koneksi panjang tidak pernah memblokir accept loop.
+- `workers = 0` berarti satu worker per CPU (`std.Thread.getCpuCount`). Setiap thread worker memakai `worker_stack_size_bytes`.
+- Worker yang gagal menyiapkan loop epoll menghentikan seluruh grup, dan `run()` mengembalikan `ZixTcp_Server_SetupFailed`.
 
 ### URING (hanya jalur framed)
 
-`HandlerFn` per-connection tidak bisa berjalan pada loop completion single-threaded (ia memiliki socket dan blocking pada read sinkron). Jadi `.URING` untuk handler per-connection melipat ke `.EPOLL`. Untuk memakai ring io_uring, daftarkan `FrameFn` per-frame melalui `initFramed`: engine men-decode setiap frame length-prefixed dari ring dan memanggil callback, yang tidak pernah blocking dan tidak memiliki koneksi (ADR-037, ADR-038). Shared-nothing, satu ring per worker, khusus Linux.
+`HandlerFn` tidak bisa berjalan pada loop completion single-threaded, sehingga server `HandlerFn` di `.URING` berjalan di model `.EPOLL`. Server `FrameFn` berjalan native: satu ring dan satu listener `SO_REUSEPORT` per worker.
+
+```mermaid
+flowchart TD
+    A["multishot accept"] --> B["recv ke buffer koneksi"]
+    B --> C["parse setiap frame utuh"]
+    C --> D["frame_fn(payload, fd) per frame"]
+    D --> E["balasan di-stage di RespSink"]
+    E --> F{"ada balasan?"}
+    F -- ya --> G["satu send untuk satu batch"]
+    F -- tidak --> B
+    G --> B
+```
+
+- Satu koneksi bersifat half-duplex: selama send masih berjalan, tidak ada recv yang di-arm.
+- Tidak ada fallback. Saat ring tidak bisa dibuat (seccomp, `RLIMIT_MEMLOCK`, kernel lama), `run()` mengembalikan `ZixTcp_Server_SetupFailed`.
+- Jalur ring tidak menerapkan `recv_timeout_ms` dan `send_timeout_ms`.
 
 ---
 
 ## Siklus Hidup Server
 
-```
-Tcp.Server.init(handler, config): memvalidasi port != 0, membakukan handler ke tipe
-    -> .run(): mendispatch berdasarkan dispatch_model (io dari config.io)
-        -> memblokir hingga error (ASYNC) atau worker shared-nothing selesai (EPOLL/URING)
-
-server.deinit(): no-op (resource dibebaskan di dalam run melalui defer)
-```
-
-- `init()` / `initFramed()` hanya memvalidasi konfigurasi: tidak membuka socket.
-- `run()` membuka socket, menspawn accept thread (ASYNC) atau worker epoll/uring shared-nothing, kemudian memblokir.
-- `deinit()` adalah no-op. Semua resource jaringan dibebaskan saat `run()` kembali.
-
----
-
-## Siklus Hidup Client
-
-```
-TcpClient.connect(config, io): resolusi alamat, membuka TCP stream
-    -> .sendMsg(io, msg): menulis [u32 BE len][payload], flush
-    -> .recvMsg(io, buf): membaca [u32 BE len][payload] ke dalam buf
-    -> .deinit(io): menutup stream
+```mermaid
+flowchart TD
+    A["Server.init / initFramed"] --> B{"port == 0?"}
+    B -- ya --> X["ZixTcp_Server_PortNotConfigured"]
+    B -- tidak --> C["server.run()"]
+    C --> D{"model bisa jalan di target ini?"}
+    D -- tidak --> Y["ZixTcp_Server_DispatchModelUnsupported"]
+    D -- ya --> E["abaikan SIGPIPE"]
+    E --> F["dispatch model: bind, accept, layani"]
+    F --> G["run() kembali, resource dibebaskan"]
 ```
 
-`TcpClient` menyimpan satu `std.Io.net.Stream` yang persisten. Reconnect saat terjadi error adalah tanggung jawab pemanggil.
+- `init` dan `initFramed` hanya memeriksa config. Tidak ada socket yang dibuka.
+- `run()` melakukan bind, memulai accept loop atau worker, lalu memblokir.
+- `deinit()` adalah no-op. `run()` membebaskan listener dan worker saat kembali.
 
 ---
 
@@ -150,73 +199,87 @@ TcpClient.connect(config, io): resolusi alamat, membuka TCP stream
 
 ```mermaid
 sequenceDiagram
-    participant C as TcpClient
-    participant S as TcpServer
-    participant H as HandlerFn task
+    participant P as Peer
+    participant S as Server
+    participant T as Connection task
 
-    C->>S: TCP connect (ip:port)
-    S->>H: io.async or pool dispatch
-    Note over S: immediately back to accept()
+    P->>S: TCP connect (ip:port)
+    S->>T: io task (HandlerFn atau frame loop)
+    Note over S: langsung kembali ke accept
 
     loop frame loop
-        C->>H: [u32 BE len][payload bytes]
-        H->>C: [u32 BE len][response bytes]
+        P->>T: [u32 BE len][payload bytes]
+        T->>P: [u32 BE len][reply bytes]
     end
 
-    C->>H: connection close
-    H->>H: stream.close(io), handler exits
+    P->>T: koneksi ditutup
+    T->>T: stream ditutup, baris conn dicatat
 ```
 
 ---
 
 ## Penanganan Error
 
-| Error | Sumber | Makna |
+`zix.Tcp.Server.Error`:
+
+| Error | Sumber | Arti |
 | :- | :- | :- |
-| `error.ZixPortNotConfigured` | `Server.init()` / `Client.connect()` | `config.port` bernilai 0 |
-| `error.ZixMessageTooLarge` | `Client.recvMsg()` | payload frame server melebihi `buf.len` milik pemanggil |
-| `error.ZixConnectionClosed` | `Client.recvMsg()` | server menutup koneksi di tengah frame |
+| `ZixTcp_Server_PortNotConfigured` | varian `init` | `config.port` akhirnya 0 |
+| `ZixTcp_Server_DispatchModelUnsupported` | `run()` | `config.dispatch_model` tidak bisa jalan di target ini |
+| `ZixTcp_Server_Unsupported` | `run()` | model epoll atau uring tidak tersedia di target ini |
+| `ZixTcp_Server_ResolveFailed` | `run()` | `config.ip` bukan alamat IP |
+| `ZixTcp_Server_ListenFailed` | `run()` | bind atau listen gagal |
+| `ZixTcp_Server_OutOfMemory` | `run()` | tidak ada memori untuk tabel worker (`.EPOLL`, `.URING`) |
+| `ZixTcp_Server_SpawnFailed` | `run()` | thread worker tidak bisa dimulai |
+| `ZixTcp_Server_SetupFailed` | `run()` | worker tidak bisa menyiapkan loop epoll atau ring io_uring |
+
+`frameRespond` mengembalikan error frame `zix.Tcp`: `ZixTcp_Frame_BrokenPipe` saat write gagal, `ZixTcp_Frame_TooLarge` saat payload tidak muat di length prefix u32.
+
+---
+
+## Timeout Socket
+
+`recv_timeout_ms` dan `send_timeout_ms` (default 0, nonaktif) mengatur `SO_RCVTIMEO` dan `SO_SNDTIMEO` di setiap koneksi yang diterima pada `.ASYNC` dan `.EPOLL`, sebelum handler berjalan. Sifatnya best effort: kernel yang menolak salah satunya tetap melayani koneksi.
 
 ---
 
 ## Override Argumen CLI
 
-Baik server maupun client mendukung `initArgs` / `connectArgs` untuk override `--ip` / `--port` saat runtime tanpa perlu build ulang:
+`initArgs` dan `initFramedArgs` menerapkan `--ip` dan `--port` dari argumen proses sebelum pemeriksaan port:
 
 ```zig
-// server (handler dibakukan pada init, io di config, run() tidak menerima argumen)
 var server = try zix.Tcp.Server.initArgs(myHandler, .{
-    .io   = process.io,
-    .ip   = "127.0.0.1",
+    .io = process.io,
+    .ip = "127.0.0.1",
     .port = 9300,
     .dispatch_model = .ASYNC,
 }, process.minimal.args);
-
-// client
-var client = try zix.Tcp.Client.connectArgs(.{
-    .ip   = "127.0.0.1",
-    .port = 9300,
-}, process.io, process.minimal.args);
 ```
 
-Argumen diproses dari kiri ke kanan. Argumen yang tidak dikenal dilewati tanpa pesan error. Jika `--ip` atau `--port` tidak ada, nilai default dari config tetap digunakan.
+- Argumen pertama (nama program) dilewati. Argumen yang tidak dikenal dilewati.
+- Nilai `--port` yang hilang atau salah mempertahankan nilai config. Flag yang berulang memakai nilai terakhir.
+- Di Windows dan WASI config dipertahankan apa adanya: iterator argumen std di sana butuh allocator.
 
 ---
 
 ## Contoh
 
-| Berkas | Dispatch model | Port | Sasaran |
+| Berkas | Model dispatch | Port | Sasaran |
 | :- | :- | :- | :- |
-| `examples/tcp_server.zig` | dipilih per target (`.URING` di Linux, `.ASYNC` di platform lain) | 9043 | `FrameFn` per-frame lewat `initFramed`, satu server untuk semua platform |
-| `examples/tcp_client.zig` | n/a | 9043 | Koneksi, kirim satu pesan, cetak respons, keluar |
+| `examples/tcp_server.zig` | dipilih per target (`.URING` di Linux, `.ASYNC` di tempat lain) | 9043 | `FrameFn` per-frame melalui `initFramed`, satu server untuk semua platform |
+
+Contoh `tcp_client` yang sepadan menyusul bersama `zix.Client.Tcp`.
 
 ---
 
 ## Integrasi Logger
 
-`TcpServerConfig.logger: ?*Logger = null`. Jika tidak null:
-- `system(.INFO, "tcp", ...)` dipanggil saat bind dan shutdown.
-- `conn(peer, dur_ms, err)` dipanggil setelah handler kembali untuk setiap koneksi. `peer` adalah alamat remote (`"1.2.3.4:54321"` atau `"-"` jika tidak tersedia). `dur_ms` adalah durasi koneksi berdasarkan wall-clock. `err` bernilai null jika koneksi ditutup dengan bersih.
+`ServerConfig.logger: ?*Logger = null`. Saat diisi:
+
+- `system(level, "tcp", ...)` untuk baris listening, kegagalan setup, error accept di `.ASYNC`, dan jumlah frame per worker `.URING` saat worker berhenti.
+- `conn(peer, dur_ms, err)` setelah setiap koneksi ditutup di `.ASYNC` dan `.EPOLL`. `peer` adalah alamat remote (`"1.2.3.4:54321"`, atau `"-"` saat tidak bisa dibaca). `dur_ms` adalah durasi koneksi pada monotonic clock. `err` bernilai null.
+
+Tanpa logger, baris lifecycle masuk ke `std.log`.
 
 ```zig
 var logger = try zix.Logger.init(std.heap.smp_allocator, .{
@@ -225,20 +288,24 @@ var logger = try zix.Logger.init(std.heap.smp_allocator, .{
 defer logger.deinit();
 
 var server = try zix.Tcp.Server.init(myHandler, .{
-    .io     = process.io,
-    .ip     = "127.0.0.1",
-    .port   = 9300,
+    .io = process.io,
+    .ip = "127.0.0.1",
+    .port = 9300,
+    .dispatch_model = .ASYNC,
     .logger = &logger,
 });
 ```
 
-Lihat `docs/hld-logger-id.md` untuk format baris log dan detail konfigurasi.
+Lihat `docs/hld-logger-id.md` untuk format baris log dan detail config.
 
 ---
 
 ## Dukungan Platform
 
-Socket stream TCP tersedia di semua platform yang didukung oleh `std.Io.net.IpAddress` milik Zig. Tidak diperlukan guard platform-specific selain yang sudah disediakan oleh `std.Io.net`.
+- `.ASYNC` berjalan di mana pun `std.Io.net.IpAddress` tersedia.
+- `.EPOLL` dan `.URING` khusus Linux.
+- `frameRespond` dan `writeAllFD` menulis ke fd dengan POSIX `write`. Dukungan Windows untuk jalur itu menunggu shim I/O Windows, yang ditunda bersama pekerjaan IOCP dan kqueue.
+- `reuseport_cbpf` bersifat reserved: tidak ada model yang membacanya, field ini dipertahankan agar pemanggil lama tetap bisa di-compile.
 
 ---
 
