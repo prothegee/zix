@@ -235,6 +235,17 @@ const EXAMPLES = .{
         "examples/tcp_server.zig",
         "tcp",
     },
+    // fix
+    .{
+        "zix-example-fix_server",
+        "examples/fix_server.zig",
+        "fix",
+    },
+    .{
+        "zix-example-fix_server_trading",
+        "examples/fix_server_trading.zig",
+        "fix",
+    },
     // udp
     .{
         "zix-example-udp_server",
@@ -280,7 +291,7 @@ pub fn addSteps(
     const step = b.step("zix-examples", "ZIX: Build all examples.");
 
     const group_tcp = b.step("zix-example-tcp", "ZIX: Build all tcp examples");
-    // const group_fix = b.step("example-fix", "ZIX: Build all fix examples");
+    const group_fix = b.step("zix-example-fix", "ZIX: Build all fix examples");
     const group_http1 = b.step("zix-example-http1", "ZIX: Build all http1 examples");
     const group_http2 = b.step("zix-example-http2", "ZIX: Build all http2 examples");
     const group_grpc = b.step("zix-example-grpc", "ZIX: Build all grpc examples");
@@ -292,7 +303,7 @@ pub fn addSteps(
     const group_channel = b.step("zix-example-channel", "ZIX: Build all channel examples");
 
     step.dependOn(group_tcp);
-    // step.dependOn(group_fix);
+    step.dependOn(group_fix);
     step.dependOn(group_http1);
     step.dependOn(group_http2);
     step.dependOn(group_grpc);
@@ -335,6 +346,8 @@ pub fn addSteps(
             group_tcp
         else if (comptime std.mem.eql(u8, pair[2], "udp"))
             group_udp
+        else if (comptime std.mem.eql(u8, pair[2], "fix"))
+            group_fix
         // const group = if (comptime std.mem.eql(u8, pair[2], "tcp"))
         //     group_tcp
         // else if (comptime std.mem.eql(u8, pair[2], "fix"))
