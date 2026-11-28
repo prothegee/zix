@@ -33,11 +33,24 @@ Source: `src/lib.zig`. Each module is exercised via `std.testing.refAllDecls`, w
 
 ### zix.Tcp (raw)
 
+Since 0.6.x these tests live in each source file under `src/zix/tcp/` and run through `src/zix/test.zig` (`zig build zix-unit_edge-test`). They also cover what the old integration, behaviour, and edge TCP files did. The client tests land with `zix.Client.Tcp`.
+
 | Module | Coverage |
 | :- | :- |
-| `tcp/config.zig` | `refAllDecls` + behavioral: `TcpServerConfig` defaults (kernel_backlog=4096, max_recv_buf=4096, workers=0) with dispatch_model required (set explicitly), `DispatchModel` gapless backing values with only the three maintained models, the dropped POOL / MIXED names resolving to nothing, `TcpClientConfig` defaults (max_recv_buf=4096) |
-| `tcp/server.zig` | `refAllDecls` + behavioral: port zero -> `error.ZixPortNotConfigured`, valid config succeeds and deinit is safe, valid EPOLL config succeeds and deinit is safe |
-| `tcp/client.zig` | `refAllDecls` |
+| `tcp/Config.zig` | every default (kernel_backlog 4096, workers 0, worker_stack_size_bytes 512 KiB, reuseport_cbpf false, max_recv_buf 4096, uring_send_buf_size 64 KiB, uring_max_conns_per_worker 65536, timeouts 0, logger null), explicit overrides, a zero port kept by the record, the u31 and u32 maxima |
+| `tcp/args.zig` | parsePort (valid, past the u16 max, malformed, empty), `--ip` and `--port` overrides, a bad or missing value keeps the config, unknown flags skipped, the last repeated flag wins, the program name skipped, empty args |
+| `tcp/frame.zig` | `FRAME_LEN_PREFIX` and `FRAME_MAX_PAYLOAD`, readFrame (one frame, frames in order, zero length is Empty, past the buffer is TooLarge, equal to the buffer, truncated prefix and payload are Closed), writeFrame (prefix and payload, empty payload, no room is WriteFailed, past the u32 max is TooLarge), writeAllDirectFD (all bytes, empty no-op, bad fd is BrokenPipe), frameRespond (prefix and payload, bad fd, past the u32 max), writeAllFD with and without a sink, a failed sink is BrokenPipe |
+| `tcp/RespSink.zig` | starts empty, append stages, an exact fill does not flush, a flush before overflow, an oversize append flushes then writes direct, a coalesced flush, an empty flush is a no-op, failed on a bad fd, a zero-length buf writes direct |
+| `tcp/handler.zig` | echoHandler matches HandlerFn, buffer sizes, echoes one frame, frames in order, a payload at the 4096 cap, closes past the cap, closes on an empty frame, returns when the peer closes first, returns on a truncated prefix |
+| `tcp/log.zig` | logSystem writes to the attached logger, falls back to std.log |
+| `tcp/ConnArgs.zig` | callbacks and logger default to null, keeps the handler, keeps the frame callback, keeps the stream handle |
+| `tcp/connection.zig` | msToTimeval split and edges, elapsedMs small and 0 for a future start, applyConnTimeout no-op, SO_RCVTIMEO, SO_SNDTIMEO, recv only (Linux), getPeerAddr on a bad fd and on loopback, dispatchConn runs the handler, routes frames to frame_fn, prefers frame_fn when both are set, the frame loop closes on an empty frame, no callback closes the stream, the closed connection is logged |
+| `tcp/dispatch/async.zig` | connArgs copies the callbacks and logger, run is ResolveFailed and ListenFailed, a frame echoed through the handler, frames served through frame_fn (loopback, then cancel) |
+| `tcp/dispatch/epoll.zig` (Linux) | workerCount, setNonBlock on a bad fd, failSetup, run is ResolveFailed and ListenFailed, workerMain echoes through the handler, serves frames through frame_fn, serves connections one after another, returns once stop is set |
+| `tcp/dispatch/UringWorker.zig` (Linux) | user_data round trip (every field, a negative fd, the u24 max gen), frameFits edges, dispatch (a whole frame, coalesced replies, a partial frame kept, a partial prefix waits, zero length closes, past buf closes, frames before a bad one are served, the sink is cleared, a failed oversize reply closes), init and deinit, service over a loopback listener (skipped without io_uring) |
+| `tcp/dispatch/uring.zig` (Linux) | workerCount, failSetup, run is ResolveFailed and ListenFailed, workerMain serves a frame and stops (skipped without io_uring) |
+| `tcp/Server.zig` | PortNotConfigured on init and initFramed, config stored, init sets the handler only, initFramed sets the frame callback only, initArgs port override and an override to 0, initFramedArgs ip override, deinit is safe, gateDispatchModel (ASYNC, EPOLL and URING on Linux, IOCP and KQUEUE rejected), run with KQUEUE is DispatchModelUnsupported, ResolveFailed on every model and shape, ListenFailed, ASYNC echo and framed roundtrips, the error translation tables |
+| `tcp/Tcp.zig` | the exported names, ServerConfig and DispatchModel identity, HandlerFn and FrameFn shapes, echoHandler and frameRespond identity, no Http re-export, a zero port rejected through the namespace |
 
 ### zix.Http1
 
@@ -293,15 +306,7 @@ Source: `tests/integration/`. Each file is a standalone test executable compiled
 
 ### tests/integration/tcp/
 
-#### `config_test.zig`
-
-| Test | What it verifies |
-| :- | :- |
-| `TcpServer.init` valid config | init with real ip and port succeeds, deinit is safe |
-| `TcpServer.init` EPOLL dispatch model | init with `.EPOLL` dispatch model succeeds, deinit is safe |
-| `TcpServer.init` port zero | returns `error.ZixPortNotConfigured` |
-| `HandlerFn` type check | `zix.Tcp.echoHandler` satisfies `zix.Tcp.HandlerFn` |
-| `TcpClient.connect` port zero | returns `error.ZixPortNotConfigured` before any socket call |
+Not wired in 0.6.x. These TCP cases now live in-file, see [Unit Tests: zix.Tcp (raw)](#zixtcp-raw).
 
 ### tests/integration/http1/
 
@@ -498,19 +503,7 @@ The cross-engine `DispatchModel` platform contract (ADR-065), asserted once for 
 
 ### tests/behaviour/tcp/
 
-#### `config_test.zig`
-
-| Test | What it verifies |
-| :- | :- |
-| `TcpServerConfig` dispatch_model is required (set explicitly) | `.ASYNC` stored as set |
-| `TcpServerConfig` kernel_backlog default | 4096 |
-| `TcpServerConfig` max_recv_buf default | 4096 |
-| `TcpServerConfig` workers default | 0 (auto) |
-| `TcpClientConfig` max_recv_buf default | 4096 |
-| TCP frame length header | 4-byte big-endian u32 encodes and decodes correctly |
-| TCP frame zero-length payload | encodes as four zero bytes |
-| TCP frame header size | always exactly 4 bytes |
-| `DispatchModel.ASYNC` is zero value | `@intFromEnum(.ASYNC) == 0` |
+Not wired in 0.6.x. These TCP cases now live in-file, see [Unit Tests: zix.Tcp (raw)](#zixtcp-raw).
 
 ### tests/behaviour/http1/
 
@@ -688,14 +681,7 @@ Source: `tests/edge/`. Each file verifies boundary conditions and error paths.
 
 ### tests/edge/tcp/
 
-#### `config_test.zig`
-
-| Test | What it verifies |
-| :- | :- |
-| `TcpServer.init` port zero | returns `error.ZixPortNotConfigured` |
-| `DispatchModel` backing values stable | ASYNC=0, EPOLL=1, URING=2 |
-| `DispatchModel` dropped names gone | `stringToEnum` returns null for POOL and MIXED |
-| TCP frame max u32 length | `maxInt(u32)` encodes and decodes correctly via big-endian |
+Not wired in 0.6.x. These TCP cases now live in-file, see [Unit Tests: zix.Tcp (raw)](#zixtcp-raw).
 
 ### tests/edge/websocket/
 
