@@ -178,10 +178,11 @@ pub fn main(process: std.process.Init) !void {
 
     // Wire into server (automatic access/conn/packet/session logging)
     var server = try zix.Tcp.Server.init(myHandler, .{
-        .io     = process.io,
-        .ip     = "127.0.0.1",
-        .port   = 9300,
-        .logger = &logger,
+        .io             = process.io,
+        .ip             = "127.0.0.1",
+        .port           = 9300,
+        .dispatch_model = .ASYNC,
+        .logger         = &logger,
     });
     defer server.deinit();
     try server.run();
@@ -192,8 +193,7 @@ pub fn main(process: std.process.Init) !void {
 
 ## Examples
 
-All network server examples include a commented logger init block at the top that can be enabled without code changes:
-- `examples/tcp_server.zig`
+These network server examples include a commented logger init block at the top that can be enabled without code changes:
 - `examples/fix_server.zig`
 - `examples/udp_server.zig`
 - `examples/uds_server.zig`
