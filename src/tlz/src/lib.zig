@@ -222,6 +222,16 @@ pub const Dtls = struct {
     pub const use_srtp = @import("dtls/use_srtp.zig");
 };
 
+/// The TLS 1.3 key schedule (RFC 8446 7.1): HKDF, Derive-Secret, and the transcript.
+/// QUIC (RFC 9001) runs the handshake outside the record layer and needs it directly.
+pub const key_schedule = @import("key_schedule.zig");
+
+/// The TLS 1.3 handshake messages: ClientHello parse, negotiation, ServerHello.
+pub const handshake = @import("handshake.zig");
+
+/// The Certificate, CertificateVerify, and Finished message builders.
+pub const certificate = @import("crypto/certificate.zig");
+
 // --------------------------------------------------------- //
 // --------------------------------------------------------- //
 // Test:
@@ -299,6 +309,27 @@ test "tlz: exports, carry every function of the public surface" {
     inline for (functions) |exported| {
         try std.testing.expect(@typeInfo(@TypeOf(exported)) == .@"fn");
     }
+}
+
+test "tlz: exports, carry the QUIC handshake modules" {
+    try std.testing.expect(@hasDecl(key_schedule, "Transcript"));
+    try std.testing.expect(@hasDecl(key_schedule, "HkdfSha256"));
+    try std.testing.expect(@hasDecl(key_schedule, "deriveSecret"));
+    try std.testing.expect(@hasDecl(handshake, "ClientHello"));
+    try std.testing.expect(@hasDecl(handshake, "parseClientHello"));
+    try std.testing.expect(@hasDecl(handshake, "negotiate"));
+    try std.testing.expect(@hasDecl(handshake, "serializeServerHello"));
+    try std.testing.expect(@hasDecl(certificate, "buildCertificate"));
+    try std.testing.expect(@hasDecl(certificate, "buildCertificateVerify"));
+    try std.testing.expect(@hasDecl(certificate, "buildFinished"));
+    try std.testing.expect(@hasDecl(certificate, "finishedKey"));
+}
+
+test "tlz: key_schedule, Transcript of nothing is the empty SHA-256" {
+    var empty: key_schedule.Secret = undefined;
+    key_schedule.Sha256.hash("", &empty, .{});
+
+    try std.testing.expectEqualSlices(u8, &empty, &key_schedule.Transcript.init().current());
 }
 
 test "tlz: exports, carry every binding function" {
