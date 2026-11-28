@@ -93,13 +93,43 @@ Sejak 0.6.x pengujian ini ada di setiap berkas sumber di bawah `src/zix/tcp/` da
 
 ### zix.Fix
 
+Sejak 0.6.x pengujian ini ada di setiap berkas sumber di bawah `src/zix/tcp/fix/` dan dijalankan lewat `src/zix/test.zig` (`zig build zix-unit_edge-test`). Pengujian ini juga mencakup isi berkas FIX integration, behaviour, dan edge yang lama. Pengujian client menyusul bersama `zix.Client.Fix`.
+
 | Modul | Cakupan |
 | :- | :- |
-| `tcp/fix/config.zig` | `refAllDecls` + perilaku: field wajib `FixServerConfig` (ip, port, comp_id), dispatch_model wajib (disetel eksplisit), workers default 0, kernel_backlog default 1024, heartbeat_timeout_ms default 0, field wajib `FixClientConfig` (ip, port, comp_id, target_comp_id) |
-| `tcp/fix/core.zig` | `refAllDecls` + perilaku: round-trip `parseFields`, pencarian `getField` dan kasus null, vektor `computeChecksum` yang diketahui, `verifyChecksum` valid/terpotong/salah, `findMessageEnd` lengkap/parsial/tanpa-terminator, `buildMessage` menghasilkan checksum valid |
-| `tcp/fix/server.zig` | `refAllDecls` + perilaku: port nol menghasilkan `error.ZixPortNotConfigured`, konfigurasi valid berhasil, deinit aman |
-| `tcp/fix/client.zig` | `refAllDecls` + perilaku: `FixClient.connect` port nol menghasilkan `error.ZixPortNotConfigured` |
-| `tcp/fix/router.zig` | `refAllDecls` + perilaku: dispatch memanggil handler yang cocok, tanpa kecocokan handler tidak dipanggil, timeout route menyetel `deadline_ns` |
+| `tcp/fix/Config.zig` | alamat, comp_id, dan dispatch model pemanggil disimpan, setiap default (kernel_backlog 1024, workers 0, worker_stack_size_bytes 512 KiB, reuseport_cbpf false, uring_send_buf_size 64 KiB, uring_max_conns_per_worker 65536, default_heartbeat_secs 30, timeout 0, logger null) |
+| `tcp/fix/ServeOpts.zig` | setiap default (logger null, default_heartbeat_secs 30, timeout 0, handler null) |
+| `tcp/fix/wire.zig` | SOH 0x01, VERSION FIX.4.2, MAX_FIELDS 64, MAX_MSG_SIZE 8192 |
+| `tcp/fix/tag.zig` | nilai header, trailer, dan sesi mengikuti spesifikasi FIX, nilai terdaftar tertinggi adalah NoLegs, nilai tidak terdaftar round trip |
+| `tcp/fix/msg_type.zig` | nilai sesi, FIX 4.0, 4.2, dan 4.3 mengikuti spesifikasi FIX, nilai FIX 4.4 dua karakter |
+| `tcp/fix/Field.zig` | menyimpan tag dan value, menerima tag tidak terdaftar |
+| `tcp/fix/BuildField.zig` | menyimpan tag dan value, menerima value kosong |
+| `tcp/fix/parser.zig` | findMessageEnd (kosong, tanpa tag 10, tag 10 tanpa penutup, satu pesan, yang pertama dari dua), trailerStart, parseFields (setiap pasangan, value meminjam buffer, field terakhir tanpa SOH dilewati, value kosong, tag bukan angka dan di atas u16 adalah BadTag, melebihi output adalah TooManyFields, isi pas), getField (ditemukan, yang pertama dari tag berulang, tidak ada), seqNum (dibaca, tidak ada, bukan angka) |
+| `tcp/fix/checksum.zig` | kosong adalah 0, jumlah wrap di 256, nilai yang diketahui, verify menerima nilai yang cocok dan nilai tanpa nol di depan, menolak nilai yang salah, tidak ada, tanpa penutup, bukan angka, atau di atas 255 |
+| `tcp/fix/builder.zig` | checksum terverifikasi, pesan bisa di-parse kembali, berakhir di posisi findMessageEnd, byte persis Heartbeat, BodyLength dari tag 35 sampai SOH sebelum tag 10, byte yang diubah gagal, buffer kecil, body di atas MAX_MSG_SIZE, dan tanpa ruang untuk tag 10 adalah MessageTooLarge |
+| `tcp/fix/clock.zig` | wallClockNs di atas 2020 dan tidak mundur melewati sleep, monotonicMs tidak menurun dan maju melewati sleep |
+| `tcp/fix/Session.zig` | mulai di sequence 1 dan belum logon, remember menyimpan, CompID kosong tetap belum logon, CompID berikutnya menggantikan, 64 byte disimpan, di atas MAX_COMP_ID ditolak |
+| `tcp/fix/Answer.zig` | close default false, menyimpan balasan yang menutup |
+| `tcp/fix/admin.zig` | isAdmin untuk empat pesan sesi dan bukan untuk pesan aplikasi, Logon menukar CompID, HeartBtInt default, CompID melebihi batas adalah CompIdTooLong, Logout menutup, Heartbeat dengan dan tanpa TestReqID, TestRequest dijawab dengan Heartbeat, echo membuang header sesi, setiap balasan memakai sequence berikutnya, balasan melebihi buffer adalah MessageTooLarge, idle mengirim TestRequest lalu Logout |
+| `tcp/fix/Request.zig` | getField ditemukan, tidak ada, dan tanpa field |
+| `tcp/fix/Response.zig` | sendMessage identik byte dengan buildMessage, menaikkan sequence, menandai sent, peer mati adalah BrokenPipe, di atas MAX_MSG_SIZE adalah MessageTooLarge |
+| `tcp/fix/Context.zig` | tanpa deadline tidak pernah expired, withTimeout mengisi deadline di masa depan dan tidak mengubah aslinya, setTimeout mengubah di tempat, deadline lampau expired, timeout sangat besar saturate, ARENA_BYTES 4096 |
+| `tcp/fix/handler.zig` | invokeHandler meneruskan field, error tanpa kiriman dijawab dengan Reject, tanpa Reject setelah ada jawaban, error yang ditangkap tidak mendapat apa pun, Reject tanpa MsgSeqNum merujuk 0, runHandler meneruskan peer, tanpa deadline tanpa timeout dan dengan deadline saat ada timeout |
+| `tcp/fix/router.zig` | dispatch memanggil handler yang cocok, tanpa kecocokan dan tanpa MsgType diabaikan, route_slice, timeout route mengisi deadline, tanpa timeout tidak ada deadline, timeout memperketat deadline yang lebih longgar dan tidak pernah melonggarkan yang lebih ketat |
+| `tcp/fix/writer.zig` | writeAllDirectFD mengirim setiap byte dan peer tertutup adalah BrokenPipe, writeAllFD lewat io (kecil dan melebihi buffer io), peer tertutup, dengan sink, dengan sink yang gagal |
+| `tcp/fix/RespSink.zig` | mulai kosong, append men-stage, isi pas tidak flush, flush sebelum overflow, append oversize langsung ke fd setelah byte yang di-stage, flush kosong tidak menulis apa pun, write langsung yang gagal mengisi failed |
+| `tcp/fix/serve.zig` | serveConn lewat socket pair: Logon echo Logout, Heartbeat dan TestRequest dijawab, checksum salah dan tanpa MsgType menutup, peer menutup mengakhiri sesi, tanpa akhir pesan di buffer adalah MessageTooLarge, dispatch router setelah Logon, pesan sebelum Logon di-echo, diam heartbeat mengirim TestRequest lalu Logout, diam sebelum Logon menutup, idle timeout menutup, CompID melebihi batas adalah CompIdTooLong |
+| `tcp/fix/RingResult.zig` | default tanpa byte terpakai dan terbuka, menyimpan pass yang menutup |
+| `tcp/fix/ring.zig` (Linux) | processRing menjawab satu batch ke sink, menyimpan ekor parsial, menutup setelah Logout dan pada checksum salah, merutekan setelah Logon, tidak memakai apa pun tanpa pesan utuh, heartbeatTick mengirim TestRequest lalu Logout, no-op sebelum Logon dan dengan hb_ms 0 |
+| `tcp/fix/log.zig` | logSystem menulis ke logger yang terpasang, fallback ke std.log |
+| `tcp/fix/ConnArgs.zig` | menyimpan koneksi dan comp_id |
+| `tcp/fix/connection.zig` | dispatchConn melayani Logon dan Logout, menelan error sesi |
+| `tcp/fix/dispatch/async.zig` | melayani satu sesi (loopback, lalu cancel), ResolveFailed, ListenFailed |
+| `tcp/fix/dispatch/epoll.zig` (Linux) | workerCount, setNonBlock pada fd buruk, ResolveFailed, ListenFailed, failSetup, workerMain melayani satu sesi, melayani sesi satu per satu, kembali setelah stop diisi |
+| `tcp/fix/dispatch/UringWorker.zig` (Linux) | round trip user_data (setiap field, fd negatif), heartbeatTimespec, dispatch (men-stage satu batch, menyimpan pesan parsial, menutup setelah Logout, mengosongkan sink), init dan deinit, service lewat listener loopback, timer heartbeat mengirim TestRequest lalu Logout (dilewati tanpa io_uring) |
+| `tcp/fix/dispatch/uring.zig` (Linux) | workerCount, failSetup, ResolveFailed, ListenFailed, workerMain melayani satu sesi lalu berhenti (dilewati tanpa io_uring) |
+| `tcp/fix/Server.zig` | PortNotConfigured, config dan handler disimpan, handler null melakukan echo, deinit aman, serveOpts menyalin knob, IOCP, KQUEUE, dan EPOLL di luar Linux adalah DispatchModelUnsupported, ResolveFailed di setiap model, ListenFailed, tabel translasi error, loopback ASYNC: echo sesi, NewOrderSingle trading, checksum rusak menutup, tanpa akhir pesan menutup |
+| `tcp/fix/Fix.zig` | nama yang di-export, identitas ServerConfig dan DispatchModel, konstanta wire, nilai Tag dan MsgType, pesan yang dibangun bisa di-parse kembali, bentuk HandlerFn dan Router, identitas serveConn dan ServeOpts, wallClockNs di atas 2020, belum ada Client, port nol ditolak lewat namespace |
 
 ### zix.Http2
 
@@ -405,14 +435,7 @@ Menjalankan jalur router sungguhan lewat socketpair, jadi yang diuji adalah byte
 
 ### tests/integration/fix/
 
-#### `server_test.zig`
-
-| Pengujian | Yang diverifikasi |
-| :- | :- |
-| `FixServer` init dan deinit tidak error | konfigurasi valid berhasil, deinit aman |
-| `FixServer` init port nol | menghasilkan `error.ZixPortNotConfigured` |
-| Handshake Logon dan round-trip echo berhasil | kirim Logon, terima balasan Logon dengan MsgType=A kirim NewOrderSingle, terima echo, kirim Logout, terima balasan Logout |
-| Beberapa pesan berurutan semuanya di-echo | tiga pesan NewOrderSingle di-echo dengan ClOrdID tersimpan di semua |
+Tidak di-wire di 0.6.x. Kasus FIX ini sekarang ada di dalam berkas, lihat [Unit Tests: zix.Fix](#zixfix).
 
 ### tests/integration/http2/
 
@@ -600,13 +623,7 @@ Dukungan QUERY RFC 10008 lewat permukaan publik `zix.Http1`.
 
 ### tests/behaviour/fix/
 
-#### `session_test.zig`
-
-| Pengujian | Yang diverifikasi |
-| :- | :- |
-| Response Logon memiliki MsgType=A dan CompID ditukar | balasan tag-35="A", tag-49=SERVER, tag-56=CLIENT, tag-34=1 |
-| Field body NewOrderSingle tersimpan dalam echo | tag-11 (ClOrdID), tag-55 (Symbol), tag-54 (Side), tag-38 (Qty) semuanya ada dalam echo |
-| Logout bersih tidak menyebabkan error di sisi server | field error server adalah null setelah pertukaran Logout |
+Tidak di-wire di 0.6.x. Kasus FIX ini sekarang ada di dalam berkas, lihat [Unit Tests: zix.Fix](#zixfix).
 
 ### tests/behaviour/logger/
 
@@ -737,16 +754,7 @@ Tidak di-wire di 0.6.x. Kasus TCP ini sekarang ada di dalam berkas, lihat [Unit 
 
 ### tests/edge/fix/
 
-#### `session_test.zig`
-
-| Pengujian | Yang diverifikasi |
-| :- | :- |
-| `parseFields` menangani jumlah field maksimum tanpa panic | `MAX_FIELDS - 1` pasang tag=value di-parse tanpa overflow atau crash |
-| `verifyChecksum` menghasilkan false untuk pesan terpotong | pesan yang tidak memiliki delimiter checksum SOH akhir |
-| `findMessageEnd` menghasilkan null untuk pesan dengan nilai tag-10 tetapi tanpa SOH akhir | field checksum parsial menghasilkan null |
-| `buildMessage` dengan nol field extra menghasilkan pesan valid | output lolos `verifyChecksum` dan round-trip `parseFields` |
-| Pesan yang datang dalam dua segmen TCP dirakit dengan benar | Logon terpecah di dua flush, server tetap membalas dengan MsgType=A |
-| Checksum yang buruk menyebabkan server menutup tanpa propagasi error di sisi server | byte pesan yang rusak menutup koneksi `ctx.err == null` |
+Tidak di-wire di 0.6.x. Kasus FIX ini sekarang ada di dalam berkas, lihat [Unit Tests: zix.Fix](#zixfix).
 
 ### tests/edge/http1/
 
