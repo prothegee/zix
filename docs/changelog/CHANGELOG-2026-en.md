@@ -109,6 +109,12 @@ __**Update:**__
 
 - `zix.Utils.Charsets` is the source for repeatable charset strings.
 
+- `zix.utils.SocketPath` resolves an absolute local socket path for a server and its
+  client.
+
+- `zix.utils.IgnoreSigpipe` ignores SIGPIPE process-wide. `run()` of `zix.Http1`,
+  `zix.Http2`, `zix.Grpc`, `zix.Uds`, and `zix.Tcp` calls it.
+
     ---
 
 - **`zix.Http1`**:
@@ -233,6 +239,83 @@ __**Update:**__
 
     ---
 
+- **`zix.Http2` and `zix.Grpc`** (servers):
+    - Ported to `src/zix/tcp/http2/` and `src/zix/tcp/http2/grpc/` for Zig 0.17, under
+      `.ASYNC`, `.EPOLL`, and `.URING`.
+    - Breaking: errors follow `ZixHttp2_<Module>_<Condition>`. `error.ZixPortNotConfigured`
+      is now `ZixHttp2_Server_PortNotConfigured`, and `ZixHttp2_GrpcServer_PortNotConfigured`
+      on gRPC.
+    - Breaking: the gRPC deadline is `ctx.deadline` (`?std.Io.Clock.Timestamp`), set with
+      `ctx.setTimeout`. `ctx.deadline_ns` and `wallClockNs` are removed.
+    - Breaking: `zix.Grpc.Client`, `ClientConfig`, and `ClientResponse` are removed, the
+      client moves to `zix.Client.Grpc` (not ported yet).
+    - The http2 `Context` gains a `logger` field.
+    - `grpc-timeout` accepts digits 0-9 only, at most 8 digits, and rejects 0.
+    - `.URING` has no fallback: a ring that cannot be created fails `run()` (was a fallback
+      to `.EPOLL`).
+    - `.EPOLL` and `.URING` bind every worker listener before any worker starts, so a bind
+      failure returns from `run()`.
+    - Examples: `http2_basic` (9065), `http2_logger` (9034), `grpc_server` (9036, was 9032),
+      `grpc_location_server` (9038), `grpc_timeout` (9037), `grpc_multi_server` (9042), and
+      `grpc_logger` (9035).
+
+    ---
+
+- **`zix.Tcp`** (server):
+    - Ported to `src/zix/tcp/` for Zig 0.17.
+    - Breaking: `zix.Tcp.Server` is a plain struct. `init`, `initArgs`, `initFramed`,
+      and `initFramedArgs` keep their call shape and return `Error!Server`.
+    - Breaking: errors follow `ZixTcp_<Module>_<Condition>`. `error.ZixPortNotConfigured`
+      is now `ZixTcp_Server_PortNotConfigured`, `error.ZixDispatchModelUnsupported` is now
+      `ZixTcp_Server_DispatchModelUnsupported`, and `frameRespond` returns
+      `ZixTcp_Frame_BrokenPipe` or `ZixTcp_Frame_TooLarge`.
+    - Breaking: `zix.Tcp.Client` and `zix.Tcp.ClientConfig` are removed, the client moves
+      to `zix.Client.Tcp` (not ported yet). `zix.Tcp.Http` is removed.
+    - The `.URING` framed path has no fallback: a ring that cannot be created fails `run()`
+      with `ZixTcp_Server_SetupFailed` (was a fallback to `.EPOLL`).
+    - `.EPOLL` binds every worker listener before any worker starts, so a bind failure
+      returns from `run()`.
+    - `.ASYNC` logs an accept error and keeps accepting (was: the loop stopped).
+    - `reuseport_cbpf` is kept but has no effect. CPU pinning is not ported.
+    - `worker_stack_size_bytes` (512 KiB) is applied to the `.EPOLL` and `.URING` worker
+      threads.
+    - `--ip` and `--port` overrides are skipped on WASI too (was Windows only).
+    - Example: `examples/tcp_server.zig`, built with `zig build zix-example-tcp`.
+    - Docs: `docs/hld-tcp-*.md`, `docs/lld-tcp-*.md`, and the README raw TCP section.
+
+    ---
+
+- **`zix.Uds`** (server):
+    - Ported to `src/zix/uds/` for Zig 0.17.
+    - Breaking: `zix.Uds.Server` is a plain struct. `init(handler, config)` keeps its call
+      shape and returns `Error!Server`.
+    - Breaking: errors follow `ZixUds_Server_<Condition>`. `error.ZixUdsNotSupported` is now
+      `ZixUds_Server_Unsupported`, `error.ZixPathEmpty` is now `ZixUds_Server_PathEmpty`,
+      `error.ZixUdsPathInvalid` is now `ZixUds_Server_PathInvalid`, and
+      `error.ZixUdsListenFailed` is now `ZixUds_Server_ListenFailed`.
+    - `run()` rejects `max_recv_buf` 0 with `ZixUds_Server_MaxRecvBufZero`.
+    - Breaking: `zix.Uds.Client` and `zix.Uds.ClientConfig` are removed, the client moves to
+      `zix.Client.Uds` (not ported yet).
+    - Example: `examples/uds_server.zig`, built with `zig build zix-example-uds`.
+      `uds_http` waits on the client.
+
+    ---
+
+- **`zix.Channel`**:
+    - Ported to `src/zix/channel/` for Zig 0.17.
+    - Breaking: `zix.Channel` is a type-erased struct:
+      `var channel: zix.Channel = try .init(allocator, T, capacity)`, then
+      `send(io, T, value)`, `recv(io, T)`, `close(io)`, and `deinit()`. `zix.Channel(T)`
+      is removed.
+    - Breaking: `error.ZixClosed` is now `ZixChannel_Channel_Closed`, and an allocation
+      failure is `ZixChannel_Channel_OutOfMemory`. A `T` other than the init type is the new
+      `ZixChannel_Channel_TypeMismatch`.
+    - The Debug init print is removed.
+    - Examples: `channel_basic`, `channel_worker_pool`, `channel_pipeline`, `channel_ipc_a`,
+      and `channel_ipc_b`, built with `zig build zix-example-channel`.
+
+    ---
+
 - **`jzon` 0.2.0**:
     - Ported to `src/jzon` as a standalone package for Zig 0.17, also exported as `zix.jzon`.
     - Breaking: JSON moves under `jzon.json`. `jzon.serialize` is now
@@ -317,6 +400,19 @@ __**Fix:**__
 - `jzon.lastFailure()` could show the field of an earlier failure after a later parse
   failed without naming a field. Every JSON path now records the new failure:
   `.STD` an empty one, `.SCANNER` and `.GENERATED` the byte where the parse stopped.
+
+- `zix.Tcp` `.URING` framed path: a failed send kept `inflight` set, so the connection
+  was never closed. It now closes at once.
+
+- `zix.Grpc` `.URING`: a failed ring send kept `inflight` set, so the connection was never
+  freed. It now closes at once.
+
+- `zix.Grpc` protobuf: `decodeVarint` dropped the bits of a 10th byte, the encoders wrote
+  past a small buffer, and `MessageReader` could panic on a length past the buffer or a
+  field number past u32. They now return `Overflow`, `BufferFull`, `UnexpectedEOF`, and
+  `FieldNumberTooLarge`.
+
+- `grpc-timeout` panicked on a value past the range (`99999999H`). It is now `Overflow`.
 
 <br>
 
