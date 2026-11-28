@@ -113,7 +113,7 @@ __**Update:**__
   client.
 
 - `zix.utils.IgnoreSigpipe` ignores SIGPIPE process-wide. `run()` of `zix.Http1`,
-  `zix.Http2`, `zix.Grpc`, `zix.Uds`, and `zix.Tcp` calls it.
+  `zix.Http2`, `zix.Grpc`, `zix.Uds`, `zix.Tcp`, and `zix.Fix` calls it.
 
     ---
 
@@ -285,6 +285,39 @@ __**Update:**__
 
     ---
 
+- **`zix.Fix`** (server):
+    - Ported to `src/zix/tcp/fix/` for Zig 0.17, under `.ASYNC`, `.EPOLL`, and `.URING`.
+    - Breaking: errors follow `ZixFix_<Module>_<Condition>`. `error.ZixPortNotConfigured` is
+      now `ZixFix_Server_PortNotConfigured`, `error.ZixDispatchModelUnsupported` is now
+      `ZixFix_Server_DispatchModelUnsupported`, `error.ZixFixListenFailed` is now
+      `ZixFix_Server_ListenFailed`, and `error.ZixFixWorkerSetupFailed` is now
+      `ZixFix_Server_SetupFailed`.
+    - Breaking: `res.sendMessage` returns `ZixFix_Response_MessageTooLarge` or
+      `ZixFix_Response_BrokenPipe` (was `error.ZixFixMessageTooLarge` or
+      `error.BrokenPipe`). `parseFields` returns `ZixFix_Parser_BadTag` or
+      `ZixFix_Parser_TooManyFields`, `buildMessage` returns `ZixFix_Builder_MessageTooLarge`
+      (was `error.NoSpaceLeft`), and `serveConn` returns `ZixFix_Serve_MessageTooLarge` (was
+      `error.ZixMessageTooLarge`).
+    - Breaking: `zix.Fix.Client` and `zix.Fix.ClientConfig` are removed, the client moves
+      to `zix.Client.Fix` (not ported yet).
+    - `.URING` has no fallback: a ring that cannot be created fails `run()` with
+      `ZixFix_Server_SetupFailed` (was a fallback to `.EPOLL`).
+    - `.URING` sends the idle heartbeat (TestRequest, then Logout) on a per-worker ring
+      timer. It was not driven on the ring before.
+    - `.EPOLL` and `.URING` bind every worker listener before any worker starts, so a bind
+      failure returns from `run()`. Workers are pinned per CPU and `reuseport_cbpf` attaches
+      CPU steering.
+    - `serveConn` reads one buffered fill at a time (was one `takeByte` per byte).
+    - `.ASYNC` logs a failed accept at WARN and keeps accepting, only a canceled or closed
+      listener ends `run()` (was: any accept error except `ConnectionAborted` ended it).
+      Open sessions are canceled when `run()` returns.
+    - Example: `examples/fix_server.zig` (9048) and `examples/fix_server_trading.zig` (9053),
+      built with `zig build zix-example-fix`. The trading example writes `orders.jsonl` on
+      every target (was skipped on Windows).
+    - Docs: `docs/hld-fix-*.md`, `docs/lld-fix-*.md`, and the README FIX section.
+
+    ---
+
 - **`zix.Uds`** (server):
     - Ported to `src/zix/uds/` for Zig 0.17.
     - Breaking: `zix.Uds.Server` is a plain struct. `init(handler, config)` keeps its call
@@ -413,6 +446,9 @@ __**Fix:**__
   `FieldNumberTooLarge`.
 
 - `grpc-timeout` panicked on a value past the range (`99999999H`). It is now `Overflow`.
+
+- `zix.Fix` Logon: a SenderCompID longer than 64 bytes was written past the session
+  buffer. The Logon is now refused and the connection closes.
 
 <br>
 
