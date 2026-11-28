@@ -37,8 +37,6 @@ const Reader = @import("wire/Reader.zig");
 const Writer = @import("wire/Writer.zig");
 const Alert = @import("alert/description.zig").Alert;
 const HandshakeType = @import("handshake/handshake_type.zig").HandshakeType;
-const ClientHello = @import("handshake/ClientHello.zig");
-const ServerHelloParams = @import("handshake/ServerHelloParams.zig");
 const CipherSuite = @import("cipher_suite.zig").CipherSuite;
 const NamedGroup = @import("named_group.zig").NamedGroup;
 const ExtensionType = @import("extension_type.zig").ExtensionType;
@@ -220,6 +218,12 @@ fn writeSupportedVersions(writer: *Writer) void {
 
 // --------------------------------------------------------- //
 // Public:
+
+/// A parsed ClientHello: offered versions, ciphers, groups, key shares, SNI.
+pub const ClientHello = @import("handshake/ClientHello.zig");
+
+/// What `negotiate` picked for the ServerHello: cipher, group, key share.
+pub const ServerHelloParams = @import("handshake/ServerHelloParams.zig");
 
 /// The ways a ClientHello parse fails. `parseClientHello` turns each into an alert.
 pub const Error = error{
