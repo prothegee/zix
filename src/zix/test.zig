@@ -91,6 +91,32 @@ test {
     _ = @import("tcp/http1/connection.zig");
     _ = @import("tcp/http1/date.zig");
     _ = @import("tcp/http1/dispatch/async.zig");
+    _ = @import("udp/ClientRecord.zig");
+    _ = @import("udp/Config.zig");
+    _ = @import("udp/args.zig");
+    _ = @import("udp/datagram/Datagram.zig");
+    _ = @import("udp/datagram/PortableSink.zig");
+    _ = @import("udp/datagram/RecvBatch.zig");
+    _ = @import("udp/datagram/SendBatch.zig");
+    _ = @import("udp/datagram/address.zig");
+    _ = @import("udp/datagram/gso.zig");
+    _ = @import("udp/datagram/socket.zig");
+    _ = @import("udp/dispatch/WorkerCtx.zig");
+    _ = @import("udp/dispatch/async.zig");
+    _ = @import("udp/endianness.zig");
+    _ = @import("udp/feedback.zig");
+    _ = @import("udp/handler.zig");
+    _ = @import("udp/log.zig");
+    _ = @import("udp/packet.zig");
+    _ = @import("udp/serve.zig");
+    _ = @import("udp/server.zig");
+    _ = @import("udp/Sink.zig");
+    _ = @import("udp/Udp.zig");
+    _ = @import("udp/raw.zig");
+    if (builtin.target.os.tag == .linux) {
+        _ = @import("udp/dispatch/epoll.zig");
+        _ = @import("udp/dispatch/uring.zig");
+    }
     if (builtin.target.os.tag == .linux) {
         _ = @import("tcp/dispatch/UringWorker.zig");
         _ = @import("tcp/dispatch/epoll.zig");
@@ -330,6 +356,7 @@ test {
     _ = @import("utils/pwhash/scrypt.zig");
     _ = @import("utils/socket/pair.zig");
     _ = @import("utils/socket/path.zig");
+    _ = @import("utils/socket/poll.zig");
     _ = @import("utils/static/StaticCache.zig");
     _ = @import("utils/static/StaticCacheRegistry.zig");
     _ = @import("utils/static/StaticHit.zig");
