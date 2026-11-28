@@ -254,25 +254,25 @@ ICE-lite, DTLS 1.2, data channel SCTP, forwarding media SRTP opsional, semuanya 
 | tick_interval_ms | 250 | seberapa sering engine melihat peer-nya saat tidak ada datagram datang | CPU saat idle, dan batas bawah keterlambatan retransmit | turunkan untuk timer lebih ketat, naikkan untuk menenangkan server idle | lebih banyak bangun di server idle | retransmit atau pelepasan idle bisa terlambat sebesar ini | waktu tunggu diturunkan dari deadline dan dibatasi nilai ini, jadi ini juga biaya server yang sepenuhnya sunyi |
 | logger | null | logger opsional untuk baris lifecycle | | pasang untuk logging | | | engine bisu tanpa logger, dan itu default yang keliru untuk demo browser |
 
-## FIX (`FixServerConfig`)
+## FIX (`zix.Fix.ServerConfig`)
 
 | field | default | fungsi | dampak performa | cara menyetel | jika lebih kecil | jika lebih besar | konsekuensi salah atur |
 | :- | :- | :- | :- | :- | :- | :- | :- |
 | io | wajib | backend std.Io | | | | | |
 | ip | wajib | alamat bind | | | | | |
-| port | wajib | port bind, non-zero | | | | | nilai nol ditolak |
+| port | wajib | port bind, non-zero | | | | | nilai nol ditolak saat init |
 | comp_id | wajib | SenderCompID server (tag 49) | | | | | wajib untuk sesi FIX |
-| dispatch_model | wajib | model concurrency | menentukan strategi | `.EPOLL`/`.URING` di Linux untuk skala | | | di luar Linux hanya `.ASYNC` yang jalan |
+| dispatch_model | wajib | model concurrency | menentukan strategi | `.EPOLL`/`.URING` di Linux untuk skala | | | di luar Linux hanya `.ASYNC` yang jalan, `.IOCP` dan `.KQUEUE` ditolak, `.URING` tidak fallback ke `.EPOLL` |
 | kernel_backlog | 1024 | TCP listen backlog | antrian accept kernel | naikkan saat lonjakan | koneksi dibuang | lebih banyak memori kernel | terlalu kecil membuang koneksi |
-| workers | 0 | worker accept/event-loop, 0 = cpu_count | paralelisme | biarkan 0 (otomatis) | lebih sedikit core | context-switching | diabaikan oleh `.ASYNC` |
-| worker_stack_size_bytes | 524288 | stack worker thread untuk handler thread .EPOLL dan .URING | RSS per thread (demand-paged) | naikkan untuk handler dalam, turunkan untuk memangkas RSS | stack overflow pada handler dalam | RSS terbuang per worker | biaya rendah sampai kedalamannya dipakai |
-| reuseport_cbpf | false | steering SO_ATTACH_REUSEPORT_CBPF (.EPOLL / .URING): koneksi baru masuk ke listener index = CPU penerima mod workers alih-alih hash 4-tuple | penempatan koneksi (per SYN, tanpa biaya hot-path) | aktifkan pada host multi-core agar koneksi dilayani pada core yang menerimanya | | | no-op bila kernel tidak punya opsi ini (pra-4.5) |
-| uring_send_buf_size | 65536 | buffer send per koneksi untuk dispatch model .URING | memori per koneksi pada .URING | naikkan untuk balasan lebih besar, turunkan untuk memperkecil memori per koneksi | lebih banyak pertumbuhan buffer pada balasan besar | lebih banyak memori per koneksi | tanpa efek pada dispatch model lain |
-| uring_max_conns_per_worker | 65536 | koneksi konkuren maksimum yang dilacak satu worker .URING (slab terindeks fd) | slab per worker, demand-paged | naikkan untuk concurrency sangat tinggi, turunkan untuk memperkecil slab | koneksi ditolak melewati cap | slab awal lebih besar (demand-paged) | hanya model .URING |
+| workers | 0 | jumlah worker untuk .EPOLL / .URING, 0 = jumlah CPU yang boleh dipakai proses ini, setiap worker di-pin ke slot CPU-nya | paralelisme | biarkan 0 (otomatis) | lebih sedikit core | context-switching | diabaikan oleh `.ASYNC` |
+| worker_stack_size_bytes | 524288 | stack setiap thread worker .EPOLL / .URING. Di .URING handler berjalan di stack ini, di .EPOLL sesi berjalan sebagai io task | RSS per thread (demand-paged) | naikkan untuk handler yang dalam di .URING, turunkan untuk memangkas RSS | stack overflow pada handler yang dalam di .URING | RSS terbuang per worker | biaya rendah sampai kedalamannya dipakai |
+| reuseport_cbpf | false | steering SO_ATTACH_REUSEPORT_CBPF (.EPOLL / .URING): koneksi baru masuk ke listener index = CPU penerima mod workers alih-alih hash 4-tuple | penempatan koneksi (per SYN, tanpa biaya hot-path) | aktifkan pada host multi-core agar koneksi dilayani pada core yang menerimanya | | | kernel yang menolaknya tetap memakai hash default, baris WARN dicatat |
+| uring_send_buf_size | 65536 | buffer send per koneksi untuk dispatch model .URING | memori per koneksi pada .URING | naikkan untuk balasan lebih besar, turunkan untuk memperkecil memori per koneksi | balasan yang lebih besar melewati buffer dan ditulis langsung | lebih banyak memori per koneksi | tanpa efek pada dispatch model lain |
+| uring_max_conns_per_worker | 65536 | koneksi konkuren maksimum yang dilacak satu worker .URING (slab terindeks fd) | slab per worker, demand-paged | naikkan untuk concurrency sangat tinggi, turunkan untuk memperkecil slab | koneksi ditutup melewati cap | slab awal lebih besar (demand-paged) | hanya model .URING |
 | default_heartbeat_secs | 30 | HeartBtInt default (detik) yang dikirim di respons Logon saat klien tidak mengisi tag 108 | bukan perf, liveness sesi | naikkan untuk mengurangi trafik heartbeat, turunkan untuk deteksi dead-peer lebih cepat | lebih banyak pesan heartbeat | deteksi sesi mati lebih lambat | hanya dipakai saat klien tidak mengisi tag 108 |
-| heartbeat_timeout_ms | 0 | ms sebelum mengirim TestRequest, lalu Logout bila tak ada balasan, 0 = nonaktif | liveness sesi | turunkan untuk deteksi sesi mati lebih cepat | lebih banyak trafik heartbeat, deteksi lebih cepat | lebih lambat mendeteksi sesi mati | hanya berlaku setelah Logon |
-| conn_timeout_ms | 0 | tutup idle (ms) saat heartbeat off, 0 = nonaktif | liveness sesi | atur saat tidak memakai heartbeat | koneksi ditutup lebih cepat | sesi idle menggantung | tidak mengirim TestRequest sebelum menutup |
-| handler_timeout_ms | 0 | budget handler per pesan (ms), 0 = nonaktif | deadline kooperatif | atur untuk membatasi handler lambat | handler diputus lebih cepat | handler lambat berjalan lebih lama | Route.timeout_ms per-route menimpa ini |
+| heartbeat_timeout_ms | 0 | ms sebelum mengirim TestRequest, lalu Logout bila tak ada balasan, 0 = nonaktif | liveness sesi | turunkan untuk deteksi sesi mati lebih cepat | lebih banyak trafik heartbeat, deteksi lebih cepat | lebih lambat mendeteksi sesi mati | TestRequest hanya setelah Logon, sebelum Logon diam menutup di .ASYNC / .EPOLL. .URING memeriksanya dengan satu timer per worker. Di Windows turun menjadi read yang memblokir |
+| conn_timeout_ms | 0 | tutup idle (ms) saat heartbeat off, 0 = nonaktif | liveness sesi | atur saat tidak memakai heartbeat | koneksi ditutup lebih cepat | sesi idle menggantung | tidak mengirim TestRequest sebelum menutup. .URING tidak menerapkannya, di Windows turun menjadi read yang memblokir |
+| handler_timeout_ms | 0 | budget handler per pesan (ms), 0 = nonaktif | deadline kooperatif | atur untuk membatasi handler lambat | handler diputus lebih cepat | handler lambat berjalan lebih lama | Route.timeout_ms per-route hanya bisa memperketatnya |
 | logger | null | logger opsional, lifecycle plus session() per pesan | | pasang untuk logging | | | |
 
 ## UDS (`UdsServerConfig`)
