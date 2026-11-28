@@ -96,7 +96,7 @@ Enum `DispatchModel` memilih `runAsync` / `runPool` / `runMixed` / `runEpoll` / 
 <br>
 
 **Callback Handler (Function Pointer):**<br>
-Handler request, frame, dan session adalah function pointer biasa (`HandlerFn`, `FrameFn`, callback session FIX) (`fix/core.zig`).
+Handler request, frame, dan session adalah function pointer biasa (`HandlerFn`, `FrameFn`, callback session FIX) (`tcp/fix/handler.zig`).
 
 > Gunakan ketika engine memiliki loop-nya dan pengguna hanya menyediakan body per-event.
 
@@ -138,7 +138,7 @@ Codec `user_data` io_uring mengemas slot ber-key fd yang dijaga oleh sebuah gene
 <br>
 
 **Resumable State Machine:**<br>
-H2 termultipleks (gRPC) dan session FIX menyimpan state per-connection yang resumable, sehingga satu worker menggerakkan banyak koneksi (`grpc/server.zig`, `fix/core.zig`).
+H2 termultipleks (gRPC) dan session FIX menyimpan state per-connection yang resumable, sehingga satu worker menggerakkan banyak koneksi (`grpc/server.zig`, `tcp/fix/ring.zig`).
 
 > Gunakan ketika sebuah protokol membentang banyak round-trip pada satu koneksi non-blocking.
 
@@ -183,4 +183,4 @@ Member enum default-nya UPPER_CASE. Pengecualiannya bukan pilihan bebas, melaink
 | Protocol-mirroring | ikuti spec sumber | WebSocket `Opcode` mengikuti RFC 6455 (continuation, text, binary, ping, pong), FIX `Tag` mengikuti nama field FIX (ClOrdID, MsgSeqNum, BeginString) |
 | Internal control-flow | lower_case snake | `ConnOutcome` / `ReqOutcome` / `FrameOutcome` (keep_alive, close), `MuxPhase`, ring `OpKind` (accept, recv, send) |
 
-> FIX `Tag` PascalCase secara sengaja: member-nya adalah nama field spec FIX verbatim, jadi tidak boleh di-rename sampai komunitas FIX memperbarui spec (lihat catatan pada `Tag` di `tcp/fix/core.zig`).
+> FIX `Tag` PascalCase secara sengaja: member-nya adalah nama field spec FIX verbatim, jadi tidak boleh di-rename sampai komunitas FIX memperbarui spec (lihat catatan pada `Tag` di `tcp/fix/tag.zig`).
