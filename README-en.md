@@ -535,7 +535,7 @@ Buffer, socket, timeout, and cache fields keep the same names wherever a protoco
 | `max_recv_buf` | `usize` | every server engine (per-frame cap, read buffer, or datagram slot per engine) |
 | `large_body_recv_buf` | `usize` | `zix.Http1` |
 | `busy_poll_us` | `u32` | `zix.Http1`, `zix.Http2`, `zix.Grpc`, `zix.Udp` raw, `zix.Http3` |
-| `reuseport_cbpf` | `bool` | every server engine except `zix.Uds` (`.EPOLL` / `.URING` listener or socket groups) |
+| `reuseport_cbpf` | `bool` | every server engine except `zix.Uds` (`.EPOLL` / `.URING` listener or socket groups). Reserved with no effect on `zix.Tcp` |
 | `conn_timeout_ms` | `u32` | `zix.Http1`, `zix.Fix`, `zix.Udp` |
 | `handler_timeout_ms` | `u32` | `zix.Http1`, `zix.Grpc`, `zix.Fix` |
 | `response_cache` and the four `cache_*` fields | see [Response Cache Awareness](#response-cache-awareness-response_cache) | `zix.Http1`, `zix.Grpc` |
@@ -1652,9 +1652,9 @@ The two paths are required, the rest default to a secure posture (TLS 1.2 floor,
 
 ### Raw TCP
 
-> TBD: not ported to zix 0.6.x yet. This section still describes zix 0.5.x.
+> TBD: the TCP client (`zix.Client.Tcp`) is not ported to zix 0.6.x yet. The server below is.
 
-`zix.Tcp` is a raw TCP stream server and client. The handler is baked into the server type at `init` and `io` is a config field, so `run()` takes no argument (). The per-connection handler owns the stream and runs under `.ASYNC` / `.EPOLL`. For the completion-based `.URING` ring there is a separate per-frame callback path, `initFramed`. Default frame format: 4-byte big-endian length prefix.
+`zix.Tcp` is a raw TCP stream server. The callback is set at `init` and `io` is a config field, so `run()` takes no argument. A server takes one of two callback shapes: a per-connection `HandlerFn` that owns the stream (`.ASYNC`, `.EPOLL`), or a per-frame `FrameFn` that the engine calls once per frame (`.ASYNC`, `.EPOLL`, and natively on the `.URING` ring). Frame format: 4-byte big-endian length prefix.
 
 ```zig
 const std = @import("std");
@@ -1662,79 +1662,74 @@ const zix = @import("zix");
 
 fn myHandler(stream: std.Io.net.Stream, io: std.Io) void {
     defer stream.close(io);
+
     var rbuf: [4100]u8 = undefined;
     var rdr = stream.reader(io, &rbuf);
     var buf: [4096]u8 = undefined;
+
     while (true) {
         const len = rdr.interface.takeVarInt(u32, .big, 4) catch return;
         if (len == 0 or len > buf.len) return;
+
         rdr.interface.readSliceAll(buf[0..len]) catch return;
+
         const msg = buf[0..len];
-        _ = msg; // process msg
-        // write response with stream.writer()
+        _ = msg; // process msg, write the reply with stream.writer()
     }
 }
 
 pub fn main(process: std.process.Init) !void {
-    // handler is baked into the server type at init, io lives in config, run() takes no argument
+    // the handler is set at init, io lives in config, run() takes no argument
     var server = try zix.Tcp.Server.init(myHandler, .{
-        .io   = process.io,
-        .ip   = "127.0.0.1",
+        .io = process.io,
+        .ip = "127.0.0.1",
         .port = 9300,
         .dispatch_model = .ASYNC,
     });
     defer server.deinit();
+
     try server.run();
-    // built-in echo default is explicit: zix.Tcp.Server.init(zix.Tcp.echoHandler, .{ ... })
+    // the built-in echo is passed explicitly: zix.Tcp.Server.init(zix.Tcp.echoHandler, .{ ... })
 }
 ```
 
-**Per-frame callback (`.URING` ring):** when the handler does not need to own the connection, register a `FrameFn` that the engine calls once per decoded frame. This is the only path that runs natively on the io_uring ring:
+**Per-frame callback (`.URING` ring):** when the handler does not need to own the connection, register a `FrameFn` that the engine calls once per decoded frame, and reply with `zix.Tcp.frameRespond`. This is the only shape that runs natively on the io_uring ring:
 
 ```zig
 fn onFrame(payload: []const u8, fd: std.posix.fd_t) void {
-    _ = payload; // engine owns the connection; reply on fd
-    _ = fd;
+    zix.Tcp.frameRespond(fd, payload) catch return; // echo the frame back
 }
 
 var server = try zix.Tcp.Server.initFramed(onFrame, .{
-    .io   = process.io,
-    .ip   = "127.0.0.1",
+    .io = process.io,
+    .ip = "127.0.0.1",
     .port = 9304,
     .dispatch_model = .URING,
 });
 defer server.deinit();
+
 try server.run();
 ```
 
-**Frame format:** `[u32 big-endian payload_len][payload bytes]`. Both the built-in `echoHandler` and `TcpClient.sendMsg`/`recvMsg` use this format.
+**Frame format:** `[u32 big-endian payload_len][payload bytes]`. The built-in `echoHandler` and the framed path use this format.
 
-**TcpClient:**
+**Client:** the raw TCP client moves to `zix.Client.Tcp` and is not ported yet.
+
+**CLI arg override** (no rebuild needed): `initArgs` / `initFramedArgs` are `init` / `initFramed` plus `--ip` / `--port` parsing from `process.minimal.args`, so one built binary can bind a different address or port. The example uses the plain `initFramed`. Reach for the `Args` variants only when a runtime override is needed.
 
 ```zig
-var client = try zix.Tcp.Client.connect(.{
-    .ip   = "127.0.0.1",
+var server = try zix.Tcp.Server.initArgs(myHandler, .{
+    .io = process.io,
+    .ip = "127.0.0.1",
     .port = 9300,
-}, io);
-defer client.deinit(io);
-
-try client.sendMsg(io, "hello");
-var buf: [4096]u8 = undefined;
-const reply = try client.recvMsg(io, &buf);
+    .dispatch_model = .ASYNC,
+}, process.minimal.args);
 ```
 
-**CLI arg override** (no rebuild needed): `initArgs` / `initFramedArgs` are `init` / `initFramed` plus `--ip` / `--port` parsing from `process.minimal.args`, so one built binary can bind a different address or port. The examples use the plain `init` / `initFramed`. Reach for the `Args` variants only when a runtime override is needed.
-
-```zig
-var server = try zix.Tcp.Server.initArgs(myHandler, .{ .io = process.io, .ip = "127.0.0.1", .port = 9300 }, process.minimal.args);
-var client = try zix.Tcp.Client.connectArgs(.{ .ip = "127.0.0.1", .port = 9300 }, io, process.minimal.args);
-```
-
-**When to use:** reach for `zix.Tcp` when the wire protocol is custom: a custom binary framing, a private RPC, a proxy, or a probe where HTTP/gRPC overhead is unwanted. Use the per-connection handler (`init`) for stateful, request/response or streaming sessions where the handler drives the socket. Use the per-frame `initFramed` callback when the work is stateless per frame and the `.URING` ring is wanted (engine owns the connection, the callback never blocks). For same-host IPC only, prefer `zix.Uds`. For request routing or browsers, prefer `zix.Http1`.
+**When to use:** reach for `zix.Tcp` when the wire protocol is custom: a custom binary framing, a private RPC, a proxy, or a probe where HTTP/gRPC overhead is unwanted. Use the per-connection handler (`init`) for stateful, request/response or streaming sessions where the handler drives the socket. Use the per-frame `initFramed` callback when the work is stateless per frame and the `.URING` ring is wanted (the callback never owns the connection and never blocks). For same-host IPC only, prefer `zix.Uds`. For request routing or browsers, prefer `zix.Http1`.
 
 **Examples:**
 - [examples/tcp_server.zig](examples/tcp_server.zig)
-- [examples/tcp_client.zig](examples/tcp_client.zig)
 
 [`docs/hld-tcp-en.md`](docs/hld-tcp-en.md) for details.
 
