@@ -113,6 +113,12 @@ __**Update:**__
 
 - `zix.Utils.Charsets` adalah sumber untuk string charset yang berulang.
 
+- `zix.utils.SocketPath` menghasilkan path socket lokal absolut untuk server dan
+  client-nya.
+
+- `zix.utils.IgnoreSigpipe` mengabaikan SIGPIPE untuk seluruh proses. `run()` milik
+  `zix.Http1`, `zix.Http2`, `zix.Grpc`, `zix.Uds`, dan `zix.Tcp` memanggilnya.
+
     ---
 
 - **`zix.Http1`**:
@@ -237,6 +243,84 @@ __**Update:**__
 
     ---
 
+- **`zix.Http2` dan `zix.Grpc`** (server):
+    - Di-port ke `src/zix/tcp/http2/` dan `src/zix/tcp/http2/grpc/` untuk Zig 0.17, di
+      `.ASYNC`, `.EPOLL`, dan `.URING`.
+    - Breaking: error mengikuti `ZixHttp2_<Module>_<Condition>`. `error.ZixPortNotConfigured`
+      sekarang `ZixHttp2_Server_PortNotConfigured`, dan `ZixHttp2_GrpcServer_PortNotConfigured`
+      di gRPC.
+    - Breaking: deadline gRPC adalah `ctx.deadline` (`?std.Io.Clock.Timestamp`), diatur
+      dengan `ctx.setTimeout`. `ctx.deadline_ns` dan `wallClockNs` dihapus.
+    - Breaking: `zix.Grpc.Client`, `ClientConfig`, dan `ClientResponse` dihapus, client
+      pindah ke `zix.Client.Grpc` (belum di-port).
+    - `Context` http2 mendapat field `logger`.
+    - `grpc-timeout` hanya menerima digit 0-9, maksimal 8 digit, dan menolak 0.
+    - `.URING` tanpa fallback: ring yang tidak bisa dibuat menggagalkan `run()` (dulu
+      fallback ke `.EPOLL`).
+    - `.EPOLL` dan `.URING` mem-bind semua listener worker sebelum worker mana pun mulai,
+      sehingga kegagalan bind kembali dari `run()`.
+    - Contoh: `http2_basic` (9065), `http2_logger` (9034), `grpc_server` (9036, dulu 9032),
+      `grpc_location_server` (9038), `grpc_timeout` (9037), `grpc_multi_server` (9042), dan
+      `grpc_logger` (9035).
+
+    ---
+
+- **`zix.Tcp`** (server):
+    - Di-port ke `src/zix/tcp/` untuk Zig 0.17.
+    - Breaking: `zix.Tcp.Server` adalah struct biasa. `init`, `initArgs`, `initFramed`,
+      dan `initFramedArgs` mempertahankan bentuk pemanggilannya dan mengembalikan
+      `Error!Server`.
+    - Breaking: error mengikuti `ZixTcp_<Module>_<Condition>`. `error.ZixPortNotConfigured`
+      sekarang `ZixTcp_Server_PortNotConfigured`, `error.ZixDispatchModelUnsupported`
+      sekarang `ZixTcp_Server_DispatchModelUnsupported`, dan `frameRespond` mengembalikan
+      `ZixTcp_Frame_BrokenPipe` atau `ZixTcp_Frame_TooLarge`.
+    - Breaking: `zix.Tcp.Client` dan `zix.Tcp.ClientConfig` dihapus, client pindah ke
+      `zix.Client.Tcp` (belum di-port). `zix.Tcp.Http` dihapus.
+    - Jalur framed `.URING` tanpa fallback: ring yang tidak bisa dibuat menggagalkan `run()`
+      dengan `ZixTcp_Server_SetupFailed` (dulu fallback ke `.EPOLL`).
+    - `.EPOLL` mem-bind semua listener worker sebelum worker mana pun mulai, sehingga
+      kegagalan bind kembali dari `run()`.
+    - `.ASYNC` mencatat error accept dan tetap menerima koneksi (dulu: loop berhenti).
+    - `reuseport_cbpf` dipertahankan tetapi tidak berefek. CPU pinning tidak di-port.
+    - `worker_stack_size_bytes` (512 KiB) diterapkan ke thread worker `.EPOLL` dan `.URING`.
+    - Override `--ip` dan `--port` juga dilewati di WASI (dulu hanya Windows).
+    - Contoh: `examples/tcp_server.zig`, di-build dengan `zig build zix-example-tcp`.
+    - Docs: `docs/hld-tcp-*.md`, `docs/lld-tcp-*.md`, dan bagian raw TCP di README.
+
+    ---
+
+- **`zix.Uds`** (server):
+    - Di-port ke `src/zix/uds/` untuk Zig 0.17.
+    - Breaking: `zix.Uds.Server` adalah struct biasa. `init(handler, config)`
+      mempertahankan bentuk pemanggilannya dan mengembalikan `Error!Server`.
+    - Breaking: error mengikuti `ZixUds_Server_<Condition>`. `error.ZixUdsNotSupported`
+      sekarang `ZixUds_Server_Unsupported`, `error.ZixPathEmpty` sekarang
+      `ZixUds_Server_PathEmpty`, `error.ZixUdsPathInvalid` sekarang
+      `ZixUds_Server_PathInvalid`, dan `error.ZixUdsListenFailed` sekarang
+      `ZixUds_Server_ListenFailed`.
+    - `run()` menolak `max_recv_buf` 0 dengan `ZixUds_Server_MaxRecvBufZero`.
+    - Breaking: `zix.Uds.Client` dan `zix.Uds.ClientConfig` dihapus, client pindah ke
+      `zix.Client.Uds` (belum di-port).
+    - Contoh: `examples/uds_server.zig`, di-build dengan `zig build zix-example-uds`.
+      `uds_http` menunggu client.
+
+    ---
+
+- **`zix.Channel`**:
+    - Di-port ke `src/zix/channel/` untuk Zig 0.17.
+    - Breaking: `zix.Channel` adalah struct type-erased:
+      `var channel: zix.Channel = try .init(allocator, T, capacity)`, lalu
+      `send(io, T, value)`, `recv(io, T)`, `close(io)`, dan `deinit()`. `zix.Channel(T)`
+      dihapus.
+    - Breaking: `error.ZixClosed` sekarang `ZixChannel_Channel_Closed`, dan kegagalan
+      alokasi adalah `ZixChannel_Channel_OutOfMemory`. `T` yang berbeda dari tipe saat init
+      adalah error baru `ZixChannel_Channel_TypeMismatch`.
+    - Print saat init di mode Debug dihapus.
+    - Contoh: `channel_basic`, `channel_worker_pool`, `channel_pipeline`, `channel_ipc_a`,
+      dan `channel_ipc_b`, di-build dengan `zig build zix-example-channel`.
+
+    ---
+
 - **`jzon` 0.2.0**:
     - Di-port ke `src/jzon` sebagai package mandiri untuk Zig 0.17,
       juga diekspor sebagai `zix.jzon`.
@@ -323,6 +407,19 @@ __**Fix:**__
 - `jzon.lastFailure()` bisa menampilkan field dari kegagalan sebelumnya setelah parse
   berikutnya gagal tanpa menyebut field. Setiap jalur JSON sekarang mencatat kegagalan
   yang baru: `.STD` kosong, `.SCANNER` dan `.GENERATED` byte tempat parse berhenti.
+
+- Jalur framed `.URING` di `zix.Tcp`: send yang gagal membiarkan `inflight` tetap terisi,
+  sehingga koneksi tidak pernah ditutup. Sekarang langsung ditutup.
+
+- `.URING` di `zix.Grpc`: send ring yang gagal membiarkan `inflight` tetap terisi,
+  sehingga koneksi tidak pernah dibebaskan. Sekarang langsung ditutup.
+
+- Protobuf `zix.Grpc`: `decodeVarint` membuang bit dari byte ke-10, encoder menulis
+  melewati buffer kecil, dan `MessageReader` bisa panic pada panjang yang melewati buffer
+  atau nomor field di atas u32. Sekarang masing-masing mengembalikan `Overflow`,
+  `BufferFull`, `UnexpectedEOF`, dan `FieldNumberTooLarge`.
+
+- `grpc-timeout` panic pada nilai di luar jangkauan (`99999999H`). Sekarang `Overflow`.
 
 <br>
 
