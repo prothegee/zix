@@ -93,13 +93,43 @@ Since 0.6.x these tests live in each source file under `src/zix/tcp/` and run th
 
 ### zix.Fix
 
+Since 0.6.x these tests live in each source file under `src/zix/tcp/fix/` and run through `src/zix/test.zig` (`zig build zix-unit_edge-test`). They also cover what the old integration, behaviour, and edge FIX files did. The client tests land with `zix.Client.Fix`.
+
 | Module | Coverage |
 | :- | :- |
-| `tcp/fix/config.zig` | `refAllDecls` + behavioral: `FixServerConfig` required fields (ip, port, comp_id), dispatch_model required (set explicitly), workers defaults to 0, kernel_backlog default 1024, heartbeat_timeout_ms defaults to 0, `FixClientConfig` required fields (ip, port, comp_id, target_comp_id) |
-| `tcp/fix/core.zig` | `refAllDecls` + behavioral: `parseFields` round-trip, `getField` lookup and null case, `computeChecksum` known vector, `verifyChecksum` valid/truncated/bad, `findMessageEnd` complete/partial/no-terminator, `buildMessage` produces valid checksum |
-| `tcp/fix/server.zig` | `refAllDecls` + behavioral: port zero -> `error.ZixPortNotConfigured`, valid config succeeds, deinit is safe |
-| `tcp/fix/client.zig` | `refAllDecls` + behavioral: `FixClient.connect` port zero -> `error.ZixPortNotConfigured` |
-| `tcp/fix/router.zig` | `refAllDecls` + behavioral: dispatch calls the matching handler, no match leaves the handler uncalled, route timeout sets `deadline_ns` |
+| `tcp/fix/Config.zig` | the caller address, comp_id, and dispatch model kept, every default (kernel_backlog 1024, workers 0, worker_stack_size_bytes 512 KiB, reuseport_cbpf false, uring_send_buf_size 64 KiB, uring_max_conns_per_worker 65536, default_heartbeat_secs 30, timeouts 0, logger null) |
+| `tcp/fix/ServeOpts.zig` | every default (logger null, default_heartbeat_secs 30, timeouts 0, handler null) |
+| `tcp/fix/wire.zig` | SOH 0x01, VERSION FIX.4.2, MAX_FIELDS 64, MAX_MSG_SIZE 8192 |
+| `tcp/fix/tag.zig` | header, trailer, and session values follow the FIX spec, the highest listed value is NoLegs, an unlisted value round trips |
+| `tcp/fix/msg_type.zig` | session, FIX 4.0, 4.2, and 4.3 values follow the FIX spec, FIX 4.4 values are two characters |
+| `tcp/fix/Field.zig` | keeps tag and value, accepts an unlisted tag |
+| `tcp/fix/BuildField.zig` | keeps tag and value, accepts an empty value |
+| `tcp/fix/parser.zig` | findMessageEnd (empty, no tag 10, unterminated tag 10, one message, the first of two), trailerStart, parseFields (every pair, values borrow the buffer, a trailing field without SOH skipped, an empty value, non-numeric and past u16 tags are BadTag, past the output is TooManyFields, an exact fill), getField (found, the first of a repeated tag, absent), seqNum (read, missing, non-numeric) |
+| `tcp/fix/checksum.zig` | empty is 0, the sum wraps at 256, a known value, verify accepts a match and a value without leading zeros, rejects a wrong, missing, unterminated, non-numeric, or past 255 value |
+| `tcp/fix/builder.zig` | the checksum verifies, the message parses back, it ends where findMessageEnd says, the exact bytes of a Heartbeat, BodyLength from tag 35 through the SOH before tag 10, a tampered byte fails, a small buffer, a body past MAX_MSG_SIZE, and no room for tag 10 are MessageTooLarge |
+| `tcp/fix/clock.zig` | wallClockNs past 2020 and not going backwards across a sleep, monotonicMs non-decreasing and advancing across a sleep |
+| `tcp/fix/Session.zig` | starts at sequence 1 and logged off, remember stores, an empty CompID stays logged off, a later CompID replaces, 64 bytes kept, past MAX_COMP_ID refused |
+| `tcp/fix/Answer.zig` | close defaults to false, keeps a closing reply |
+| `tcp/fix/admin.zig` | isAdmin for the four session messages and not for application messages, Logon swaps the CompIDs, the default HeartBtInt, a CompID past the cap is CompIdTooLong, Logout closes, Heartbeat with and without TestReqID, TestRequest answered with a Heartbeat, echo strips the session header, each reply takes the next sequence, a reply past the buffer is MessageTooLarge, idle sends TestRequest then Logout |
+| `tcp/fix/Request.zig` | getField found, missing, and on no fields |
+| `tcp/fix/Response.zig` | sendMessage is byte-identical to buildMessage, advances the sequence, marks sent, a dead peer is BrokenPipe, past MAX_MSG_SIZE is MessageTooLarge |
+| `tcp/fix/Context.zig` | no deadline never expires, withTimeout sets a future deadline and leaves the original untouched, setTimeout mutates in place, a past deadline is expired, a huge timeout saturates, ARENA_BYTES 4096 |
+| `tcp/fix/handler.zig` | invokeHandler passes the fields, an error with nothing sent is answered with a Reject, no Reject after an answer, a swallowed error gets nothing, a Reject without MsgSeqNum refers to 0, runHandler passes the peer, sets no deadline without a timeout and one with a timeout |
+| `tcp/fix/router.zig` | dispatch calls the matching handler, no match and no MsgType are ignored, route_slice, a route timeout sets a deadline, no timeout keeps none, a timeout tightens a wider deadline and never widens a tighter one |
+| `tcp/fix/writer.zig` | writeAllDirectFD delivers every byte and a closed peer is BrokenPipe, writeAllFD through io (small and past the io buffer), a closed peer, with a sink, with a failed sink |
+| `tcp/fix/RespSink.zig` | starts empty, append stages, an exact fill does not flush, a flush before overflow, an oversize append goes direct after the staged bytes, an empty flush writes nothing, a failed direct write sets failed |
+| `tcp/fix/serve.zig` | serveConn over a socket pair: Logon echo Logout, Heartbeat and TestRequest answered, a bad checksum and no MsgType close, a peer close ends the session, no message end within the buffer is MessageTooLarge, router dispatch after Logon, a message before Logon is echoed, heartbeat silence sends TestRequest then Logout, silence before Logon closes, the idle timeout closes, a CompID past the cap is CompIdTooLong |
+| `tcp/fix/RingResult.zig` | defaults to nothing consumed and open, keeps a closing pass |
+| `tcp/fix/ring.zig` (Linux) | processRing answers a batch into the sink, keeps a partial tail, closes after Logout and on a bad checksum, routes after Logon, consumes nothing without a whole message, heartbeatTick sends TestRequest then Logout, is a no-op before Logon and with hb_ms 0 |
+| `tcp/fix/log.zig` | logSystem writes to the attached logger, falls back to std.log |
+| `tcp/fix/ConnArgs.zig` | keeps the connection and comp_id |
+| `tcp/fix/connection.zig` | dispatchConn serves a Logon and Logout, swallows a session error |
+| `tcp/fix/dispatch/async.zig` | serves one session (loopback, then cancel), ResolveFailed, ListenFailed |
+| `tcp/fix/dispatch/epoll.zig` (Linux) | workerCount, setNonBlock on a bad fd, ResolveFailed, ListenFailed, failSetup, workerMain serves one session, serves sessions one after another, returns once stop is set |
+| `tcp/fix/dispatch/UringWorker.zig` (Linux) | user_data round trip (every field, a negative fd), heartbeatTimespec, dispatch (stages a batch, keeps a partial message, closes after Logout, clears the sink), init and deinit, service over a loopback listener, the heartbeat timer sends TestRequest then Logout (skipped without io_uring) |
+| `tcp/fix/dispatch/uring.zig` (Linux) | workerCount, failSetup, ResolveFailed, ListenFailed, workerMain serves a session and stops (skipped without io_uring) |
+| `tcp/fix/Server.zig` | PortNotConfigured, config and handler kept, null handler echoes, deinit is safe, serveOpts copies the knobs, IOCP, KQUEUE, and EPOLL off Linux are DispatchModelUnsupported, ResolveFailed on every model, ListenFailed, the error translation tables, ASYNC loopback: session echo, trading NewOrderSingle, a malformed checksum closes, no message end closes |
+| `tcp/fix/Fix.zig` | the exported names, ServerConfig and DispatchModel identity, wire constants, Tag and MsgType values, a built message parses back, HandlerFn and Router shapes, serveConn and ServeOpts identity, wallClockNs past 2020, no Client yet, a zero port rejected through the namespace |
 
 ### zix.Http2
 
@@ -405,14 +435,7 @@ Drives the real router path over a socketpair, so what is asserted is the bytes 
 
 ### tests/integration/fix/
 
-#### `server_test.zig`
-
-| Test | What it verifies |
-| :- | :- |
-| `FixServer` init and deinit do not error | valid config succeeds, deinit is safe |
-| `FixServer` init port zero | returns `error.ZixPortNotConfigured` |
-| Logon handshake and echo round-trip succeed | send Logon, receive Logon reply with MsgType=A send NewOrderSingle, receive echo, send Logout, receive Logout reply |
-| Multiple sequential messages are all echoed | three NewOrderSingle messages echoed with ClOrdID preserved across all |
+Not wired in 0.6.x. These FIX cases now live in-file, see [Unit Tests: zix.Fix](#zixfix).
 
 ### tests/integration/http2/
 
@@ -600,13 +623,7 @@ RFC 10008 QUERY support through the public `zix.Http1` surface.
 
 ### tests/behaviour/fix/
 
-#### `session_test.zig`
-
-| Test | What it verifies |
-| :- | :- |
-| Logon response has MsgType=A and CompIDs swapped | reply tag-35="A", tag-49=SERVER, tag-56=CLIENT, tag-34=1 |
-| NewOrderSingle body fields are preserved in echo | tag-11 (ClOrdID), tag-55 (Symbol), tag-54 (Side), tag-38 (Qty) all present in echo |
-| Clean Logout causes no server-side error | server error field is null after Logout exchange |
+Not wired in 0.6.x. These FIX cases now live in-file, see [Unit Tests: zix.Fix](#zixfix).
 
 ### tests/behaviour/logger/
 
@@ -737,16 +754,7 @@ Not wired in 0.6.x. These TCP cases now live in-file, see [Unit Tests: zix.Tcp (
 
 ### tests/edge/fix/
 
-#### `session_test.zig`
-
-| Test | What it verifies |
-| :- | :- |
-| `parseFields` handles maximum number of fields without panic | `MAX_FIELDS - 1` tag=value pairs parsed without overflow or crash |
-| `verifyChecksum` returns false for truncated message | message missing final SOH checksum delimiter |
-| `findMessageEnd` returns null for message with tag-10 value but no final SOH | partial checksum field returns null |
-| `buildMessage` with zero extra fields produces valid message | output passes `verifyChecksum` and `parseFields` round-trip |
-| Message arriving in two TCP segments is reassembled correctly | split Logon across two flushes, server still replies with MsgType=A |
-| Bad checksum causes server to close without server-side error propagation | corrupted message byte closes connection `ctx.err == null` |
+Not wired in 0.6.x. These FIX cases now live in-file, see [Unit Tests: zix.Fix](#zixfix).
 
 ### tests/edge/http1/
 
