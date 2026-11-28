@@ -101,6 +101,9 @@ pub const Grpc = @import("tcp/http2/grpc/Grpc.zig");
 /// ZIX Tcp
 pub const Tcp = @import("tcp/Tcp.zig");
 
+/// ZIX Fix
+pub const Fix = @import("tcp/fix/Fix.zig");
+
 /// ZIX Uds
 pub const Uds = @import("uds/Uds.zig");
 
@@ -159,6 +162,12 @@ test "zix: Grpc, exports the gRPC server" {
 test "zix: Tcp, exports the TCP server" {
     try std.testing.expect(@hasDecl(Tcp, "Server"));
     try std.testing.expect(@hasDecl(Tcp.Server, "init"));
+}
+
+test "zix: Fix, exports the FIX server and wire helpers" {
+    try std.testing.expect(@hasDecl(Fix, "Server"));
+    try std.testing.expect(@hasDecl(Fix.Server, "init"));
+    try std.testing.expect(@hasDecl(Fix, "buildMessage"));
 }
 
 test "zix: Uds, exports the UDS server" {
