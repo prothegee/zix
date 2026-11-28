@@ -147,7 +147,7 @@ Setiap server menerima `logger: ?*Logger = null` opsional di konfigurasinya. Saa
 | TCP | `conn()` saat koneksi ditutup, `system()` lifecycle | `TcpServerConfig.logger` |
 | UDP | `packet()` per datagram, `system()` lifecycle | `UdpServerConfig.logger` |
 | UDS | `system()` lifecycle | `UdsServerConfig.logger` |
-| FIX | `session()` per pesan, `system()` lifecycle | `FixServerConfig.logger` |
+| FIX | `session()` per pesan, `system()` lifecycle | `zix.Fix.ServerConfig.logger` |
 | gRPC | `rpc()` saat stream ditutup, `system()` lifecycle | `GrpcServerConfig.logger` |
 | Channel | tidak ada server config, panggil `logger.system()` secara manual | n/a |
 
