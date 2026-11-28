@@ -113,11 +113,44 @@ test {
     _ = @import("udp/Sink.zig");
     _ = @import("udp/Udp.zig");
     _ = @import("udp/raw.zig");
+    _ = @import("tcp/fix/Answer.zig");
+    _ = @import("tcp/fix/BuildField.zig");
+    _ = @import("tcp/fix/Config.zig");
+    _ = @import("tcp/fix/Context.zig");
+    _ = @import("tcp/fix/Field.zig");
+    _ = @import("tcp/fix/Fix.zig");
+    _ = @import("tcp/fix/Request.zig");
+    _ = @import("tcp/fix/RespSink.zig");
+    _ = @import("tcp/fix/Response.zig");
+    _ = @import("tcp/fix/RingResult.zig");
+    _ = @import("tcp/fix/ServeOpts.zig");
+    _ = @import("tcp/fix/Server.zig");
+    _ = @import("tcp/fix/Session.zig");
+    _ = @import("tcp/fix/admin.zig");
+    _ = @import("tcp/fix/builder.zig");
+    _ = @import("tcp/fix/checksum.zig");
+    _ = @import("tcp/fix/clock.zig");
+    _ = @import("tcp/fix/handler.zig");
+    _ = @import("tcp/fix/msg_type.zig");
+    _ = @import("tcp/fix/parser.zig");
+    _ = @import("tcp/fix/router.zig");
+    _ = @import("tcp/fix/serve.zig");
+    _ = @import("tcp/fix/tag.zig");
+    _ = @import("tcp/fix/wire.zig");
+    _ = @import("tcp/fix/writer.zig");
+    _ = @import("tcp/fix/ConnArgs.zig");
+    _ = @import("tcp/fix/connection.zig");
+    _ = @import("tcp/fix/dispatch/async.zig");
+    _ = @import("tcp/fix/log.zig");
     if (builtin.target.os.tag == .linux) {
         _ = @import("udp/dispatch/epoll.zig");
         _ = @import("udp/dispatch/uring.zig");
     }
     if (builtin.target.os.tag == .linux) {
+        _ = @import("tcp/fix/dispatch/UringWorker.zig");
+        _ = @import("tcp/fix/dispatch/epoll.zig");
+        _ = @import("tcp/fix/dispatch/uring.zig");
+        _ = @import("tcp/fix/ring.zig");
         _ = @import("tcp/dispatch/UringWorker.zig");
         _ = @import("tcp/dispatch/epoll.zig");
         _ = @import("tcp/dispatch/uring.zig");
