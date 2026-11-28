@@ -137,24 +137,24 @@ gRPC di atas HTTP/2. h2c cleartext secara default, h2-over-TLS saat `tls` diisi.
 | tls_port | 0 | port bind gRPC-over-TLS pendamping untuk dual listener (ADR-060) | satu worker fleet melayani h2c + TLS | isi bersama tls untuk melayani keduanya dari satu server | 0 mempertahankan perilaku single-listener | | butuh tls diisi, harus beda dari port |
 | logger | null | logger opsional, lifecycle plus per-rpc | | pasang untuk logging | | | |
 
-## TCP (`TcpServerConfig`)
+## TCP (`zix.Tcp.ServerConfig`)
 
 | field | default | fungsi | dampak performa | cara menyetel | jika lebih kecil | jika lebih besar | konsekuensi salah atur |
 | :- | :- | :- | :- | :- | :- | :- | :- |
 | io | wajib | backend std.Io | | | | | |
 | ip | wajib | alamat bind | | | | | |
-| port | wajib | port bind, non-zero | | | | | nilai nol ditolak |
-| dispatch_model | wajib | model concurrency | menentukan strategi | `.EPOLL`/`.URING` di Linux untuk skala | | | di luar Linux hanya `.ASYNC` yang jalan |
+| port | wajib | port bind, non-zero | | | | | nilai nol ditolak saat init |
+| dispatch_model | wajib | model concurrency | menentukan strategi | `.EPOLL`/`.URING` di Linux untuk skala | | | di luar Linux hanya `.ASYNC` yang jalan, `.IOCP` dan `.KQUEUE` ditolak |
 | kernel_backlog | 4096 | TCP listen backlog | antrian accept kernel | naikkan saat lonjakan | koneksi dibuang | lebih banyak memori kernel | terlalu kecil membuang koneksi |
-| workers | 0 | jumlah accept thread, 0 = cpu_count | paralelisme | biarkan 0 (otomatis) | lebih sedikit core | context-switching | diabaikan oleh `.ASYNC` |
-| worker_stack_size_bytes | 524288 | stack worker thread untuk handler thread .EPOLL/.URING | RSS per thread (demand-paged) | naikkan untuk handler dalam, turunkan untuk memangkas RSS | stack overflow pada handler dalam | RSS terbuang per worker | biaya rendah sampai kedalamannya dipakai |
-| reuseport_cbpf | false | steering SO_ATTACH_REUSEPORT_CBPF (.EPOLL / .URING): koneksi baru masuk ke listener index = CPU penerima mod workers alih-alih hash 4-tuple | penempatan koneksi (per SYN, tanpa biaya hot-path) | aktifkan pada host multi-core agar koneksi dilayani pada core yang menerimanya | | | no-op bila kernel tidak punya opsi ini (pra-4.5) |
-| max_recv_buf | 4096 | byte payload maksimum per frame, terlalu besar menutup koneksi | memori per koneksi dan frame maksimum | naikkan untuk frame lebih besar | frame besar menutup koneksi | lebih banyak memori per koneksi | terlalu kecil menutup frame besar yang valid |
-| uring_send_buf_size | 65536 | buffer send per koneksi untuk model framed .URING (max_recv_buf untuk recv) | memori per koneksi pada .URING | naikkan untuk frame lebih besar, turunkan untuk memperkecil memori per koneksi | lebih banyak pertumbuhan buffer pada frame besar | lebih banyak memori per koneksi | tanpa efek pada dispatch model lain |
+| workers | 0 | jumlah worker untuk .EPOLL / .URING, 0 = cpu_count | paralelisme | biarkan 0 (otomatis) | lebih sedikit core | context-switching | diabaikan oleh `.ASYNC` |
+| worker_stack_size_bytes | 524288 | stack setiap thread worker .EPOLL / .URING (accept loop atau ring). HandlerFn berjalan sebagai io task, bukan di stack ini | RSS per thread (demand-paged) | naikkan untuk FrameFn yang dalam di .URING, turunkan untuk memangkas RSS | stack overflow pada FrameFn yang dalam | RSS terbuang per worker | biaya rendah sampai kedalamannya dipakai |
+| reuseport_cbpf | false | reserved, tidak dibaca dispatch model mana pun | tidak ada | | | | dipertahankan agar pemanggil lama tetap bisa di-compile, mengaturnya tidak mengubah apa pun |
+| max_recv_buf | 4096 | buffer receive per koneksi pada jalur framed .URING, frame yang lebih besar dari max_recv_buf - 4 menutup koneksi | memori per koneksi pada .URING | naikkan untuk frame lebih besar di .URING | frame besar menutup koneksi | lebih banyak memori per koneksi | echoHandler punya batas sendiri 4096, frame loop blocking dibatasi 1 MiB |
+| uring_send_buf_size | 65536 | buffer send per koneksi untuk model framed .URING (max_recv_buf untuk recv) | memori per koneksi pada .URING | naikkan untuk balasan lebih besar, turunkan untuk memperkecil memori per koneksi | balasan besar melewati buffer dan ditulis langsung | lebih banyak memori per koneksi | tanpa efek pada dispatch model lain |
 | uring_max_conns_per_worker | 65536 | koneksi konkuren maksimum yang dilacak satu worker .URING (slab terindeks fd) | slab per worker, demand-paged | naikkan untuk concurrency sangat tinggi, turunkan untuk memperkecil slab | koneksi ditolak melewati cap | slab awal lebih besar (demand-paged) | hanya model .URING |
-| recv_timeout_ms | 0 | timeout receive socket per koneksi (SO_RCVTIMEO), 0 = nonaktif | memblok recv melewati ini | atur untuk membuang peer yang macet | peer dibuang lebih cepat | peer lambat ditoleransi lebih lama | 0 menunggu tanpa batas |
-| send_timeout_ms | 0 | timeout send socket per koneksi (SO_SNDTIMEO), 0 = nonaktif | memblok send melewati ini | atur untuk membuang konsumen lambat | konsumen dibuang lebih cepat | konsumen lambat ditoleransi lebih lama | 0 menunggu tanpa batas |
-| logger | null | logger opsional, lifecycle plus penutupan per koneksi | | pasang untuk logging | | | |
+| recv_timeout_ms | 0 | timeout receive socket per koneksi (SO_RCVTIMEO) pada .ASYNC / .EPOLL, 0 = nonaktif | memblok recv melewati ini | atur untuk membuang peer yang macet | peer dibuang lebih cepat | peer lambat ditoleransi lebih lama | 0 menunggu tanpa batas, ring .URING tidak menerapkannya |
+| send_timeout_ms | 0 | timeout send socket per koneksi (SO_SNDTIMEO) pada .ASYNC / .EPOLL, 0 = nonaktif | memblok send melewati ini | atur untuk membuang konsumen lambat | konsumen dibuang lebih cepat | konsumen lambat ditoleransi lebih lama | 0 menunggu tanpa batas, ring .URING tidak menerapkannya |
+| logger | null | logger opsional, lifecycle plus penutupan per koneksi pada .ASYNC / .EPOLL | | pasang untuk logging | | | |
 
 ## UDP (`UdpServerConfig`)
 
