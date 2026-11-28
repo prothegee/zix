@@ -96,7 +96,7 @@ A `DispatchModel` enum selects `runAsync` / `runPool` / `runMixed` / `runEpoll` 
 <br>
 
 **Callback Handler (Function Pointer):**<br>
-Request, frame, and session handlers are plain function pointers (`HandlerFn`, `FrameFn`, FIX session callbacks) (`fix/core.zig`).
+Request, frame, and session handlers are plain function pointers (`HandlerFn`, `FrameFn`, FIX session callbacks) (`tcp/fix/handler.zig`).
 
 > Use it when the engine owns the loop and the user supplies only the per-event body.
 
@@ -138,7 +138,7 @@ The io_uring `user_data` codec packs an fd-keyed slot guarded by a generation, s
 <br>
 
 **Resumable State Machine:**<br>
-Multiplexed h2 (gRPC) and FIX sessions hold resumable per-connection state, so one worker drives many connections (`grpc/server.zig`, `fix/core.zig`).
+Multiplexed h2 (gRPC) and FIX sessions hold resumable per-connection state, so one worker drives many connections (`grpc/server.zig`, `tcp/fix/ring.zig`).
 
 > Use it when a protocol spans many round-trips on one non-blocking connection.
 
@@ -183,4 +183,4 @@ Enum members are UPPER_CASE by default. The exceptions are not a free choice, th
 | Protocol-mirroring | match the source spec | WebSocket `Opcode` mirrors RFC 6455 (continuation, text, binary, ping, pong), FIX `Tag` mirrors the FIX field names (ClOrdID, MsgSeqNum, BeginString) |
 | Internal control-flow | lower_case snake | `ConnOutcome` / `ReqOutcome` / `FrameOutcome` (keep_alive, close), `MuxPhase`, ring `OpKind` (accept, recv, send) |
 
-> FIX `Tag` is PascalCase on purpose: the members are the FIX spec field names verbatim, so they must not be renamed until the FIX community updates the spec (see the note on `Tag` in `tcp/fix/core.zig`).
+> FIX `Tag` is PascalCase on purpose: the members are the FIX spec field names verbatim, so they must not be renamed until the FIX community updates the spec (see the note on `Tag` in `tcp/fix/tag.zig`).
