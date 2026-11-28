@@ -147,7 +147,7 @@ Each server accepts an optional `logger: ?*Logger = null` in its config. When no
 | TCP | `conn()` on connection close, `system()` lifecycle | `TcpServerConfig.logger` |
 | UDP | `packet()` per datagram, `system()` lifecycle | `UdpServerConfig.logger` |
 | UDS | `system()` lifecycle | `UdsServerConfig.logger` |
-| FIX | `session()` per message, `system()` lifecycle | `FixServerConfig.logger` |
+| FIX | `session()` per message, `system()` lifecycle | `zix.Fix.ServerConfig.logger` |
 | gRPC | `rpc()` per stream close, `system()` lifecycle | `GrpcServerConfig.logger` |
 | Channel | no server config, call `logger.system()` manually | n/a |
 
