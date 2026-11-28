@@ -178,10 +178,11 @@ pub fn main(process: std.process.Init) !void {
 
     // Sambungkan ke server (logging access/conn/packet/session otomatis)
     var server = try zix.Tcp.Server.init(myHandler, .{
-        .io     = process.io,
-        .ip     = "127.0.0.1",
-        .port   = 9300,
-        .logger = &logger,
+        .io             = process.io,
+        .ip             = "127.0.0.1",
+        .port           = 9300,
+        .dispatch_model = .ASYNC,
+        .logger         = &logger,
     });
     defer server.deinit();
     try server.run();
@@ -192,8 +193,7 @@ pub fn main(process: std.process.Init) !void {
 
 ## Contoh
 
-Semua contoh server jaringan menyertakan blok inisialisasi logger yang sudah dikomentari di bagian atas dan dapat diaktifkan tanpa perubahan kode:
-- `examples/tcp_server.zig`
+Contoh server jaringan berikut menyertakan blok inisialisasi logger yang sudah dikomentari di bagian atas dan dapat diaktifkan tanpa perubahan kode:
 - `examples/fix_server.zig`
 - `examples/udp_server.zig`
 - `examples/uds_server.zig`
