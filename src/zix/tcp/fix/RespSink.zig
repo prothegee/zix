@@ -1,0 +1,247 @@
+//! ZIX fix response sink
+//!
+//! ### file: src/zix/tcp/fix/RespSink.zig
+//!
+//! ### author: Prana Ron
+//!
+//! ---------------------------------------------------------
+//!
+//! ### brief:
+//!
+//! Coalescing buffer for every reply of one FIX connection on the .URING path,
+//! sent as one ring send per readable batch.
+//!
+//! ### note:
+//!
+//! A write larger than buf flushes the staged bytes, then goes straight to fd.
+//! This is safe only because the ring keeps one connection half-duplex.
+//!
+//! ---------------------------------------------------------
+//!
+//! ### licenses:
+//!
+//! - BSD-3-Clause
+//!
+//! ### copyright:
+//!
+//! - (c) Prana Ron // @prothegee // prothegee@pm.me
+//!
+//! ### contributors:
+//!
+//! - Prana Ron // @prothegee // prothegee@pm.me
+//!
+
+const std = @import("std");
+const writer = @import("writer.zig");
+
+// --------------------------------------------------------- //
+// Fields:
+
+/// Connection fd, the target of a direct write.
+fd: std.posix.fd_t,
+/// Staging buffer, owned by the caller.
+buf: []u8,
+/// Bytes staged in buf.
+len: usize = 0,
+/// Set once a direct write fails. The caller then closes the connection.
+failed: bool = false,
+
+const Self = @This();
+
+// --------------------------------------------------------- //
+// Private:
+
+/// Write bytes straight to fd, mark the sink failed when the write fails.
+fn writeDirect(self: *Self, bytes: []const u8) void {
+    writer.writeAllDirectFD(self.fd, bytes) catch |err| switch (err) {
+        error.ZixFix_Writer_BrokenPipe => self.failed = true,
+    };
+}
+
+// --------------------------------------------------------- //
+// Public:
+
+/// Stage bytes for the next send.
+///
+/// Note:
+/// - Flushes first when bytes do not fit the space left.
+/// - Bytes larger than buf are written straight to fd after the flush.
+///
+/// Param:
+/// bytes - []const u8 (reply bytes)
+///
+/// Return:
+/// - void (a failed direct write sets failed)
+pub fn append(self: *Self, bytes: []const u8) void {
+    if (bytes.len > self.buf.len) {
+        self.flush();
+        self.writeDirect(bytes);
+
+        return;
+    }
+
+    if (self.len + bytes.len > self.buf.len) self.flush();
+
+    @memcpy(self.buf[self.len..][0..bytes.len], bytes);
+    self.len += bytes.len;
+}
+
+/// Write the staged bytes straight to fd and empty buf.
+///
+/// Return:
+/// - void (a failed write sets failed)
+pub fn flush(self: *Self) void {
+    if (self.len == 0) return;
+
+    self.writeDirect(self.buf[0..self.len]);
+    self.len = 0;
+}
+
+// --------------------------------------------------------- //
+// --------------------------------------------------------- //
+// Test:
+
+const builtin = @import("builtin");
+const socket_pair = @import("../../utils/socket/pair.zig");
+
+const posix_only = builtin.target.os.tag != .windows;
+
+fn testPair() ![2]std.posix.fd_t {
+    var fds: [2]std.posix.fd_t = undefined;
+    try socket_pair.open(std.testing.io, &fds);
+
+    return fds;
+}
+
+fn testClose(fds: [2]std.posix.fd_t) void {
+    _ = std.posix.system.close(fds[0]);
+    _ = std.posix.system.close(fds[1]);
+}
+
+/// Read exactly out.len bytes from fd.
+fn testReadAll(fd: std.posix.fd_t, out: []u8) !void {
+    var filled: usize = 0;
+    while (filled < out.len) {
+        const got = try std.posix.read(fd, out[filled..]);
+        if (got == 0) return error.TestClosed;
+
+        filled += got;
+    }
+}
+
+test "zix fix: RespSink, starts empty and not failed" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    var buf: [8]u8 = undefined;
+    const sink: Self = .{
+        .fd = -1,
+        .buf = &buf,
+    };
+
+    try std.testing.expectEqual(@as(usize, 0), sink.len);
+    try std.testing.expect(!sink.failed);
+}
+
+test "zix fix: RespSink, append stages bytes" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    var buf: [8]u8 = undefined;
+    var sink: Self = .{
+        .fd = -1,
+        .buf = &buf,
+    };
+
+    sink.append("ab");
+    sink.append("cd");
+
+    try std.testing.expectEqualStrings("abcd", sink.buf[0..sink.len]);
+    try std.testing.expect(!sink.failed);
+}
+
+test "zix fix: RespSink, append fills buf exactly without a flush" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    var buf: [4]u8 = undefined;
+    var sink: Self = .{
+        .fd = -1,
+        .buf = &buf,
+    };
+
+    sink.append("abcd");
+
+    try std.testing.expectEqual(@as(usize, 4), sink.len);
+    try std.testing.expect(!sink.failed);
+}
+
+test "zix fix: RespSink, append past the space left flushes first" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    const fds = try testPair();
+    defer testClose(fds);
+
+    var buf: [4]u8 = undefined;
+    var sink: Self = .{
+        .fd = fds[1],
+        .buf = &buf,
+    };
+
+    sink.append("abc");
+    sink.append("de");
+
+    var out: [3]u8 = undefined;
+    try testReadAll(fds[0], &out);
+    try std.testing.expectEqualStrings("abc", &out);
+    try std.testing.expectEqualStrings("de", sink.buf[0..sink.len]);
+}
+
+test "zix fix: RespSink, oversize append goes straight to fd after the staged bytes" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    const fds = try testPair();
+    defer testClose(fds);
+
+    var buf: [4]u8 = undefined;
+    var sink: Self = .{
+        .fd = fds[1],
+        .buf = &buf,
+    };
+
+    sink.append("ab");
+    sink.append("0123456789");
+
+    var out: [12]u8 = undefined;
+    try testReadAll(fds[0], &out);
+    try std.testing.expectEqualStrings("ab0123456789", &out);
+    try std.testing.expectEqual(@as(usize, 0), sink.len);
+}
+
+test "zix fix: RespSink, flush on an empty buf writes nothing" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    var buf: [4]u8 = undefined;
+    var sink: Self = .{
+        .fd = -1,
+        .buf = &buf,
+    };
+
+    sink.flush();
+
+    try std.testing.expect(!sink.failed);
+}
+
+test "zix fix: RespSink, a failed direct write sets failed" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    var buf: [4]u8 = undefined;
+    var sink: Self = .{
+        .fd = -1,
+        .buf = &buf,
+    };
+
+    sink.append("ab");
+    sink.flush();
+
+    try std.testing.expect(sink.failed);
+    try std.testing.expectEqual(@as(usize, 0), sink.len);
+}
+
