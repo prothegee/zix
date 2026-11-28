@@ -111,7 +111,7 @@
 | [`docs/lld-tcp-id.md`](docs/lld-tcp-id.md) | TCP: struktur data internal dan algoritma |
 | [`docs/lld-udp-id.md`](docs/lld-udp-id.md) | UDP: struktur data internal dan algoritma |
 | [`docs/lld-uds-id.md`](docs/lld-uds-id.md) | UDS: struktur server/client internal dan penanganan frame |
-| [`docs/lld-fix-id.md`](docs/lld-fix-id.md) | FIX: struktur data internal dan algoritma serveConn |
+| [`docs/lld-fix-id.md`](docs/lld-fix-id.md) | FIX: struktur data internal, loop sesi, dan ring worker |
 | [`docs/lld-channel-id.md`](docs/lld-channel-id.md) | Channel: internal ring buffer, locking, algoritma send/recv |
 | [`docs/lld-logger-id.md`](docs/lld-logger-id.md) | Logger: buffer tulis internal, spinlock, algoritma rotasi |
 | [`src/tlz/docs/lld-id.md`](src/tlz/docs/lld-id.md) | TLS (tlz): internal wire / handshake / key-schedule / record, validate tlz.Context, jalur serve zix |
@@ -395,9 +395,7 @@ terminator atau sidecar.
 
 __*10. FIX 4.x:*__
 
-> TBD: belum di-port ke zix 0.6.x. Section ini masih menjelaskan zix 0.5.x.
-
-FixContext, sebuah struct MsgType (47 konstanta), routing berbasis session, contoh trading.
+`zix.Fix.Context`, sebuah namespace MsgType (44 konstanta), routing berbasis session, contoh trading.
 
 > Pesan finansial domain-specific sebagai warga engine, bukan ditempelkan ke raw
 TCP.
@@ -1746,11 +1744,11 @@ var server = try zix.Tcp.Server.initArgs(myHandler, .{
 
 ### FIX 4.x
 
-> TBD: belum di-port ke zix 0.6.x. Section ini masih menjelaskan zix 0.5.x.
+> TBD: client FIX (`zix.Client.Fix`) belum di-port ke zix 0.6.x. Server di bawah ini sudah.
 
-`zix.Fix` adalah server dan client lapisan sesi FIX 4.x. Framing SOH-delimited (0x01). Penanganan sesi (Logon/Logout/Heartbeat) sudah built-in. Pesan aplikasi didispatch ke router comptime atau di-echo ketika tidak ada rute yang terdaftar.
+`zix.Fix` adalah server lapisan sesi FIX 4.x. Framing SOH-delimited (0x01). Engine menjawab Logon, Logout, Heartbeat, dan TestRequest sendiri. Pesan aplikasi masuk ke satu handler opsional, biasanya router comptime, atau di-echo saat tidak ada handler. `io` adalah field config, sehingga `run()` tidak menerima argumen.
 
-Mode echo (tanpa routing):
+Mode echo (tanpa handler):
 
 ```zig
 const std = @import("std");
@@ -1758,14 +1756,15 @@ const zix = @import("zix");
 
 pub fn main(process: std.process.Init) !void {
     var server = try zix.Fix.Server.init(null, .{
-        .io                   = process.io,
-        .ip                   = "127.0.0.1",
-        .port                 = 9500,
-        .comp_id              = "SERVER",
-        .dispatch_model       = .ASYNC,
+        .io = process.io,
+        .ip = "127.0.0.1",
+        .port = 9048,
+        .comp_id = "ZIX",
+        .dispatch_model = .ASYNC,
         .heartbeat_timeout_ms = 30_000, // 0 = dinonaktifkan (default)
     });
     defer server.deinit();
+
     try server.run();
 }
 ```
@@ -1773,55 +1772,50 @@ pub fn main(process: std.process.Init) !void {
 Mode router (dispatch pesan aplikasi):
 
 ```zig
-fn handleNewOrder(req: *zix.Fix.Request, res: *zix.Fix.Response, ctx: *zix.Fix.Context) !void {
+fn handleNewOrder(
+    req: *zix.Fix.Request,
+    res: *zix.Fix.Response,
+    ctx: *zix.Fix.Context,
+) anyerror!void {
     if (ctx.isExpired()) return;
+
     const symbol = req.getField(.Symbol) orelse return;
-    res.sendMessage(zix.Fix.MsgType.ExecutionReport, &[_]zix.Fix.BuildField{
-        .{ .tag = .Symbol, .value = symbol },
-        .{ .tag = .OrdStatus, .value = "0" },
+
+    try res.sendMessage(zix.Fix.MsgType.ExecutionReport, &[_]zix.Fix.BuildField{
+        .{
+            .tag = .Symbol,
+            .value = symbol,
+        },
+        .{
+            .tag = .OrdStatus,
+            .value = "0",
+        },
     });
 }
 
-const router = zix.Fix.Router(&[_]zix.Fix.Route{
-    .{ .msg_type = zix.Fix.MsgType.NewOrderSingle, .handler = handleNewOrder, .timeout_ms = 500 },
-});
-
-var server = try zix.Fix.Server.init(
-    router.dispatch,
+const Routes = zix.Fix.Router(&[_]zix.Fix.Route{
     .{
-        .io                    = process.io,
-        .ip                    = "0.0.0.0",
-        .port                  = 9500,
-        .comp_id               = "BROKER",
-        .dispatch_model        = .ASYNC,
-        .handler_timeout_ms    = 200,
-        .conn_timeout_ms       = 60_000,
+        .msg_type = zix.Fix.MsgType.NewOrderSingle,
+        .handler = handleNewOrder,
+        .timeout_ms = 500,
     },
-);
-```
-
-`FixClient`:
-
-```zig
-var client = try zix.Fix.Client.connect(.{
-    .ip             = "127.0.0.1",
-    .port           = 9500,
-    .comp_id        = "CLIENT",
-    .target_comp_id = "SERVER",
-}, io);
-defer client.deinit(io);
-
-try client.logon(io, 30);
-try client.sendMessage(io, zix.Fix.MsgType.NewOrderSingle, &[_]zix.Fix.BuildField{
-    .{ .tag = .ClOrdID,  .value = "order-001" },
-    .{ .tag = .Symbol,   .value = "AAPL" },
-    .{ .tag = .Side,     .value = "1" },
-    .{ .tag = .OrderQty, .value = "100" },
 });
-const msg = try client.recvMessage(io);
-_ = msg;
-try client.logout(io);
+
+var server = try zix.Fix.Server.init(Routes.dispatch, .{
+    .io = process.io,
+    .ip = "0.0.0.0",
+    .port = 9053,
+    .comp_id = "BROKER",
+    .dispatch_model = .ASYNC,
+    .handler_timeout_ms = 200,
+    .conn_timeout_ms = 60_000,
+});
+defer server.deinit();
+
+try server.run();
 ```
+
+**Client:** client FIX pindah ke `zix.Client.Fix` dan belum di-port.
 
 **Pesan sesi ditangani otomatis:**
 
@@ -1831,21 +1825,18 @@ try client.logout(io);
 | `5` (Logout) | Balas dengan Logout, lalu tutup |
 | `0` (Heartbeat) | Balas dengan Heartbeat |
 | `1` (TestRequest) | Balas dengan Heartbeat |
-| lainnya (routes non-kosong) | Dispatch ke handler rute yang sesuai |
-| lainnya (routes kosong) | Echo tanpa perubahan |
+| lainnya, handler diisi, setelah Logon | Jalankan handler |
+| lainnya, tanpa handler atau sebelum Logon | Echo body kembali |
 
-**`zix.Fix.MsgType`**: namespace struct berisi 47 konstanta string compile-time untuk nilai MsgType FIX (FIX 4.0-4.4). Gunakan konstanta bernama daripada string mentah: `MsgType.NewOrderSingle` (`"D"`), `MsgType.ExecutionReport` (`"8"`), `MsgType.Logon` (`"A"`), dll.
+**`zix.Fix.MsgType`**: namespace berisi 44 konstanta string compile-time untuk nilai MsgType FIX (FIX 4.0-4.4). Gunakan konstanta bernama daripada string mentah: `MsgType.NewOrderSingle` (`"D"`), `MsgType.ExecutionReport` (`"8"`), `MsgType.Logon` (`"A"`), dll.
 
-**Model dispatch:** `.ASYNC` (cocok untuk sesi FIX long-lived dan satu-satunya model portabel), `.EPOLL`, `.URING` (keduanya khusus Linux: worker per-core shared-nothing). Di luar Linux, `run()` mengembalikan `error.ZixDispatchModelUnsupported`: pakai `.ASYNC` di sana.
+**Model dispatch:** `.ASYNC` (semua platform), `.EPOLL`, `.URING` (keduanya khusus Linux: worker shared-nothing yang di-pin per core, `.URING` menjalankan sesi dan timer heartbeat di ring). Di luar Linux, `run()` mengembalikan `ZixFix_Server_DispatchModelUnsupported`: pakai `.ASYNC` di sana.
 
 **Kapan digunakan:** pakai `zix.Fix` untuk berintegrasi dengan counterparty finansial melalui FIX 4.x: order entry, execution report, sesi market-data. Mekanika sesi (Logon/Logout/Heartbeat/TestRequest, penanganan sequence) sudah built-in, jadi yang ditulis hanya handler pesan aplikasi. Pakai mode echo untuk harness konformansi dan mode router untuk logika trading nyata. Untuk protokol non-finansial pakai `zix.Tcp`.
 
 **Contoh:**
 - [examples/fix_server.zig](examples/fix_server.zig)
 - [examples/fix_server_trading.zig](examples/fix_server_trading.zig)
-- [examples/fix_client.zig](examples/fix_client.zig)
-- [examples/fix_client_raw.zig](examples/fix_client_raw.zig)
-- [examples/fix_client_trading.zig](examples/fix_client_trading.zig)
 
 [`docs/hld-fix-id.md`](docs/hld-fix-id.md) untuk detail.
 
