@@ -535,7 +535,7 @@ Field buffer, socket, timeout, dan cache memakai nama yang sama di mana pun prot
 | `max_recv_buf` | `usize` | semua server engine (cap per-frame, read buffer, atau slot datagram per engine) |
 | `large_body_recv_buf` | `usize` | `zix.Http1` |
 | `busy_poll_us` | `u32` | `zix.Http1`, `zix.Http2`, `zix.Grpc`, `zix.Udp` raw, `zix.Http3` |
-| `reuseport_cbpf` | `bool` | semua server engine kecuali `zix.Uds` (grup listener atau socket `.EPOLL` / `.URING`) |
+| `reuseport_cbpf` | `bool` | semua server engine kecuali `zix.Uds` (grup listener atau socket `.EPOLL` / `.URING`). Reserved tanpa efek di `zix.Tcp` |
 | `conn_timeout_ms` | `u32` | `zix.Http1`, `zix.Fix`, `zix.Udp` |
 | `handler_timeout_ms` | `u32` | `zix.Http1`, `zix.Grpc`, `zix.Fix` |
 | `response_cache` dan empat field `cache_*` | lihat [Kesadaran Cache Respons](#kesadaran-cache-respons-response_cache) | `zix.Http1`, `zix.Grpc` |
@@ -1661,9 +1661,9 @@ Dua path wajib diisi, sisanya default ke postur aman (floor TLS 1.2, 1.3 diutama
 
 ### Raw TCP
 
-> TBD: belum di-port ke zix 0.6.x. Section ini masih menjelaskan zix 0.5.x.
+> TBD: client TCP (`zix.Client.Tcp`) belum di-port ke zix 0.6.x. Server di bawah ini sudah.
 
-`zix.Tcp` adalah server dan client TCP stream mentah. Handler dibakukan ke dalam tipe server pada `init` dan `io` adalah field config, sehingga `run()` tidak menerima argumen (). Handler per-connection memiliki stream dan berjalan di bawah `.ASYNC` / `.EPOLL`. Untuk ring `.URING` yang completion-based ada jalur callback per-frame terpisah, `initFramed`. Format frame default: length prefix big-endian 4 byte.
+`zix.Tcp` adalah server TCP stream mentah. Callback diisi pada `init` dan `io` adalah field config, sehingga `run()` tidak menerima argumen. Server memakai salah satu dari dua bentuk callback: `HandlerFn` per-connection yang memiliki stream (`.ASYNC`, `.EPOLL`), atau `FrameFn` per-frame yang dipanggil engine sekali per frame (`.ASYNC`, `.EPOLL`, dan native di ring `.URING`). Format frame: length prefix big-endian 4 byte.
 
 ```zig
 const std = @import("std");
@@ -1671,79 +1671,74 @@ const zix = @import("zix");
 
 fn myHandler(stream: std.Io.net.Stream, io: std.Io) void {
     defer stream.close(io);
+
     var rbuf: [4100]u8 = undefined;
     var rdr = stream.reader(io, &rbuf);
     var buf: [4096]u8 = undefined;
+
     while (true) {
         const len = rdr.interface.takeVarInt(u32, .big, 4) catch return;
         if (len == 0 or len > buf.len) return;
+
         rdr.interface.readSliceAll(buf[0..len]) catch return;
+
         const msg = buf[0..len];
-        _ = msg; // proses msg
-        // tulis respons dengan stream.writer()
+        _ = msg; // proses msg, tulis balasan dengan stream.writer()
     }
 }
 
 pub fn main(process: std.process.Init) !void {
-    // handler dibakukan pada init, io ada di config, run() tidak menerima argumen
+    // handler diisi pada init, io ada di config, run() tidak menerima argumen
     var server = try zix.Tcp.Server.init(myHandler, .{
-        .io   = process.io,
-        .ip   = "127.0.0.1",
+        .io = process.io,
+        .ip = "127.0.0.1",
         .port = 9300,
         .dispatch_model = .ASYNC,
     });
     defer server.deinit();
+
     try server.run();
-    // default echo bawaan eksplisit: zix.Tcp.Server.init(zix.Tcp.echoHandler, .{ ... })
+    // echo bawaan dilewatkan secara eksplisit: zix.Tcp.Server.init(zix.Tcp.echoHandler, .{ ... })
 }
 ```
 
-**Callback per-frame (ring `.URING`):** ketika handler tidak perlu memiliki koneksi, daftarkan sebuah `FrameFn` yang dipanggil engine sekali per frame ter-decode. Ini satu-satunya jalur yang berjalan native di ring io_uring:
+**Callback per-frame (ring `.URING`):** ketika handler tidak perlu memiliki koneksi, daftarkan sebuah `FrameFn` yang dipanggil engine sekali per frame ter-decode, lalu balas dengan `zix.Tcp.frameRespond`. Ini satu-satunya bentuk yang berjalan native di ring io_uring:
 
 ```zig
 fn onFrame(payload: []const u8, fd: std.posix.fd_t) void {
-    _ = payload; // engine memiliki koneksi; balas pada fd
-    _ = fd;
+    zix.Tcp.frameRespond(fd, payload) catch return; // pantulkan frame kembali
 }
 
 var server = try zix.Tcp.Server.initFramed(onFrame, .{
-    .io   = process.io,
-    .ip   = "127.0.0.1",
+    .io = process.io,
+    .ip = "127.0.0.1",
     .port = 9304,
     .dispatch_model = .URING,
 });
 defer server.deinit();
+
 try server.run();
 ```
 
-**Format frame:** `[u32 big-endian payload_len][payload bytes]`. Baik `echoHandler` bawaan maupun `TcpClient.sendMsg`/`recvMsg` menggunakan format ini.
+**Format frame:** `[u32 big-endian payload_len][payload bytes]`. `echoHandler` bawaan dan jalur framed memakai format ini.
 
-**TcpClient:**
+**Client:** client TCP mentah pindah ke `zix.Client.Tcp` dan belum di-port.
+
+**Override argumen CLI** (tanpa rebuild): `initArgs` / `initFramedArgs` adalah `init` / `initFramed` plus parsing `--ip` / `--port` dari `process.minimal.args`, sehingga satu binary yang sudah di-build bisa bind ke address atau port berbeda. Contoh memakai `initFramed` polos. Pakai varian `Args` hanya saat butuh override runtime.
 
 ```zig
-var client = try zix.Tcp.Client.connect(.{
-    .ip   = "127.0.0.1",
+var server = try zix.Tcp.Server.initArgs(myHandler, .{
+    .io = process.io,
+    .ip = "127.0.0.1",
     .port = 9300,
-}, io);
-defer client.deinit(io);
-
-try client.sendMsg(io, "hello");
-var buf: [4096]u8 = undefined;
-const reply = try client.recvMsg(io, &buf);
+    .dispatch_model = .ASYNC,
+}, process.minimal.args);
 ```
 
-**Override argumen CLI** (tanpa rebuild): `initArgs` / `initFramedArgs` adalah `init` / `initFramed` plus parsing `--ip` / `--port` dari `process.minimal.args`, sehingga satu binary yang sudah di-build bisa bind ke address atau port berbeda. Contoh memakai `init` / `initFramed` polos. Pakai varian `Args` hanya saat butuh override runtime.
-
-```zig
-var server = try zix.Tcp.Server.initArgs(myHandler, .{ .io = process.io, .ip = "127.0.0.1", .port = 9300 }, process.minimal.args);
-var client = try zix.Tcp.Client.connectArgs(.{ .ip = "127.0.0.1", .port = 9300 }, io, process.minimal.args);
-```
-
-**Kapan digunakan:** pakai `zix.Tcp` ketika protokol wire-nya kustom: framing biner kustom, RPC privat, proxy, atau probe di mana overhead HTTP/gRPC tidak diinginkan. Pakai handler per-connection (`init`) untuk sesi stateful, request/response atau streaming di mana handler menggerakkan socket. Pakai callback per-frame `initFramed` ketika kerjanya stateless per frame dan ring `.URING` diinginkan (engine memiliki koneksi, callback tidak pernah blocking). Jika hanya butuh IPC same-host, pilih `zix.Uds`. Jika butuh request routing atau browser, pilih `zix.Http1`.
+**Kapan digunakan:** pakai `zix.Tcp` ketika protokol wire-nya kustom: framing biner kustom, RPC privat, proxy, atau probe di mana overhead HTTP/gRPC tidak diinginkan. Pakai handler per-connection (`init`) untuk sesi stateful, request/response atau streaming di mana handler menggerakkan socket. Pakai callback per-frame `initFramed` ketika kerjanya stateless per frame dan ring `.URING` diinginkan (callback tidak pernah memiliki koneksi dan tidak pernah blocking). Jika hanya butuh IPC same-host, pilih `zix.Uds`. Jika butuh request routing atau browser, pilih `zix.Http1`.
 
 **Contoh:**
 - [examples/tcp_server.zig](examples/tcp_server.zig)
-- [examples/tcp_client.zig](examples/tcp_client.zig)
 
 [`docs/hld-tcp-id.md`](docs/hld-tcp-id.md) untuk detail.
 
