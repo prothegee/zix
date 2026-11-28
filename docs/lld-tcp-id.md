@@ -1,275 +1,370 @@
 # LLD: zix.Tcp (raw stream)
 
-Detail implementasi internal. Untuk dasar keputusan desain lihat [`docs/hld-tcp-id.md`](hld-tcp-id.md) dan ADR-022.
+Detail implementasi internal. Untuk desainnya lihat [`docs/hld-tcp-id.md`](hld-tcp-id.md) dan ADR-022.
 
 ---
 
-## server.zig
+## Server.zig
 
-### Namespace Server dan factory type
-
-```zig
-// Namespace tanpa field dengan constructor comptime (ADR-038).
-pub const Server = struct {
-    pub fn init(comptime handler: HandlerFn, config: TcpServerConfig) !TcpServerImpl(handler)
-    pub fn initArgs(comptime handler: HandlerFn, config: TcpServerConfig, args: anytype) !TcpServerImpl(handler)
-    pub fn initFramed(comptime frame_fn: FrameFn, config: TcpServerConfig) !TcpFramedServerImpl(frame_fn)
-    pub fn initFramedArgs(comptime frame_fn: FrameFn, config: TcpServerConfig, args: anytype) !TcpFramedServerImpl(frame_fn)
-};
-
-// Factory per-connection: handler dibakukan ke tipe, run() hanya menerima io.
-fn TcpServerImpl(comptime handler: HandlerFn) type        // .init(config) -> error.ZixPortNotConfigured jika port == 0; .deinit() no-op; .run() membaca config.io
-fn TcpFramedServerImpl(comptime frame_fn: FrameFn) type   // .init(config); .deinit(); .run() -> ring di .URING, selain itu fallback frameAdapter
-
-// Worker dispatch bebas (handler disimpan sebagai nilai runtime, bentuk sama seperti zix.Http1):
-fn serveDispatch(cfg: TcpServerConfig, io: std.Io, handler: HandlerFn) !void  // switch ASYNC/EPOLL, menolak model khusus Linux di luar Linux
-fn runEpoll(cfg: TcpServerConfig, io: std.Io, handler: HandlerFn, cpu: usize) !void
-```
-
-Handler (atau callback per-frame) diketahui comptime di batas tipe, tetapi fungsi worker internal menerimanya sebagai nilai runtime, sehingga `serveDispatch` / `runEpoll` dibagi lintas setiap spesialisasi tanpa code bloat per-handler (ADR-038). Default echo bawaan adalah `zix.Tcp.echoHandler` publik, dilewatkan secara eksplisit ke `init`.
-
-### serveDispatch jalur ASYNC
-
-```
-1. resolve ip:port -> addr
-2. addr.listen(io, .{ .mode = .stream, .protocol = .tcp, .reuse_address = true, .kernel_backlog = cfg.kernel_backlog })
-3. defer net_server.deinit(io)
-4. loop:
-       stream = net_server.accept(io)
-       task = ConnTask{ stream, io, handler }
-       io.async(dispatchConn, .{task})
-```
-
-Satu accept thread. Setiap koneksi didispatch sebagai task `io.async()`. Accept loop tidak pernah memblokir pada penanganan koneksi.
-
-### runEpoll (jalur EPOLL, dispatch/epoll.zig)
-
-```
-1. worker_count = cfg.workers (0 -> cpu_count)
-2. bind_gate = BindOrderGate bersama; steering = cfg.reuseport_cbpf ? Steering{gate, worker_count} : null
-3. spawn worker_count thread: epollWorkerEntry(ctx)
-4. join thread
-```
-
-Per worker:
-
-```
-pinToCpu(worker_id)
-bind_turn = BindTurn.begin(steering, worker_id)   <- menyerialkan bind: group index i = worker i
-listener = resolve(ip:port) + listen(reuse_address = true, kernel_backlog)
-jika steering: attachCpuSteering(listener_fd, group_size)   <- SO_ATTACH_REUSEPORT_CBPF
-bind_turn.release()
-set listener non-blocking; epoll_create1; epoll_ctl ADD listener
-loop:
-    epoll_wait(events)
-    untuk tiap event listener yang readable:
-        loop: accept4() sampai EAGAIN
-            applyConnTimeout(conn_fd, recv_timeout_ms, send_timeout_ms)
-            io.async(dispatchConn, ConnTask{ stream, io, handler, logger })
-```
-
-Satu listener `SO_REUSEPORT` dan satu instance epoll per worker (shared-nothing): kernel melakukan load-balance koneksi lintas worker tanpa antrian bersama dan tanpa handoff fd lintas thread. Tiap koneksi yang diterima tetap menjalankan `HandlerFn` blocking lewat `io.async`, jadi loop epoll sendiri tidak pernah blocking pada handler, ia kembali ke `epoll_wait` segera setelah dispatch. Counter koneksi-diterima per-worker dilaporkan lewat `logger.system()` saat worker keluar (visibilitas skew REUSEPORT, ADR-061).
-
-### runFramedUring (jalur framed URING, dispatch/uring.zig)
-
-Hanya `FrameFn` milik `Server.initFramed` yang berjalan native di ring: `HandlerFn` per-koneksi yang blocking tidak bisa, jadi `.URING`-nya fold ke jalur `.EPOLL` di atas. Satu ring plus satu listener `SO_REUSEPORT` per worker (shared-nothing), satu slab koneksi fd-indexed per-worker (`uring_max_conns_per_worker`, demand-paged lewat `slab.mapZeroedSlots`), dan sebuah sink response coalescing (`RespSink`, `tl_resp_sink`) yang men-stage balasan frame handler jadi satu send per batch yang readable.
-
-```
-runFramedUring(cfg, io, frame_fn):
-    worker_count = cfg.workers (0 -> cpu_count)
-    steering = cfg.reuseport_cbpf ? Steering : null
-    spawn worker_count thread: uringFrameWorkerFn(frame_fn)(ctx)
-    join thread
-```
-
-Per worker:
-
-```
-pinToCpu(worker_id)
-bind di bawah BindTurn (group index i = worker i); attachCpuSteering jika steering
-slots = mapZeroedSlots(?*UringConn, max_conns)
-ring = initUringRing()   <- SINGLE_ISSUER | DEFER_TASKRUN | CQSIZE | CLAMP, fallback flagless saat init gagal
-armAccept()   <- SQE multishot accept
-loop:
-    submit_and_wait(1)
-    untuk tiap cqe:
-        accept -> handleAccept: alokasi UringConn{ buf: max_recv_buf, send_buf: uring_send_buf_size }, armRecv
-        recv   -> handleRecv: akumulasi ke conn.buf, dispatch() frame yang lengkap, submitSend atau armRecv
-        send   -> handleSend: retry partial-send (memmove sisa yang belum terkirim), jika tidak armRecv atau finishClose jika closing
-```
-
-`dispatch()` mem-parse tiap frame length-prefixed yang lengkap di buffer koneksi (`FRAME_LEN_PREFIX` = panjang big-endian 4 byte, `FRAME_MAX_PAYLOAD` = 1 MiB), memanggil `frame_fn(payload, fd)` per frame dengan `RespSink` terpasang sebagai `tl_resp_sink` sehingga `writeAllFD` / `frameRespond` coalesce ke `conn.send_buf` alih-alih menulis fd langsung, lalu memampatkan frame parsial yang tersisa ke depan buffer.
-
-Half-duplex per koneksi: `armRecv` menyala lagi hanya setelah `send` dari balasan yang di-stage selesai (atau segera jika satu pass tidak menghasilkan balasan), jadi koneksi dengan balasan yang masih berutang tidak pernah membuat `recv` kedua balapan dengan `send` yang pending. `beginClose` menunda close sesungguhnya di belakang send yang in-flight atau ter-stage (mengalir habis dulu sebelum `finishClose`), dan counter `gen` tiap slot menjaga sebuah completion dari slot yang sudah didaur ulang oleh fd yang closed-lalu-diterima-ulang.
-
-Fallback ke `.EPOLL` (`frameAdapter` blocking yang membungkus `frame_fn` jadi `HandlerFn`, lihat `common.zig`) ketika `uringUnavailableReason()` non-null saat startup (seccomp/sandbox, `RLIMIT_MEMLOCK` terlalu rendah untuk ukuran ring, atau kernel pre-io_uring), diputuskan sekali di `server.zig` sebelum worker fleet di-spawn.
-
-### ConnQueue
+### Field dan constructor
 
 ```zig
-const ConnQueue = struct {
-    mutex:  std.Io.Mutex                              = .init,
-    ready:  std.Io.Condition                          = .init,
-    items:  std.ArrayListUnmanaged(std.Io.net.Stream) = .empty,
-    closed: bool                                      = false,
+config: Config,
+handler: ?HandlerFn = null,     // diisi oleh init dan initArgs
+frame_fn: ?FrameFn = null,      // diisi oleh initFramed dan initFramedArgs
 
-    fn push(self, stream, io) void   // lock -> append -> unlock -> signal
-    fn pop(self, io) ?Stream         // lock -> wait while empty -> orderedRemove(0) -> unlock
-    fn close(self, io) void          // lock -> closed=true -> unlock -> broadcast
-    fn deinit(self) void             // items.deinit(smp_allocator)
-};
+pub fn init(comptime handler: HandlerFn, config: Config) Error!Self
+pub fn initArgs(comptime handler: HandlerFn, config: Config, args: std.process.Args) Error!Self
+pub fn initFramed(comptime frame_fn: FrameFn, config: Config) Error!Self
+pub fn initFramedArgs(comptime frame_fn: FrameFn, config: Config, args: std.process.Args) Error!Self
+pub fn deinit(self: *Self) void        // no-op
+pub fn run(self: *const Self) Error!void
 ```
 
-- `push` menggunakan `smp_allocator` secara langsung, tidak ada arena per koneksi.
-- Jika OOM terjadi di `push`, stream ditutup dan koneksi dibuang.
-- `pop` mengembalikan `null` hanya setelah `close()` dipanggil dan antrian sudah sepenuhnya terkuras.
-- `orderedRemove(0)` menjaga urutan kedatangan (FIFO).
+`Server` adalah struct biasa, bukan generic factory. Callback disimpan sebagai field runtime, dan tepat satu dari `handler` dan `frame_fn` yang terisi. Parameter `comptime` di setiap constructor menjaga call site lama tidak berubah. Setiap constructor mengembalikan `ZixTcp_Server_PortNotConfigured` saat `config.port` bernilai 0. Varian `Args` menjalankan `args.applyServerArgs` lebih dulu, sehingga override `--port 0` juga ditolak.
 
-### ConnTask
+### run()
+
+```
+gateDispatchModel(config)         <- menolak IOCP, KQUEUE, dan EPOLL / URING di luar Linux, mencatat alasannya
+ignoreSigpipe()
+switch config.dispatch_model:
+    .ASYNC -> dispatch/async.run(config, handler, frame_fn)
+    .EPOLL -> dispatch/epoll.run(config, handler, frame_fn)
+    .URING -> frame_fn terisi: dispatch/uring.run(config, frame_fn)
+              handler terisi:  dispatch/epoll.run(config, handler, null)
+```
+
+Gate model ditulis inline di `Server.zig`, sebagai switch exhaustive atas `DispatchModel`, sehingga model baru gagal di-compile sampai diberi arm sendiri.
+
+### Translasi error
+
+Setiap modul dispatch memiliki error set sendiri. `run()` menerjemahkannya sekali, dengan nama kondisi yang sama:
+
+| Error dispatch | Error server |
+| :- | :- |
+| `ZixTcp_Async_ResolveFailed`, `ZixTcp_Epoll_ResolveFailed`, `ZixTcp_Uring_ResolveFailed` | `ZixTcp_Server_ResolveFailed` |
+| `ZixTcp_Async_ListenFailed`, `ZixTcp_Epoll_ListenFailed`, `ZixTcp_Uring_ListenFailed` | `ZixTcp_Server_ListenFailed` |
+| `ZixTcp_Epoll_Unsupported`, `ZixTcp_Uring_Unsupported` | `ZixTcp_Server_Unsupported` |
+| `ZixTcp_Epoll_OutOfMemory`, `ZixTcp_Uring_OutOfMemory` | `ZixTcp_Server_OutOfMemory` |
+| `ZixTcp_Epoll_SpawnFailed`, `ZixTcp_Uring_SpawnFailed` | `ZixTcp_Server_SpawnFailed` |
+| `ZixTcp_Epoll_SetupFailed`, `ZixTcp_Uring_SetupFailed` | `ZixTcp_Server_SetupFailed` |
+
+---
+
+## Config.zig
 
 ```zig
-const ConnTask = struct {
-    stream:  std.Io.net.Stream,
-    io:      std.Io,
-    handler: HandlerFn,
-};
-
-fn dispatchConn(task: ConnTask) void {
-    task.handler(task.stream, task.io);
-}
+io: std.Io,
+ip: []const u8,
+port: u16,
+dispatch_model: DispatchModel,              // wajib, enum Model bersama
+kernel_backlog: u31 = 4096,
+workers: usize = 0,                          // 0 -> satu per CPU, .ASYNC mengabaikannya
+worker_stack_size_bytes: usize = 512 * 1024, // thread worker .EPOLL dan .URING
+reuseport_cbpf: bool = false,                // reserved, tidak dibaca model mana pun
+max_recv_buf: usize = 4 * 1024,              // buffer receive per koneksi .URING
+uring_send_buf_size: usize = 64 * 1024,      // buffer send per koneksi .URING
+uring_max_conns_per_worker: usize = 1 << 16, // ukuran tabel slot .URING
+recv_timeout_ms: u32 = 0,                    // SO_RCVTIMEO, 0 menonaktifkan
+send_timeout_ms: u32 = 0,                    // SO_SNDTIMEO, 0 menonaktifkan
+logger: ?*Logger = null,
 ```
 
-`dispatchConn` adalah fungsi yang diketahui pada comptime yang diteruskan ke `io.async()`. Function pointer runtime (`handler`) disimpan di dalam `ConnTask` dan dipanggil saat runtime.
+`DispatchModel` adalah `Model` bersama dari `src/zix/shared/dispatch.zig`, di-export ulang sebagai `zix.Tcp.DispatchModel`. Enum ini juga punya `IOCP` dan `KQUEUE`, yang ditolak `zix.Tcp`.
 
-### echoHandler()
+`max_recv_buf` hanya menentukan ukuran buffer koneksi `.URING`. `echoHandler` punya batas sendiri 4096 byte, dan frame loop blocking dibatasi `FRAME_MAX_PAYLOAD`.
+
+---
+
+## args.zig
+
+```zig
+pub fn applyServerArgs(config: Config, args: std.process.Args) Config
+```
+
+```
+lewati argv[0]
+loop atas sisanya:
+    "--ip"   -> config.ip = nilai berikutnya (jika ada)
+    "--port" -> config.port = parseInt(u16, nilai berikutnya), nilai salah mempertahankan port lama
+```
+
+Flag yang tidak dikenal dilewati, flag berulang memakai nilai terakhir. Slice `ip` menunjuk ke argumen proses. Di Windows dan WASI config dikembalikan apa adanya, karena `std.process.Args.Iterator.init` butuh allocator di sana.
+
+---
+
+## handler.zig
+
+```zig
+pub const HandlerFn = *const fn (stream: std.Io.net.Stream, io: std.Io) void;
+pub fn echoHandler(stream: std.Io.net.Stream, io: std.Io) void
+```
 
 ```
 defer stream.close(io)
-var rbuf, wbuf [4096+4]u8 = undefined
-var payload_buf [4096]u8 = undefined
-rdr = stream.reader(io, &rbuf)
-wtr = stream.writer(io, &wbuf)
+read_buf, write_buf [4096 + 4]u8, payload_buf [4096]u8 di stack
 loop:
-    len = rdr.interface.takeVarInt(u32, .big, 4)   <- membaca tepat 4 byte sebagai big-endian u32
-    if len == 0 or len > 4096: return              <- frame kosong atau terlalu besar -> tutup
-    rdr.interface.readSliceAll(payload_buf[0..len]) <- membaca tepat len byte
-    writeInt(u32, &hdr, len, .big)
-    wtr.interface.writeAll(&hdr)
-    wtr.interface.writeAll(payload_buf[0..len])
-    wtr.interface.flush()
+    payload = frame.readFrame(reader, payload_buf)   <- Empty, TooLarge, Closed, ReadFailed mengakhiri loop
+    frame.writeFrame(writer, payload)                 <- menulis prefix dan payload, lalu flush
 ```
 
-Hanya menggunakan stack buffer: tidak ada alokasi heap di dalam `echoHandler`. Menggunakan `takeVarInt` (membaca tepat N byte sebagai integer) dan `readSliceAll` (membaca tepat N byte, error jika kurang) alih-alih loop `readSliceShort` yang digunakan di `zix.Uds.echoHandler`.
+Tanpa alokasi heap. Frame berpanjang nol atau lebih dari 4096 byte menutup koneksi.
 
 ---
 
-## client.zig
-
-### TcpClient
+## frame.zig
 
 ```zig
-pub const TcpClient = struct {
-    stream: std.Io.net.Stream,
-    config: TcpClientConfig,
+pub const FrameFn = *const fn (payload: []const u8, fd: std.posix.fd_t) void;
+pub const FRAME_LEN_PREFIX: usize = 4;
+pub const FRAME_MAX_PAYLOAD: usize = 1 << 20;
+pub threadlocal var tl_resp_sink: ?*RespSink = null;
 
-    pub fn connect(config: TcpClientConfig, io: std.Io) !Self
-    pub fn connectArgs(config: TcpClientConfig, io: std.Io, args: anytype) !Self
-    pub fn deinit(self: *Self, io: std.Io) void        // stream.close(io)
-    pub fn sendMsg(self: *Self, io: std.Io, msg: []const u8) !void
-    pub fn recvMsg(self: *Self, io: std.Io, buf: []u8) ![]u8
-};
+pub fn readFrame(reader: *std.Io.Reader, buf: []u8) Error![]u8
+pub fn writeFrame(writer: *std.Io.Writer, payload: []const u8) Error!void
+pub fn writeAllDirectFD(fd: std.posix.fd_t, data: []const u8) Error!void
+pub fn writeAllFD(fd: std.posix.fd_t, data: []const u8) Error!void
+pub fn frameRespond(fd: std.posix.fd_t, payload: []const u8) Error!void
 ```
 
-### connect()
+| Fungsi | Perilaku |
+| :- | :- |
+| `readFrame` | membaca panjang 4 byte big-endian, menolak 0 (`Empty`) dan panjang di atas `buf.len` (`TooLarge`), lalu membaca payload |
+| `writeFrame` | menulis prefix dan payload, lalu flush. Payload di atas batas u32 adalah `TooLarge` |
+| `writeAllDirectFD` | loop POSIX `write`, mengulang `EINTR`, kegagalan lain atau write 0 byte adalah `BrokenPipe` |
+| `writeAllFD` | menambah ke `tl_resp_sink` saat terpasang, selain itu `writeAllDirectFD` |
+| `frameRespond` | helper balasan `FrameFn`: prefix lalu payload lewat `writeAllFD` |
 
-```
-if config.port == 0: return error.ZixPortNotConfigured
-addr = IpAddress.resolve(io, config.ip, config.port)
-stream = addr.connect(io, .{ .mode = .stream, .protocol = .tcp })
-```
+Anggota `Error`: `ZixTcp_Frame_Closed`, `ZixTcp_Frame_ReadFailed`, `ZixTcp_Frame_WriteFailed`, `ZixTcp_Frame_BrokenPipe`, `ZixTcp_Frame_Empty`, `ZixTcp_Frame_TooLarge`.
 
-### sendMsg()
-
-```
-if msg.len > config.max_recv_buf: return error.ZixMessageTooLarge
-var wbuf [4096+4]u8 = undefined
-wtr = stream.writer(io, &wbuf)
-writeInt(u32, &hdr, msg.len, .big)
-wtr.interface.writeAll(&hdr)
-wtr.interface.writeAll(msg)
-wtr.interface.flush()
-```
-
-Stack write buffer (4100 byte). Semua penulisan di-buffer dan dikirim dalam satu flush syscall untuk pesan berukuran kecil.
-
-### recvMsg()
-
-```
-var rbuf [4096+4]u8 = undefined
-rdr = stream.reader(io, &rbuf)
-len = rdr.interface.takeVarInt(u32, .big, 4) catch return error.ZixConnectionClosed
-if len > buf.len: return error.ZixMessageTooLarge
-rdr.interface.readSliceAll(buf[0..len]) catch return error.ZixConnectionClosed
-return buf[0..len]
-```
-
-Stack read buffer (4100 byte). Mengembalikan slice ke dalam `buf` milik pemanggil. Pemanggil mengendalikan masa hidup buffer.
-
-### connectArgs() / initArgs()
-
-```zig
-var it = std.process.Args.Iterator.init(args);
-_ = it.skip();   // skip argv[0]
-while (it.next()) |arg| {
-    if eql(arg, "--ip")   -> cfg.ip   = next val
-    if eql(arg, "--port") -> cfg.port = parseInt(next val) catch cfg.port
-}
-```
-
-Pola yang sama digunakan oleh `TcpServer.initArgs` dan `TcpClient.connectArgs`. Argumen yang tidak dikenal dilewati tanpa pesan error. Kegagalan parsing `--port` mempertahankan nilai default dari config.
+`tl_resp_sink` hanya diisi oleh worker `.URING`, di sekitar setiap batch pemanggilan `FrameFn`. Di frame loop blocking nilainya tetap null, sehingga balasan langsung ke socket.
 
 ---
 
-## config.zig
+## RespSink.zig
 
 ```zig
-pub const DispatchModel = enum(u8) {
-    ASYNC = 0,   // satu-satunya model portabel
-    EPOLL = 1,   // Linux-only, native
-    URING = 2,   // Linux-only, native hanya untuk jalur framed (initFramed)
-};
+fd: std.posix.fd_t,
+buf: []u8,          // send_buf koneksi, dimiliki worker
+len: usize = 0,
+failed: bool = false,
 
-pub const TcpServerConfig = struct {
-    io:                         std.Io,
-    ip:                         []const u8,
-    port:                       u16,
-    dispatch_model:             DispatchModel,
-    kernel_backlog:             u31   = 4096,
-    workers:                    usize = 0,
-    worker_stack_size_bytes:    usize = 512 * 1024,
-    reuseport_cbpf:             bool  = false,
-    max_recv_buf:               usize = 4096,
-    uring_send_buf_size:        usize = 64 * 1024,
-    uring_max_conns_per_worker: usize = 1 << 16,
-    recv_timeout_ms:            u32   = 0,
-    send_timeout_ms:            u32   = 0,
-    logger:                     ?*Logger = null,
-};
-
-pub const TcpClientConfig = struct {
-    ip:              []const u8,
-    port:            u16,
-    max_recv_buf:    usize = 4096,
-    recv_timeout_ms: u32   = 0,
-    send_timeout_ms: u32   = 0,
-};
+pub fn append(self: *Self, bytes: []const u8) void
+pub fn flush(self: *Self) void
 ```
 
-`DispatchModel` didefinisikan sekali di `src/tcp/config.zig` dan di-re-export sebagai `zix.Tcp.DispatchModel`. Config HTTP dan FIX mengimpornya dari sana. Tipe backing adalah `u8` sesuai konvensi enum dalam proyek ini.
+- `append` menyalin ke `buf`. Saat byte tidak muat di sisa ruang, flush dilakukan lebih dulu.
+- Byte yang lebih besar dari `buf` mem-flush byte yang sudah di-stage, lalu langsung ke fd. Ini aman hanya karena ring menjaga koneksi tetap half-duplex.
+- Write langsung yang gagal mengisi `failed`. Worker membacanya setelah batch dan menutup koneksi.
 
-`max_recv_buf` pada kedua config merupakan ambang validasi runtime, bukan ukuran buffer comptime. Buffer I/O di `echoHandler`, `sendMsg`, dan `recvMsg` dialokasikan di stack dengan ukuran `4096 + 4` byte terlepas dari nilai config.
+---
 
-`reuseport_cbpf` (ADR-061) mengarahkan koneksi baru ke worker pada CPU penerima, bukan hash 4-tuple, hanya `.EPOLL` / `.URING`. `uring_send_buf_size` dan `uring_max_conns_per_worker` mengatur ukuran send buffer per-worker dan slab koneksi untuk `.URING`, tanpa efek pada dispatch model lain. `recv_timeout_ms` / `send_timeout_ms` mengatur `SO_RCVTIMEO` / `SO_SNDTIMEO` per koneksi, 0 menonaktifkan masing-masing.
+## ConnArgs.zig
+
+```zig
+io: std.Io,
+stream: std.Io.net.Stream,
+handler: ?HandlerFn = null,
+frame_fn: ?FrameFn = null,
+logger: ?*Logger = null,
+```
+
+Dilewatkan by value ke io task milik satu koneksi yang diterima. Saat kedua callback terisi, `frame_fn` yang dipakai.
+
+---
+
+## connection.zig
+
+```zig
+pub fn applyConnTimeout(sock_fd: std.posix.socket_t, recv_ms: u32, send_ms: u32) void
+pub fn getPeerAddr(fd: std.posix.fd_t, buf: []u8) []const u8
+pub fn dispatchConn(args: ConnArgs) void
+```
+
+### dispatchConn()
+
+```
+peer  = getPeerAddr(fd stream)               <- "1.2.3.4:5678" atau "-"
+start = std.Io.Timestamp.now(io, .awake)
+frame_fn terisi -> serveFrames(stream, io, frame_fn)   <- menutup stream
+handler terisi  -> handler(stream, io)                 <- handler menutup stream
+keduanya kosong -> stream.close(io)
+logger terisi   -> logger.conn(peer, ms berlalu, null)
+```
+
+### serveFrames() (private)
+
+Frame loop blocking untuk server `FrameFn` di `.ASYNC` dan `.EPOLL`. Server `FrameFn` di `.URING` tidak pernah sampai ke sini, ring mem-parse frame sendiri.
+
+```
+defer stream.close(io)
+payload_buf = smp_allocator.alloc(FRAME_MAX_PAYLOAD)   <- kehabisan memori membuang koneksi
+loop:
+    payload = frame.readFrame(reader, payload_buf)      <- error apa pun mengakhiri loop
+    frame_fn(payload, fd)
+```
+
+### applyConnTimeout()
+
+Mengatur `SO_RCVTIMEO` dan `SO_SNDTIMEO` dari milidetik. 0 membiarkan opsi itu tidak diubah. `setsockopt` yang gagal sengaja diabaikan: koneksi tetap dilayani. No-op di Windows.
+
+---
+
+## log.zig
+
+```zig
+pub fn logSystem(config: Config, level: Logger.Level, comptime fmt: []const u8, args: anytype) void
+```
+
+Diarahkan ke `config.logger.system(level, "tcp", ...)`, atau ke `std.log` dengan level yang sama saat tidak ada logger.
+
+---
+
+## dispatch/async.zig
+
+```zig
+pub fn run(config: Config, handler: ?HandlerFn, frame_fn: ?FrameFn) Error!void
+```
+
+```
+address = IpAddress.resolve(io, ip, port)       <- ZixTcp_Async_ResolveFailed
+server  = address.listen(io, .{ .mode = .stream, .protocol = .tcp,
+                                .reuse_address = true, .kernel_backlog })   <- ZixTcp_Async_ListenFailed
+defer server.deinit(io)
+group: std.Io.Group, defer group.cancel(io)
+loop:
+    stream = server.accept(io)
+        Canceled, SocketNotListening -> return
+        error lain                   -> log WARN, tetap accept
+    applyConnTimeout(fd stream, recv_timeout_ms, send_timeout_ms)
+    group.concurrent(io, dispatchConn, ConnArgs)    <- ConcurrencyUnavailable menjalankannya inline
+```
+
+Group membebaskan setiap task saat task kembali, dan meng-cancel task yang masih terbuka saat `run()` kembali.
+
+---
+
+## dispatch/epoll.zig
+
+```zig
+pub fn run(config: Config, handler: ?HandlerFn, frame_fn: ?FrameFn) Error!void
+```
+
+```
+workers = config.workers, 0 -> std.Thread.getCpuCount()
+address = resolve(ip, port)                         <- ZixTcp_Epoll_ResolveFailed
+bind satu listener per worker (reuse_address = true) <- ZixTcp_Epoll_ListenFailed, bind yang sudah ada ditutup lagi
+stop, failed: std.atomic.Value(bool)
+spawn worker dengan stack_size = worker_stack_size_bytes   <- ZixTcp_Epoll_SpawnFailed
+log "listening on ip:port (epoll, N workers)"
+join setiap worker
+failed -> ZixTcp_Epoll_SetupFailed
+```
+
+Per worker (`workerMain`):
+
+```
+listener dibuat non-blocking, epoll_create1, epoll_ctl ADD listener   <- kegagalan apa pun: failSetup
+group: std.Io.Group, defer group.cancel(io)
+while !stop:
+    epoll_wait(events, 512, 1000 ms)
+    listener readable -> acceptAll:
+        loop accept4(CLOEXEC) sampai EAGAIN (EINTR dan ECONNABORTED diulang)
+            applyConnTimeout(fd, recv_timeout_ms, send_timeout_ms)
+            group.concurrent(io, dispatchConn, ConnArgs)   <- inline saat tidak ada sisa konkurensi
+```
+
+`failSetup` mengisi `failed` dan `stop`, sehingga satu worker yang rusak menghentikan grup dalam satu batas `epoll_wait`. Tidak ada CBPF steering, tidak ada CPU pinning, dan tidak ada laporan bind grup.
+
+---
+
+## dispatch/uring.zig
+
+```zig
+pub fn run(config: Config, frame_fn: FrameFn) Error!void
+```
+
+Bentuknya sama dengan `dispatch/epoll.zig`: resolve, bind satu listener per worker, spawn dengan `worker_stack_size_bytes`, join, lalu `failed -> ZixTcp_Uring_SetupFailed`.
+
+Per worker (`workerMain`):
+
+```
+worker = UringWorker.init(allocator, config, fd listener, frame_fn)   <- di thread ini, kegagalan: failSetup
+defer worker.deinit()
+worker.service(stop)                                                   <- kegagalan: failSetup
+log "uring worker N: M frames served"
+```
+
+Ring dibangun di thread worker karena dibuat dengan `IORING_SETUP_SINGLE_ISSUER`. Tidak ada fallback ke `.EPOLL`: ring yang tidak bisa dibuat menggagalkan run.
+
+---
+
+## dispatch/UringWorker.zig
+
+### Field
+
+```zig
+ring: IoUring,
+slots: []?*Conn,            // diindeks fd, demand-paged (slab.mapZeroedSlots)
+listener_fd: std.posix.fd_t,
+allocator: std.mem.Allocator,
+frame_fn: FrameFn,
+recv_buf_size: usize,       // config.max_recv_buf
+send_buf_size: usize,       // config.uring_send_buf_size
+gen_counter: u24 = 0,
+accept_pending: bool = false,
+frames_served: u64 = 0,
+
+pub fn init(allocator, config: Config, listener_fd, frame_fn: FrameFn) Error!Self
+pub fn deinit(self: *Self) void            // menutup dan membebaskan setiap koneksi terbuka
+pub fn service(self: *Self, stop: *std.atomic.Value(bool)) Error!void
+```
+
+Anggota `Error`: `ZixTcp_UringWorker_OutOfMemory`, `ZixTcp_UringWorker_MapFailed`, `ZixTcp_UringWorker_SetupFailed`, `ZixTcp_UringWorker_WaitFailed`.
+
+### Setup ring dan wait
+
+- `initRing`: 4096 entri SQ, 16384 entri CQ, `SINGLE_ISSUER | DEFER_TASKRUN | CQSIZE | CLAMP`, ring polos saat kernel menolak flag tersebut.
+- `waitOnce`: submit dan tunggu satu completion, dibatasi 1 detik lewat `IORING_ENTER_EXT_ARG` saat kernel mendukungnya, sehingga loop melihat `stop`.
+- `service` menguras hingga 512 CQE per putaran dan merutekan masing-masing berdasarkan tag `user_data`.
+
+### Codec user_data (private)
+
+```
+bit 63..56  OpKind (accept, recv, send, close)
+bit 55..32  gen (u24)
+bit 31..0   fd (bit cast dari i32)
+```
+
+`lookup` membuang completion yang slot-nya kosong atau `gen`-nya berbeda, sehingga completion tidak pernah mendarat di koneksi yang memakai ulang fd yang sama.
+
+### Penanganan completion
+
+| Completion | Aksi |
+| :- | :- |
+| accept | menutup fd di luar tabel slot, mengatur `TCP_NODELAY`, mengalokasikan `Conn` (`buf` = `max_recv_buf`, `send_buf` = `uring_send_buf_size`), memberi `gen`, arm recv. Arm ulang multishot accept saat kernel mengakhirinya |
+| recv | `res <= 0` memulai close. Selain itu menambah `filled`, menjalankan `dispatch`, lalu send, close, atau arm recv |
+| send | kegagalan memulai close. Send pendek memajukan `staged_off` dan mengirim sisanya. Send penuh menutup saat `closing`, selain itu arm recv |
+| close | tidak ada aksi |
+
+### dispatch() (private)
+
+```
+sink = RespSink{ fd, send_buf }, frame.tl_resp_sink = &sink (dikosongkan setelah batch)
+selama minimal 4 byte tersisa:
+    len = readInt(u32, big-endian)
+    len == 0, len > FRAME_MAX_PAYLOAD, atau 4 + len > buf.len -> close setelah batch ini
+    frame belum lengkap -> berhenti
+    frame_fn(payload, fd), frames_served += 1
+pindahkan sisa frame parsial ke depan buf
+staged = sink.len
+sink.failed -> close
+```
+
+### Close
+
+`beginClose` menandai koneksi `closing` dan menunggu send yang sedang berjalan, atau mengirim balasan yang sudah di-stage lebih dulu. `finishClose` mengosongkan slot, membebaskan buffer, dan mengirim close lewat ring, atau menutup fd langsung saat submission queue penuh.
 
 ---
 
