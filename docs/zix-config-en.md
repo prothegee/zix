@@ -254,25 +254,25 @@ ICE-lite, DTLS 1.2, SCTP data channels, optional SRTP media forwarding, all on o
 | tick_interval_ms | 250 | how often the engine looks at its peers when no datagram is arriving | idle CPU, and the floor on retransmit lateness | lower for tighter timers, raise to quiet an idle server | more wakeups on an idle server | a retransmit or an idle drop can be this late | the wait is deadline-derived and capped by this, so it is also the cost of a fully silent server |
 | logger | null | optional logger for lifecycle lines | | attach for logging | | | the engine is silent without one, which is the wrong default for a browser demo |
 
-## FIX (`FixServerConfig`)
+## FIX (`zix.Fix.ServerConfig`)
 
 | field | default | controls | perf impact | how to tweak | if lower | if higher | knob consequence |
 | :- | :- | :- | :- | :- | :- | :- | :- |
 | io | required | std.Io backend | | | | | |
 | ip | required | bind address | | | | | |
-| port | required | bind port, non-zero | | | | | zero is rejected |
+| port | required | bind port, non-zero | | | | | zero is rejected at init |
 | comp_id | required | server SenderCompID (tag 49) | | | | | required for the FIX session |
-| dispatch_model | required | concurrency model | picks the strategy | `.EPOLL`/`.URING` on Linux for scale | | | off Linux only `.ASYNC` runs |
+| dispatch_model | required | concurrency model | picks the strategy | `.EPOLL`/`.URING` on Linux for scale | | | off Linux only `.ASYNC` runs, `.IOCP` and `.KQUEUE` are rejected, `.URING` does not fall back to `.EPOLL` |
 | kernel_backlog | 1024 | TCP listen backlog | kernel accept queue | raise under storms | dropped connections | more kernel memory | too low drops connections |
-| workers | 0 | accept/event-loop workers, 0 = cpu_count | parallelism | leave 0 (auto) | fewer cores | context-switching | ignored by `.ASYNC` |
-| worker_stack_size_bytes | 524288 | worker thread stack for the .EPOLL and .URING handler threads | per-thread RSS (demand-paged) | raise for deep handlers, lower to trim RSS | stack overflow in deep handlers | wasted RSS per worker | cost is low until the depth is used |
-| reuseport_cbpf | false | SO_ATTACH_REUSEPORT_CBPF steering (.EPOLL / .URING): a new connection goes to listener index = receiving CPU mod workers instead of the 4-tuple hash | connection placement (per SYN, zero hot-path cost) | enable on multi-core hosts so a connection is served on the core that received it | | | no-op when the kernel lacks the option (pre-4.5) |
-| uring_send_buf_size | 65536 | per-connection send buffer for the .URING dispatch model | per-conn memory under .URING | raise for larger replies, lower to shrink per-conn memory | more buffer growth on big replies | more memory per connection | no effect under other dispatch models |
-| uring_max_conns_per_worker | 65536 | max concurrent connections one .URING worker tracks (fd-indexed slab) | per-worker slab, demand-paged | raise for very high concurrency, lower to shrink the slab | connections rejected past the cap | larger upfront slab (demand-paged) | only the .URING model |
+| workers | 0 | worker count for .EPOLL / .URING, 0 = the CPUs this process may run on, each worker pinned to its CPU slot | parallelism | leave 0 (auto) | fewer cores | context-switching | ignored by `.ASYNC` |
+| worker_stack_size_bytes | 524288 | stack of each .EPOLL / .URING worker thread. Under .URING the handlers run on it, under .EPOLL a session runs as an io task | per-thread RSS (demand-paged) | raise for deep handlers on .URING, lower to trim RSS | stack overflow in a deep handler on .URING | wasted RSS per worker | cost is low until the depth is used |
+| reuseport_cbpf | false | SO_ATTACH_REUSEPORT_CBPF steering (.EPOLL / .URING): a new connection goes to listener index = receiving CPU mod workers instead of the 4-tuple hash | connection placement (per SYN, zero hot-path cost) | enable on multi-core hosts so a connection is served on the core that received it | | | a kernel that refuses it keeps the default hash, a WARN line is logged |
+| uring_send_buf_size | 65536 | per-connection send buffer for the .URING dispatch model | per-conn memory under .URING | raise for larger replies, lower to shrink per-conn memory | larger replies skip the buffer and write directly | more memory per connection | no effect under other dispatch models |
+| uring_max_conns_per_worker | 65536 | max concurrent connections one .URING worker tracks (fd-indexed slab) | per-worker slab, demand-paged | raise for very high concurrency, lower to shrink the slab | connections closed past the cap | larger upfront slab (demand-paged) | only the .URING model |
 | default_heartbeat_secs | 30 | default HeartBtInt (seconds) echoed in the Logon response when the client omits tag 108 | not perf, session liveness | raise to reduce heartbeat traffic, lower for faster dead-peer detection | more heartbeat messages | slower dead-session detection | only used when the client omits tag 108 |
-| heartbeat_timeout_ms | 0 | ms before sending TestRequest, then Logout on no reply, 0 = disabled | session liveness | lower for faster dead-session detection | more heartbeat traffic, faster detection | slower to detect dead sessions | only takes effect after Logon |
-| conn_timeout_ms | 0 | idle close in ms when heartbeat is off, 0 = disabled | session liveness | set when not using heartbeats | connections closed sooner | idle sessions linger | no TestRequest is sent before closing |
-| handler_timeout_ms | 0 | per-message handler budget in ms, 0 = disabled | cooperative deadline | set to bound slow handlers | handlers cut sooner | slow handlers run longer | per-route Route.timeout_ms overrides this |
+| heartbeat_timeout_ms | 0 | ms before sending TestRequest, then Logout on no reply, 0 = disabled | session liveness | lower for faster dead-session detection | more heartbeat traffic, faster detection | slower to detect dead sessions | TestRequest only after Logon, before Logon silence closes under .ASYNC / .EPOLL. .URING checks it on one timer per worker. On Windows it degrades to a blocking read |
+| conn_timeout_ms | 0 | idle close in ms when heartbeat is off, 0 = disabled | session liveness | set when not using heartbeats | connections closed sooner | idle sessions linger | no TestRequest is sent before closing. .URING does not apply it, on Windows it degrades to a blocking read |
+| handler_timeout_ms | 0 | per-message handler budget in ms, 0 = disabled | cooperative deadline | set to bound slow handlers | handlers cut sooner | slow handlers run longer | per-route Route.timeout_ms can only tighten it |
 | logger | null | optional logger, lifecycle plus per-message session() | | attach for logging | | | |
 
 ## UDS (`UdsServerConfig`)
