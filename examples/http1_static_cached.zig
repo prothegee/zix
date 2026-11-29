@@ -48,7 +48,7 @@ const MAX_RECV_BUF:usize = 16 * 1024;
 const DISPATCH_MODEL:zix.Http1.DispatchModel =
     if (builtin.os.tag == .linux) .URING else .ASYNC;
 
-const PUBLIC_DIR:[]const u8 = "./public-cached";
+const PUBLIC_DIR:[]const u8 = "./public/cached";
 
 /// 0 (the default) re-opens the file on every request. Above 0 the file stays
 /// open and its header is prerendered. Past this window an entry is re-opened,
