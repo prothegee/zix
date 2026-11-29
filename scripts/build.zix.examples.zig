@@ -262,6 +262,17 @@ const EXAMPLES = .{
         "examples/udp_server_tickrate.zig",
         "udp",
     },
+    // http3
+    .{
+        "zix-example-http3_basic",
+        "examples/http3_basic.zig",
+        "http3",
+    },
+    .{
+        "zix-example-http3_static",
+        "examples/http3_static.zig",
+        "http3",
+    },
 };
 
 // --------------------------------------------------------- //
@@ -296,7 +307,7 @@ pub fn addSteps(
     const group_http2 = b.step("zix-example-http2", "ZIX: Build all http2 examples");
     const group_grpc = b.step("zix-example-grpc", "ZIX: Build all grpc examples");
     const group_udp = b.step("zix-example-udp", "ZIX: Build all udp examples");
-    // const group_http3 = b.step("zix-example-http3", "ZIX: Build all http3 examples");
+    const group_http3 = b.step("zix-example-http3", "ZIX: Build all http3 examples");
     // const group_webrtc = b.step("zix-example-webrtc", "ZIX: Build all webrtc examples");
     const group_uds = b.step("zix-example-uds", "ZIX: Build all uds examples");
     const group_tls = b.step("zix-example-tls", "ZIX: Build all tls examples");
@@ -308,7 +319,7 @@ pub fn addSteps(
     step.dependOn(group_http2);
     step.dependOn(group_grpc);
     step.dependOn(group_udp);
-    // step.dependOn(group_http3);
+    step.dependOn(group_http3);
     // step.dependOn(group_webrtc);
     step.dependOn(group_uds);
     step.dependOn(group_tls);
@@ -348,6 +359,8 @@ pub fn addSteps(
             group_udp
         else if (comptime std.mem.eql(u8, pair[2], "fix"))
             group_fix
+        else if (comptime std.mem.eql(u8, pair[2], "http3"))
+            group_http3
         // const group = if (comptime std.mem.eql(u8, pair[2], "tcp"))
         //     group_tcp
         // else if (comptime std.mem.eql(u8, pair[2], "fix"))
