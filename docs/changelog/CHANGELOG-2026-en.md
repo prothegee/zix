@@ -334,6 +334,100 @@ __**Update:**__
 
     ---
 
+- **`zix.Http3`** (server):
+    - Ported to `src/zix/udp/http3/` for Zig 0.17, under `.ASYNC`, `.EPOLL`, and `.URING`, split
+      into `quic/`, `h3/`, `serve/`, and `dispatch/`. `dispatch/common.zig` is gone: one datagram
+      runs through `serve/`, and every worker owns a `WorkerState` (connection table and
+      reassembly pool).
+    - Breaking: `zix.Http3.Server` is a plain struct with `config` and `handler` fields.
+      `init(handler, config)` keeps its call shape and still cannot fail (was a type generated per
+      comptime handler).
+    - Breaking: errors follow `ZixHttp3_<Module>_<Condition>`. `error.ZixPortNotConfigured` is now
+      `ZixHttp3_Server_PortNotConfigured`, `error.ZixTlsRequired` is now
+      `ZixHttp3_Server_TlsRequired`, `error.ZixDispatchModelUnsupported` is now
+      `ZixHttp3_Server_DispatchModelUnsupported`, `error.ZixPublicDirNotFound`,
+      `error.ZixPublicDirNotADirectory`, and `error.ZixPublicDirUnreadable` are now
+      `ZixHttp3_Server_PublicDirNotFound`, `ZixHttp3_Server_PublicDirNotADirectory`, and
+      `ZixHttp3_Server_PublicDirUnreadable`, `error.ZixHttp3ListenFailed` is now
+      `ZixHttp3_Server_ListenFailed`, and `error.ZixHttp3WorkerSetupFailed` is now
+      `ZixHttp3_Server_SetupFailed`. `run()` can also return `ResolveFailed`, `BindFailed`,
+      `OutOfMemory`, and `SpawnFailed` under `ZixHttp3_Server_`.
+    - Breaking: each primitive module owns one `Error` set. `packet.ParseError`,
+      `protection.OpenError`, `frame.FrameError`, `flow.AckError`, `stream.ConnIdError`,
+      `h3.ControlError`, `h3.MessageError`, `h3.IdError`, `qpack_dynamic.TableError`,
+      `qpack_dynamic.RicError`, and `qpack_dynamic.InstructionError` are replaced. A codec error
+      keeps its condition under the module name: `error.ZixTruncated` from `packet` is
+      `ZixHttp3_Packet_Truncated`, `error.ZixFrameEncodingError` from `frame` is
+      `ZixHttp3_Frame_FrameEncodingError`, `error.ZixDecrypt` is `ZixHttp3_Protection_Decrypt`,
+      and `error.ZixMessageError` is `ZixHttp3_H3_MessageError`.
+    - Breaking: a record in its own file owns its set. `FlowLimit.consume` returns
+      `ZixHttp3_FlowLimit_FlowControlError`, `ConnIdPool.onNewConnectionId` returns
+      `ZixHttp3_ConnIdPool_ConnectionIdLimitError`, `ControlStream`, `GoawayTracker`,
+      `MaxPushIdTracker`, `StreamRegistry.register` (was `error.ZixStreamCreationError`), and
+      `DynamicTable.insert` own theirs. `reassembly.Pool.init` returns `ZixHttp3_Pool_OutOfMemory`
+      and `openReassemblyPool` returns `ZixHttp3_Serve_OutOfMemory` (both were an inferred
+      `error.OutOfMemory`).
+    - Breaking: value constants use SCREAM_CASE: `crypto.HASH_LENGTH`, `RETRY_SECRET`,
+      `CONFIDENTIALITY_DISREGARDED`, `protection.SHORT_SEAL_OVERHEAD_MAX`, the `recovery`
+      constants (`GRANULARITY_US`, `PACKET_THRESHOLD`, `PERSISTENT_CONGESTION_THRESHOLD`,
+      `INITIAL_RTT_US`, `DEFAULT_MAX_ACK_DELAY_US`), `transport_params.EXTENSION_TYPE`,
+      `MIN_UDP_PAYLOAD_SIZE`, `DEFAULT_MAX_UDP_PAYLOAD_SIZE`, `quic_tls.TLS_1_3`,
+      `DEFAULT_ZERO_RTT`, `flight.INITIAL_MAX_DATA`, `INITIAL_MAX_STREAM_DATA`, the `demux` table
+      `SLOT_CAPACITY`, the `h3` stream types (`CONTROL_STREAM`, `PUSH_STREAM`,
+      `QPACK_ENCODER_STREAM`, `QPACK_DECODER_STREAM`), `qpack.STATIC_TABLE`,
+      `ENCODER_STREAM_TYPE`, `DECODER_STREAM_TYPE`, `qpack_dynamic.ENTRY_OVERHEAD`,
+      `request.MAX_REQUESTS_PER_PACKET`, the `reassembly` constants (`DEFAULT_PENDING_STREAMS`,
+      `DEFAULT_STREAM_BYTES`, `MIN_STREAM_BYTES`, `STALE_US`), and the serve and connection
+      constants (`MAX_CONNECTIONS`, `MAX_SEND_DATAGRAM_SIZE`, `MAINTENANCE_INTERVAL_US`,
+      `MAX_SEND_STREAMS`, `MAX_SENT_RANGES`, `MAX_PTO_BACKOFF`). `crypto.initial_salt` keeps the
+      RFC 9001 name.
+    - Breaking: the handler arena size `core.CTX_ARENA_BYTES` is now `Context.ARENA_BYTES`.
+    - `protection.openInitial` and `openHandshake` keep the condition of a long header error
+      (`WrongHeaderForm`, `FixedBitZero`, `ConnectionIdTooLong`, `Truncated`), all of them were
+      `error.ZixTruncated`.
+    - `CryptoStream.insert` takes a `u64` offset and returns `Error!void`
+      (`ZixHttp3_CryptoStream_CryptoBufferExceeded`), `CryptoStream.readableLen` takes
+      `*const Self` (same call syntax).
+    - `PendingStream.insert`, `complete`, and `clear` are public.
+    - `flow.parseAck` with more than 16 ranges keeps the 16 largest, older ranges are checked,
+      consumed, and dropped, and their packets count as unacked (was
+      `error.ZixFrameEncodingError`, and the serve path then dropped the ACK and every later frame
+      of the packet).
+    - `close.isStatelessReset` compares the token in constant time (RFC 9000 10.3.1).
+    - `stream.parseNewConnectionId` returns `ZixHttp3_Stream_Truncated` for a body without the
+      whole CID and the 16-byte reset token (was accepted).
+    - `huffman.decode` returns null for padding past 7 bits or not all ones (RFC 7541 5.2).
+    - The router sizes its path param store at compile time from its PARAM route with the most
+      `:params`. A route with more than 8 params answered 404 before.
+    - The static fallback moved to `static.fallback`, like `zix.Http1` and `zix.Http2`. The static
+      cache clock is `std.Io.Clock` awake milliseconds and the window is
+      `StaticCacheRegistry.shared.ttl_ms`. `log.writeAccessRecord` is public.
+    - `Context.withTimeout` and `setTimeout` saturate at the u64 max (was an overflow panic).
+    - The ServerHello random bytes come from `std.Io.randomSecure` on every target. With no
+      entropy the ServerHello is skipped and a WARN line is logged (the Linux `getrandom` result
+      was ignored and the Windows error swallowed).
+    - `.ASYNC` on Linux returns `ZixHttp3_Server_ResolveFailed`, `BindFailed`, or `OutOfMemory`
+      from `run()` when setup fails (was logged, then `run()` returned with no error).
+    - `.ASYNC` on Linux wakes every 250 ms with no connection and every 5 ms with one
+      (`SO_RCVTIMEO`), so the PTO resend and the idle sweep run without traffic, and a cancel of
+      `config.io` ends the loop (was a blocking `recvmmsg` that never stopped).
+    - `.EPOLL` waits 1000 ms with no connection (was `epoll_wait` with -1), and `.URING` bounds its
+      wait by 1 s when the kernel has `EXT_ARG`, so the stop flag is seen, like `zix.Udp`.
+    - A stopped worker hands back the static pins its connections still hold, then frees its
+      table, pool, and batches (a worker never returned before).
+    - `run()` logs that static serving stays off when the static cache cannot be installed (the
+      old line said every static request re-opens its file, which is not true on HTTP/3), and the
+      server that installed the cache shuts it down when `run()` returns.
+    - `WorkerStats` and the signal dump are removed. A worker logs one served count when it
+      stops.
+    - Examples: `examples/http3_basic.zig` (9063) and `examples/http3_static.zig` (9078), built
+      with `zig build zix-example-http3` (were under `examples/tls/`). They use
+      `zix.tlz.Context` (was `zix.Tls.Context`).
+    - Docs: `docs/hld-http3-*.md`, `docs/lld-http3-*.md`, the HTTP/3 config reference, the
+      HTTP/3 test inventory, and the README HTTP/3 section.
+
+    ---
+
 - **`zix.Channel`**:
     - Ported to `src/zix/channel/` for Zig 0.17.
     - Breaking: `zix.Channel` is a type-erased struct:
@@ -407,6 +501,34 @@ __**Update:**__
 __**Fix:**__
 
 - In zig 0.17.x, `recoverPublicKey` is treat as infallible.
+
+- **`zix.Http3`** (found by the port):
+    - `CryptoStream.insert` wrote peer CRYPTO offsets into its 4096-byte buffer with no bounds
+      check: one crafted client Initial panicked the worker (Debug, ReleaseSafe) or corrupted
+      memory (ReleaseFast). A frame ending past the buffer now writes nothing (RFC 9000 7.5).
+    - `flight.buildHandshakeFlight` wrote past its 2048-byte buffer for a certificate DER past
+      2035 bytes. It now returns null before any write.
+    - `demux.Table` looped forever when every index bucket was live (a second `addAlias` on a full
+      table). The probe now stops after one lap.
+    - `qpack.decodePrefixedInt` overflowed its shift after 10 continuation bytes, a panic from one
+      crafted field line. More than 9 is now `ZixHttp3_Qpack_IntegerOverflow`.
+    - `DynamicTable.insert` wrote past its 64-entry array when the capacity was above 2048, now
+      `ZixHttp3_DynamicTable_EncoderStreamError`. `evictOldest` on an empty table read an
+      undefined entry and underflowed its count, now a no-op.
+    - `request.parseStreamFrame` read `buf[0]` unchecked: an empty buffer panicked and another
+      frame type was parsed as STREAM. Both are now null.
+    - Peer frame lengths in `request` were cast to `usize` before the bounds check, a panic past
+      4 GiB on a 32-bit target. The u64 length is now compared first.
+    - `protection.seal*` wrote the header before checking the size of `out`. The size is now
+      checked first (`ZixHttp3_Protection_Truncated`).
+    - `sealAndQueue` overflowed the packet number at the `u32` max: a panic (Debug, ReleaseSafe)
+      or a wrapped number that reused an AEAD nonce (ReleaseFast). The connection now sends
+      nothing more.
+    - The ServerHello and the Handshake flight were dropped on a full send batch while the
+      connection was marked as answered, so a retransmitted client Initial got no answer and the
+      handshake never finished. The batch is now flushed first.
+    - `sendSlotSize` cast `max_datagram_size` with `@intCast`, a panic past `usize` on a 32-bit
+      target. It now uses `std.math.cast`, capped at the send ceiling.
 
 - `generator` range tests used `or`, so the bound assertion always passed.
   They now use `and`.
