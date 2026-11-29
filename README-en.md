@@ -444,8 +444,6 @@ TLS 1.3 with a TLS 1.2 floor, on `std.crypto`, no OpenSSL, from the standalone `
 
 __*16. HTTP/3 over QUIC, pure-Zig:*__
 
-> TBD: not ported to zix 0.6.x yet. This section still describes zix 0.5.x.
-
 `zix.Http3` serves HTTP/3 (RFC 9114) over QUIC (RFC 9000 / 9001 / 9002), built from the RFCs on `std.crypto`: packet protection, the TLS 1.3 handshake over CRYPTO streams, loss recovery, QPACK, and per-core dispatch on the `zix.Udp` substrate. Same comptime `Router` and `tlz.Context` as the TCP engines.
 
 > The newest HTTP transport ships in-tree with no C QUIC library, sharing the router and TLS config already used for HTTP/1 and HTTP/2.
@@ -496,7 +494,7 @@ Tests run with no external tools: a 69-protocol runner driving hand-rolled nativ
 
 __*22. Static file serving with range support:*__
 
-`public_dir` on all three HTTP engines serves unmatched routes as files before the 404 fallback, with a traversal-safe path check, and a multipart upload companion (`public_dir_upload`) on `zix.Http1`. Range requests (RFC 7233, 206 / 416) are served on `zix.Http1` and `zix.Http2`, whole-file only on `zix.Http3`. On zix 0.6.x only `zix.Http1` is ported so far.
+`public_dir` on all three HTTP engines serves unmatched routes as files before the 404 fallback, with a traversal-safe path check, and a multipart upload companion (`public_dir_upload`) on `zix.Http1`. Range requests (RFC 7233, 206 / 416) are served on `zix.Http1` and `zix.Http2`, whole-file only on `zix.Http3`. On zix 0.6.x `zix.Http1` and `zix.Http3` are ported so far.
 
 Set `public_dir_cache_ttl_ms` above 0 to keep a resolved file open with its response header prerendered, so a repeat request costs a hash lookup instead of an open plus a stat, and a precompressed `.br` or `.gz` sibling is picked up from disk once instead of probed per request. It is off by default, and on `zix.Http3` it is what enables static serving at all (see [Configuration](./docs/zix-config-en.md)).
 
@@ -1265,7 +1263,7 @@ curl -X POST "http://localhost:9005/upload" \
 - [examples/http1_static.zig](examples/http1_static.zig) - static serving and range requests
 - [examples/http1_upload.zig](examples/http1_upload.zig) - raw and multipart upload
 - [examples/http1_static_cached.zig](examples/http1_static_cached.zig) - the same fallback with `public_dir_cache_ttl_ms` set, showing the cached path and `.br` / `.gz` sibling pickup
-- [examples/tls/http3_static.zig](examples/tls/http3_static.zig) - static serving over HTTP/3, where the cache is what makes it possible at all (TBD: not ported to zix 0.6.x yet)
+- [examples/http3_static.zig](examples/http3_static.zig) - static serving over HTTP/3, where the cache is what makes it possible at all
 
 **When to use:** enable `public_dir` to serve a built frontend, assets, or downloads from the same server, with range requests handled automatically. Use the multipart path for user uploads when the storage target is under the server's control. With `public_dir_cache_ttl_ms` set, a cleartext response hands the file to the kernel with `sendfile`, so the bytes never enter user space. A CDN is still the right answer for bulk file distribution across regions: this is for convenience and co-located assets.
 
@@ -2041,9 +2039,9 @@ pub fn main(process: std.process.Init) !void {
 
 ### HTTP/3
 
-> TBD: not ported to zix 0.6.x yet. This section still describes zix 0.5.x.
+> TBD: there is no HTTP/3 client in zix. The server below is ported to zix 0.6.x.
 
-HTTP/3 runs over QUIC, which runs over UDP, so `zix.Http3` sits on the same `zix.Udp` datagram substrate above, not on the TCP / TLS stack. It is a pure-Zig HTTP/3 server over QUIC (RFC 9114 / 9000 / 9001 / 9002). The QUIC transport, packet protection, TLS 1.3 handshake glue, and QPACK header compression are all written from the RFCs and proven byte-exact against the RFC worked examples. TLS 1.3 is folded into the QUIC handshake (there is no cleartext mode and no TLS record layer), configured by the same `zix.tlz.Context` as the TCP engines, so an ECDSA P-256, Ed25519, or RSA cert all work.
+HTTP/3 runs over QUIC, which runs over UDP, so `zix.Http3` sits on the same `zix.Udp` datagram substrate above, not on the TCP / TLS stack. It is a pure-Zig HTTP/3 server over QUIC (RFC 9114 / 9000 / 9001 / 9002). The QUIC transport, packet protection, TLS 1.3 handshake glue, and QPACK header compression are all written from the RFCs and proven byte-exact against the RFC worked examples. TLS 1.3 is folded into the QUIC handshake (there is no cleartext mode and no TLS record layer), configured by the same `zix.tlz.Context` as the TCP engines, so an ECDSA P-256, Ed25519, or RSA cert all work. `io` is a config field, so `run()` takes no argument.
 
 Routes are a comptime table (`zix.Http3.Router`), the same shape as `zix.Http1` / `zix.Http2`, dispatched on the decoded request path.
 
@@ -2056,23 +2054,26 @@ fn home(_: *const zix.Http3.Request, res: *zix.Http3.Response, _: *zix.Http3.Con
 }
 
 const Routes = zix.Http3.Router(&[_]zix.Http3.Route{
-    .{ .path = "/", .handler = home },
+    .{
+        .path = "/",
+        .handler = home,
+    },
 });
 
 pub fn main(process: std.process.Init) !void {
     var tls = try zix.tlz.Context.init(std.heap.smp_allocator, process.io, .{
         .cert_path = "examples/certs/ecdsa_p256_cert.pem",
-        .key_path  = "examples/certs/ecdsa_p256_key.pem",
+        .key_path = "examples/certs/ecdsa_p256_key.pem",
     });
     defer tls.deinit();
 
     var server = zix.Http3.Server.init(Routes.dispatch, .{
-        .io             = process.io,
-        .allocator      = std.heap.smp_allocator,
-        .ip             = "127.0.0.1",
-        .port           = 9063,
+        .io = process.io,
+        .allocator = std.heap.smp_allocator,
+        .ip = "127.0.0.1",
+        .port = 9063,
         .dispatch_model = .ASYNC,
-        .tls            = &tls,
+        .tls = &tls,
     });
     defer server.deinit();
 
@@ -2090,14 +2091,17 @@ curl --http3-only -k https://127.0.0.1:9063/
 - `req.method` and `req.path` are populated from the wire. The response body handed to `res.send` is copied after the handler returns, so it may point at static or handler-owned memory.
 - `req.body` carries the request body, with `req.bodyReceived()` for how many body bytes arrived and `req.bodyComplete()` for whether that is all of it, the same pair as `zix.Http1`. A request with a body rarely arrives in one packet, so the engine holds it until the client ends its QUIC stream and runs the handler once, with the whole body. `max_request_stream_bytes` (8192 by default) is the largest body a handler can be given whole: raise it to the largest upload the routes accept. Past it the body is delivered cut and reads false, so a handler can refuse a fragment instead of parsing one. When every one of the worker's `max_pending_request_streams` slots is busy with a request still arriving, a new one is answered 503 rather than run against a body the engine knows it is missing. The slice borrows the decode buffer, so copy it to keep it past the handler call.
 - `req.accept_encoding` carries the client's Accept-Encoding (empty when absent). A handler negotiates a pre-compressed body against it and calls `res.setContentEncoding(.br)` (or `.gzip`), which emits the `content-encoding` response header. The engine never compresses on the send path: `res.body` must already be encoded (serve a pre-built `.br` / `.gz` file), so there is no per-request codec cost.
-- `ctx` carries `stream_id` (the raw escape hatch, QUIC has no per-request fd), `io`, a per-request arena allocator, and the timeout helpers (`withTimeout` / `setTimeout` / `withDeadline` / `isExpired` / `timedOut`), same shape as every other engine. A handler error auto-completes as one 500 when nothing was sent yet (`res.sent`).
-- `run()` requires a non-zero port and a TLS context: it returns `error.ZixPortNotConfigured` or `error.ZixTlsRequired` otherwise (`init` only stores the config).
+- `ctx` carries `stream_id` (the raw escape hatch, QUIC has no per-request fd), `io`, a per-request arena allocator, and the timeout helpers (`withTimeout` / `setTimeout` / `withDeadline` / `isExpired` / `timedOut`), same shape as every other engine. `handler_timeout_ms` seeds the deadline. A handler error auto-completes as one 500 when nothing was sent yet (`res.sent`).
+- `run()` checks the config first: it returns `ZixHttp3_Server_PortNotConfigured` for a zero port, `ZixHttp3_Server_TlsRequired` without a TLS context, `ZixHttp3_Server_DispatchModelUnsupported` for a model the target cannot run, and `ZixHttp3_Server_PublicDir*` for a `public_dir` it cannot enter (`init` only stores the config).
 
-**Dispatch models:** `.ASYNC` runs one single-worker recv loop with internal connection-id demux (migration-safe). `.EPOLL` / `.URING` run one SO_REUSEPORT worker per core with epoll readiness or io_uring completion on top (`.URING` folds to the epoll worker loop when io_uring is unavailable), and are Linux-only. Per-core connection-id steering is deferred (phase 3).
+**Dispatch models:** `.ASYNC` runs one worker with internal connection-ID demux (migration-safe) on every platform: batched `recvmmsg` / `sendmmsg` on Linux, a portable loop elsewhere. `.EPOLL` / `.URING` run one SO_REUSEPORT worker per core with epoll readiness or io_uring completion on top, and are Linux-only (a `.URING` worker whose ring cannot start runs the epoll loop). `.IOCP` and `.KQUEUE` are rejected. Per-core connection-ID steering is deferred (phase 3).
 
-**Example:** [examples/tls/http3_basic.zig](examples/tls/http3_basic.zig) (port 9063) serves `/`, a query-sum `/baseline2`, a 256 KiB `/big` that exercises the multi-packet streamed send path, a `/negotiated` that serves a brotli-precompressed body with `content-encoding: br` when the client accepts br, and an `/echo` that answers a POST with the byte count it received, whether that was the whole body, and the body itself.
+**Examples:** built with `zig build zix-example-http3`.
 
-See [`docs/hld-http3-en.md`](docs/hld-http3-en.md) and [`docs/lld-http3-en.md`](docs/lld-http3-en.md) for the full design and per-layer internals.
+- [examples/http3_basic.zig](examples/http3_basic.zig) (port 9063) serves `/`, a query-sum `/baseline2`, a 256 KiB `/big` that exercises the multi-packet streamed send path, a `/negotiated` that serves a brotli-precompressed body with `content-encoding: br` when the client accepts br, and an `/echo` that answers a POST with the byte count it received, whether that was the whole body, and the body itself.
+- [examples/http3_static.zig](examples/http3_static.zig) (port 9078) serves unmatched paths from `./public/h3` with the static cache on, including a `.br` sibling and a 256 KiB file, and answers 404 for an absent file.
+
+See [`docs/hld-http3-en.md`](docs/hld-http3-en.md) and [`docs/lld-http3-en.md`](docs/lld-http3-en.md) for the full design and per-file internals.
 
 <br>
 
