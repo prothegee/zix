@@ -250,21 +250,131 @@ Since 0.6.x these tests live in each source file under `src/zix/tcp/fix/` and ru
 
 ### zix.Http3
 
-The HTTP/3 (QUIC) layers are pure-Zig from the RFCs, so each carries the spec's own worked example as an in-file test. `zix.Http3` also exports these as primitives (mirroring `zix.Http2`), and the live round trip is driven by a native client hand-rolled from them in `test-runner-http3` / `test-runner-all`.
+Since 0.6.x these tests live in each source file under `src/zix/udp/http3/` and run through `src/zix/test.zig` (`zig build zix-unit_edge-test`). They also cover what the old integration, behaviour, and edge HTTP/3 files did. The QUIC, QPACK, and Huffman layers are pure-Zig from the RFCs, so each carries the spec's own worked example as an in-file test. There is no HTTP/3 client, so no test drives a live server over the wire.
 
 | Module | Coverage |
 | :- | :- |
-| `udp/http3/crypto.zig` | `refAllDecls` + behavioral: Initial secrets / AES-128-GCM keys from a connection id match the RFC 9001 Appendix A.1 worked example, AEAD nonce and header-mask helpers |
-| `udp/http3/protection.zig` | `refAllDecls` + behavioral: seal-then-open round-trip for Initial / Handshake / 1-RTT packets, header protection applied and removed, a flipped byte fails AEAD |
-| `udp/http3/keyschedule.zig` | `refAllDecls` + behavioral: handshake keys from ECDHE + transcript, 1-RTT application keys from the handshake secret + transcript through Finished |
-| `udp/http3/qpack.zig` | `refAllDecls` + behavioral: prefixed-integer encode / decode, indexed field line, literal-with-name-reference, the static table entries |
-| `udp/http3/huffman.zig` | `refAllDecls` + behavioral: decode of the RFC 7541 Appendix C.4 `www.example.com` vector and a request path with digits and symbols |
-| `udp/http3/varint.zig` / `packet.zig` / `frame.zig` | `refAllDecls` + behavioral: varint read / write round-trip, long / short header parse, CRYPTO and STREAM frame parse |
-| `udp/http3/request.zig` / `response.zig` | `refAllDecls` + behavioral: `parseRequest` recovers `:method` / `:path` past a leading ACK, `streamBytes` sums stream payload bytes across streams and skips non-stream frames, `buildResponse` carries the control SETTINGS plus a HEADERS / DATA reply and rides a due MAX_STREAMS / MAX_DATA grant (`buildMaxStreams` / `buildMaxData` encode) |
-| `udp/http3/connection.zig` | `refAllDecls` + behavioral: `init` derives the Initial keys from the connection id (RFC 9001 A.1), the anti-amplification 3x cap, `sendDatagramSize` clamps to config / client / ceiling, `replenishBidiStreams` and `replenishMaxData` raise their grants past the one-time allowances, `reserveSendStream` pool bounds, `AckTracker` hole tracking, `onAckFrame` RTT sampling |
-| `udp/http3/router.zig` | `refAllDecls` + behavioral: dispatch calls the matching handler, the query is stripped before matching, no match returns 404 |
-| `udp/http3/config.zig` / `server.zig` | `refAllDecls` + behavioral: required config fields and defaults, a null `tlz.Context` is rejected at run |
-| `udp/http3/static.zig` | `refAllDecls` + behavioral: content-encoding maps only what the response path can emit, serve declines when caching is off (the body must outlive the handler, so it can only come from the cache), the response is filled from cached bytes and the pin is KEPT, the body stays readable after the handler frame is gone, a `.br` sibling is picked and named, traversal and a missing file are rejected, exactly one pin is held and `releasePin` returns it, a released pin lets the entry be reclaimed, an in-flight body is immune to the file being rewritten in place |
+| `udp/http3/clock.zig` | wallClockNs is past 2020, nowUs is non-decreasing, nowUs advances across a sleep |
+| `udp/http3/Config.zig` | keeps the caller address and model, the UDP knobs keep their defaults, the QUIC knobs keep their defaults, the request stream knobs follow reassembly, TLS, logger, and static default to off, a raised request stream ceiling reaches the pool, zero pending streams gives an empty pool |
+| `udp/http3/content_encoding.zig` | has the three codings, identity is the first coding |
+| `udp/http3/Context.zig` | no deadline is never expired, withTimeout sets a future deadline, withTimeout leaves the original untouched, setTimeout mutates the deadline in place, a past deadline is expired, a huge timeout saturates instead of wrapping, defaults to no static root and no pin, ARENA_BYTES is 4096 |
+| `udp/http3/handler.zig` | a bare handler fills the response, content-encoding follows accept-encoding, the body and its count reach the handler, an error with nothing sent is 500, an error after send keeps the response, Context carries the stream, deadline, root, and pin, the stack arena serves the handler, an allocation past the arena is 500 |
+| `udp/http3/Http3.zig` | Server builds from a handler, ServerConfig is the Config record, DispatchModel is the shared model, ContentEncoding keeps the old tag names, Router builds a dispatch handler, primitive namespaces keep their member names, tls modules are the tlz exports |
+| `udp/http3/log.zig` | logSystem writes to the attached logger, logSystem below the console level writes nothing, logSystem without a logger falls back to std.log, writeAccessRecord names the engine and an IPv4 peer, writeAccessRecord files a 404 at WARN with an IPv6 peer, writeAccessRecord without a logger writes nothing |
+| `udp/http3/PathParam.zig` | holds a name and value, accepts an empty value |
+| `udp/http3/Request.zig` | without a body nothing is received or missing, a short body reports more received than held, defaults to empty authority and accept-encoding |
+| `udp/http3/Response.zig` | defaults to an unsent 200 text/plain, send sets the body and marks it sent, setStatus keeps the status, setContentEncoding keeps the coding, an empty send is still sent |
+| `udp/http3/router.zig` | matchParam captures a parameter, matchParam captures two parameters, matchParam rejects too few segments, matchParam rejects too many segments, matchParam rejects an empty param value, matchParam stops past the store, countParams counts each param segment, pathParam is null for an unknown name, dispatch matches an exact route, dispatch ignores the query string, dispatch reads a path param, dispatch picks the longest prefix, a prefix matches only at a segment boundary, dispatch answers 404, sizes the param store to the largest route, sizes the param store to zero without a param route, dispatch captures more than 8 params, an unmatched path is served from the static cache, an unmatched path without a file answers 404, a routed path stays ahead of the static fallback, a static path with the cache off answers 404, dispatch hands the handler the request body, a partly arrived body lets the handler answer 400, a bodyless request is not incomplete |
+| `udp/http3/Server.zig` | init stores its inputs, run with port zero is PortNotConfigured, run without TLS is TlsRequired, IOCP is DispatchModelUnsupported, KQUEUE is DispatchModelUnsupported, a missing public_dir is PublicDirNotFound, a file as public_dir is PublicDirNotADirectory, a bad address is ResolveFailed, installStaticCache without public_dir owns nothing, installStaticCache with TTL 0 owns nothing |
+| `udp/http3/static.zig` | contentEncodingFor maps only what the wire can carry, serve declines without a cache, serve fills the response and keeps the pin, the body outlives the handler frame, serve picks a precompressed sibling, serve rejects traversal, serve declines a missing file, serve holds one pin and releasePin returns it, a released pin lets the entry be re-resolved, an in-flight body survives an in-place rewrite, fallback without public_dir declines, fallback on the root path declines, fallback strips the leading slash, releasePin tolerates null and no cache, serve declines a file past SNAPSHOT_MAX_BYTES, serve sends a file at SNAPSHOT_MAX_BYTES, serve sends a zero-byte file as an empty body, an in-flight body survives a truncation, serve declines an absolute or empty path, two responses share one snapshot and pin it twice |
+| `udp/http3/quic/Ack.zig` | keeps the first range |
+| `udp/http3/quic/AckRange.zig` | keeps both bounds |
+| `udp/http3/quic/AckTracker.zig` | holds a hole then fills it, a jump past 64 restarts the window, a packet older than the window is ignored, a duplicate leaves the mask unchanged, the largest u64 packet number is recorded |
+| `udp/http3/quic/aead_id.zig` | has the three TLS 1.3 AEADs, names follow the cipher suites |
+| `udp/http3/quic/AesKeys.zig` | fromSecret is deterministic, key and hp differ by label |
+| `udp/http3/quic/AntiAmplification.zig` | allows exactly three times the received bytes, sent bytes use up the budget, a validated address lifts the cap, nothing received allows nothing |
+| `udp/http3/quic/AppKeys.zig` | keeps both directions apart |
+| `udp/http3/quic/ChaChaKeys.zig` | fromSecret follows RFC 9001 A.5 |
+| `udp/http3/quic/close.zig` | parses the QUIC variant, the application variant has no frame type, another frame type is ProtocolViolation, a reason past the payload is Truncated, closeTransition follows RFC 9000 10.2, closeTransition rejects an illegal event, draining sends nothing, isStatelessReset matches the trailing token, isStatelessReset rejects another tail, isStatelessReset below 21 bytes is false, resetSizeAllowed stays below three times, initialDatagramValid holds the 1200-byte floor |
+| `udp/http3/quic/close_event.zig` | has the three events, timeout is the last event |
+| `udp/http3/quic/close_state.zig` | has the four RFC 9000 10.2 states, open is the first state |
+| `udp/http3/quic/CongestionController.zig` | starts in slow start, slow start adds the acked bytes, a congestion event halves the window, avoidance adds one datagram per window, persistent congestion collapses to the minimum, a configured window starts above the RFC ceiling, a tiny window floors at the minimum, the event floors at the minimum window |
+| `udp/http3/quic/ConnClose.zig` | keeps every field |
+| `udp/http3/quic/Connection.zig` | init derives the RFC 9001 A.1 client key, the 3x cap applies before validation, a huge initial window saturates, sendDatagramSize takes the smallest limit, sendDatagramSize never goes below 1200, reserveSendStream reports full past MAX_SEND_STREAMS, reserveSendStream returns the tracked slot, replenishBidiStreams keeps the grant ahead, replenishMaxData keeps the grant ahead, onAckFrame samples RTT at the acked largest, onAckFrame rewinds a stream on loss, an acked range does not rewind the stream, an ACK drains flight and grows the window, a loss is one congestion event, a ring overwrite reclaims in-flight bytes, a ring overwrite drains the stream's unacked, a stream retires once sent and acked, a lost tail keeps the stream retransmittable, onAckFrame resets the PTO backoff, a PTO recovers a lost tail without an ACK, onMaintenance evicts a silent peer, loss never evicts a live peer, an idle peer is evicted with bytes in flight, a draining peer is evicted at once, nothing in flight is a healthy rest, releaseAllStaticPins clears every pin |
+| `udp/http3/quic/ConnId.zig` | fromSlice keeps the bytes, eql compares the bytes, a prefix is not equal, fromSlice cuts past 20 bytes, an empty ID is valid |
+| `udp/http3/quic/ConnIdPool.zig` | counts the active IDs, past the limit is ConnectionIdLimitError, retiring keeps the count within the limit, a lower Retire Prior To is ignored |
+| `udp/http3/quic/crypto.zig` | initialSecrets follows RFC 9001 A.1, Initial keys follow RFC 9001 A.1, client Initial protection follows RFC 9001 A.2, Retry tag follows RFC 9001 A.4, key update secret follows RFC 9001 A.5, ChaCha20 short header protection follows RFC 9001 A.5, AEAD limits follow RFC 9001 6.6, a tampered tag fails to open, a changed header fails to open, aeadNonce of packet 0 is the IV |
+| `udp/http3/quic/CryptoStream.zig` | in order frames read back whole, bytes past a gap wait for it, overlapping frames read back once, a frame up to the buffer end fits, a frame past the buffer is CryptoBufferExceeded, a huge offset is CryptoBufferExceeded, a full buffer reads back 4096 bytes |
+| `udp/http3/quic/demux.zig` | put then find returns each value, finds every entry at capacity, put past the capacity is null, addAlias resolves a second ID to the same entry, remove drops the entry and its alias, remove of an absent ID is false, a freed slot is reused on the next put, a removed entry keeps its probe chain intact, an emptied table clears its tombstones, at walks the live slots only, addAlias on a full index adds nothing |
+| `udp/http3/quic/endpoint.zig` | has the two roles, server is the second role |
+| `udp/http3/quic/flight.zig` | transport parameters carry the checked connection IDs, EncryptedExtensions length matches its body, EncryptedExtensions carries ALPN h3 and the parameters, the packet opens to the four messages in order, the transcript ends through the server Finished, a certificate past the buffer is null, a certificate at the buffer limit is built, a small output buffer is null |
+| `udp/http3/quic/flow.zig` | parseAck resolves one range, parseAck resolves a gap into a second range, parseAck reads the ECN counts of type 0x03, parseAck scales the delay by the exponent, a first range past largest is FrameEncodingError, a gap below zero is FrameEncodingError, past 16 ranges keeps the 16 largest, past 16 ranges still consumes the whole frame, parseAck cut inside the ranges is Truncated, parsePathData reads both frame types, pathValidates rejects a changed echo, parsePathData on another type is WrongType, parsePathData below 9 bytes is Truncated |
+| `udp/http3/quic/FlowLimit.zig` | consume up to the limit keeps the highest offset, past the limit is FlowControlError, advertise raises the limit, a smaller advertisement is ignored |
+| `udp/http3/quic/frame.zig` | coalesces a PADDING run, parses PING, parses CRYPTO, a bare STREAM frame runs to the payload end, a full STREAM frame keeps offset, length, and FIN, an unknown type is FrameEncodingError, a non-minimal type is ProtocolViolation, an empty NEW_TOKEN is FrameEncodingError, a CRYPTO length past the payload is Truncated, an empty payload is Truncated, a huge CRYPTO length is Truncated, framePermittedIn follows RFC 9000 Table 3, framePermittedIn rejects an unknown type |
+| `udp/http3/quic/frame_kind.zig` | a STREAM frame keeps its fields, PING carries no payload |
+| `udp/http3/quic/HandshakeKeys.zig` | keeps both directions apart |
+| `udp/http3/quic/InitialKeys.zig` | a server discards on a processed Handshake packet, a client discards on a sent Handshake packet |
+| `udp/http3/quic/InitialSecrets.zig` | keeps the three secrets apart |
+| `udp/http3/quic/key_action.zig` | has the three outcomes, ok is the first outcome |
+| `udp/http3/quic/keyschedule.zig` | handshakeKeys follows the RFC 8448 trace, handshakeKeys is deterministic, handshakeKeys splits the directions, another transcript gives other keys, applicationKeys splits the directions |
+| `udp/http3/quic/KeyUsage.zig` | AES asks a key update at the confidentiality limit, no key update at the limit closes, ChaCha20 disregards the confidentiality limit, closes at the integrity limit |
+| `udp/http3/quic/LongHeader.zig` | keeps every field |
+| `udp/http3/quic/Maintenance.zig` | defaults to nothing to do |
+| `udp/http3/quic/NewConnId.zig` | keeps every field |
+| `udp/http3/quic/Opened.zig` | keeps the number and the payload |
+| `udp/http3/quic/packet.zig` | packetNumberLength follows RFC 9000 A.2, packetNumberLength without an ack sizes from zero, decodePacketNumber follows RFC 9000 A.3, decodePacketNumber keeps numbers below half a window, decodePacketNumber crosses the 1-byte boundary, parseLongHeader splits every field, parseLongHeader with Fixed Bit 0 is FixedBitZero, parseLongHeader with a 21-byte CID is ConnectionIdTooLong, parseLongHeader on a short header is WrongHeaderForm, parseLongHeader past the DCID is Truncated, parseShortHeader splits every field, parseShortHeader with Fixed Bit 0 is FixedBitZero, parseShortHeader on a long header is WrongHeaderForm, parseShortHeader shorter than the DCID is Truncated |
+| `udp/http3/quic/ParsedFrame.zig` | keeps the frame and its length |
+| `udp/http3/quic/protection.zig` | opens the RFC 9001 A.2 client Initial, sealInitial round trips through openInitial, sealHandshake round trips through openHandshake, sealShort round trips through openShort, openShort rebuilds a truncated number past 256, openShort without the largest fails past 256, openInitial on random ciphertext is Decrypt, openInitial on a Handshake packet is NotInitial, openHandshake on an Initial is NotHandshake, openShort on a long header is NotShort, a packet shorter than the sample is Truncated, a token length past the packet is Truncated, Fixed Bit 0 on an Initial is FixedBitZero, an output buffer below the ciphertext is Truncated, sealing into a small buffer is Truncated, a payload below the sample is Truncated, SHORT_SEAL_OVERHEAD_MAX covers a 20-byte DCID |
+| `udp/http3/quic/quic_tls.zig` | quicKey derives the RFC 9001 A.1 client Initial key, quicKey derives the RFC 9001 A.5 ChaCha20 key, tlsVersionAcceptable holds the TLS 1.3 floor, DEFAULT_ZERO_RTT rejects 0-RTT |
+| `udp/http3/quic/recovery.zig` | the RFC 9002 constants hold, packetLost by the packet threshold, packetLost never for the largest acked or later, packetLost by the time threshold, lossTimeThreshold floors at the granularity, computePto follows RFC 9002 6.2.1, ptoWithBackoff doubles per timeout, initialWindow follows RFC 9002 7.2, minimumWindow is two datagrams, nowUs is the http3 clock |
+| `udp/http3/quic/recv_event.zig` | has the six events, recv_stream is the first event |
+| `udp/http3/quic/recv_state.zig` | has the six RFC 9000 3.2 states, recv is the first state |
+| `udp/http3/quic/RetryKeyNonce.zig` | keeps the key and the nonce |
+| `udp/http3/quic/RttEstimator.zig` | the first sample resets the estimate, a later sample follows RFC 9002 5.3, the delay is not subtracted below min_rtt, a confirmed handshake caps the delay, before confirmation the delay is not capped |
+| `udp/http3/quic/send_event.zig` | has the five events, send_stream is the first event |
+| `udp/http3/quic/send_state.zig` | has the six RFC 9000 3.1 states, ready is the first state |
+| `udp/http3/quic/SendStream.zig` | complete once every byte is sent, an empty stream is complete |
+| `udp/http3/quic/SentRange.zig` | defaults to an empty entry |
+| `udp/http3/quic/SentRangeInfo.zig` | keeps every field |
+| `udp/http3/quic/serverhello.zig` | the packet opens to a CRYPTO ServerHello, both sides reach the same shared secret, the keys follow the CH and SH transcript, a hello without an X25519 share is null, a short X25519 share is null, an all-zero client share is null, a small output buffer is null |
+| `udp/http3/quic/ServerInitial.zig` | keeps the packet and the shared secret |
+| `udp/http3/quic/ShortHeader.zig` | keeps every field |
+| `udp/http3/quic/space.zig` | has the four version-1 spaces, keeps the RFC 9000 12.5 order |
+| `udp/http3/quic/stream.zig` | streamType follows RFC 9000 Table 1, streamType of the largest ID is server_uni, clientInitiated reads the low bit, unidirectional reads the second bit, sendTransition follows RFC 9000 Figure 2, sendTransition rejects an illegal event, recvTransition follows RFC 9000 Figure 3, recvTransition rejects an illegal event, parseNewConnectionId reads a whole frame, a zero CID length is FrameEncodingError, a 21-byte CID length is FrameEncodingError, Retire Prior To past the sequence is FrameEncodingError, a body cut before the reset token is Truncated, a body cut before the length is Truncated |
+| `udp/http3/quic/stream_type.zig` | has the four RFC 9000 Table 1 types, the tag is the two low ID bits |
+| `udp/http3/quic/transport_params.zig` | parse reads the two flow limits, parse keeps the defaults of absent ids, parse reads max_udp_payload_size, max_udp_payload_size below 1200 is clamped, ack_delay_exponent past 20 is clamped, max_ack_delay does not set the exponent, a length past the body ends the walk, a huge length does not overflow, fromClientHello without the extension is null, fromClientHello finds the extension, fromClientHello on another message is null, fromClientHello on a cut hello is null |
+| `udp/http3/quic/TransportParams.zig` | defaults follow RFC 9000 18.2 |
+| `udp/http3/quic/Varint.zig` | keeps the value and the length |
+| `udp/http3/quic/varint.zig` | decodes the RFC 9000 A.1 samples, decodes a non-minimal two-byte form, empty input is Truncated, a cut 8-byte form is Truncated, encodes the RFC 9000 A.1 samples, length steps at the RFC 9000 Table 4 bounds, the largest value round trips |
+| `udp/http3/quic/ZeroRttPolicy.zig` | a rejecting policy processes no 0-RTT, an accepting policy signals early_data |
+| `udp/http3/h3/ControlStream.zig` | SETTINGS first then any frame, a second stream is StreamCreationError, another first frame is MissingSettings |
+| `udp/http3/h3/DecodedRequest.zig` | defaults to an empty unfinished body |
+| `udp/http3/h3/Field.zig` | keeps the name and the value |
+| `udp/http3/h3/frame_type.zig` | values follow RFC 9114 7.2, has the seven RFC 9114 frames |
+| `udp/http3/h3/FrameWalk.zig` | walks whole frames, a frame past the bytes is cut, a cut header ends the walk, a huge declared length is cut |
+| `udp/http3/h3/Framing.zig` | defaults to the first response of a connection |
+| `udp/http3/h3/GoawayTracker.zig` | equal or lower identifiers pass, a higher identifier is IdError |
+| `udp/http3/h3/h3.zig` | the stream type values follow RFC 9114 6.2, the frame per stream matrix follows RFC 9114 7.2, requestFrameTransition follows RFC 9114 4.1, DATA before HEADERS is unexpected, a well formed request passes, CONNECT needs only the authority, a well formed response passes, a request without method is malformed, an uppercase name is malformed, a pseudo field after a regular one is malformed, a connection specific field is malformed, an unknown pseudo field is malformed, a response with a request field is malformed, Content-Length must equal the DATA sum, frameSendableBy follows the push direction, isReservedErrorCode matches the grease range |
+| `udp/http3/h3/http3_error.zig` | values follow RFC 9114 8.1, has the seventeen codes |
+| `udp/http3/h3/MaxPushIdTracker.zig` | a growing limit passes, a lower limit is IdError |
+| `udp/http3/h3/message_kind.zig` | has the two kinds, response is the second kind |
+| `udp/http3/h3/ParsedStream.zig` | defaults to offset 0 without FIN |
+| `udp/http3/h3/request.zig` | streamBytes sums every stream past other frames, parseRequest reads method and path past an ACK, parseRequest reads accept-encoding from static entry 31, parseRequest without a request stream is null, parseRequests keeps each stream ID, parseStreamFrame reads FIN and the offset, parseStreamFrame with a length past the payload is null, parseStreamFrame on another frame type is null, a POST body in one frame is whole, a body without FIN is not whole, a split body delivers the first frame and counts both, a GET without body is whole, a frame past the stream start is a continuation, parseStreamPieces returns the head and the continuation, parseStreamPieces skips uni streams, decodeStreamRequest reads reassembled bytes, decodeAssembledRequest joins several DATA frames, decodeAssembledRequest keeps the body inside the buffer, decodeAssembledRequest reports a cut DATA frame short, trailers close a joined body as whole, both decodes agree on a single frame body, DATA before HEADERS is null, a cut DATA frame is delivered short, coalesced requests keep their own body, a HEADERS without :path is null, an overlong QPACK integer is null, skipFrame walks the control frames, skipFrame on an unknown or cut frame is null, an empty DATA frame is a whole body, trailers in the same packet keep the body whole, a body that fills the datagram is delivered whole |
+| `udp/http3/h3/request_state.zig` | has the three positions, initial is the first position |
+| `udp/http3/h3/response.zig` | carries SETTINGS and a HEADERS DATA reply, ACK leads and CONNECTION_CLOSE follows, lean framing carries only the request stream, buildAckRanges writes a range per hole, buildAckRanges without the largest bit writes nothing, buildAckRanges below 32 bytes writes nothing, buildAckRanges fits 31 ranges, buildAckRanges past the buffer stops inside it, buildAck past the buffer writes nothing, buildMaxStreams rides the response, buildMaxData rides the response, a lean response carries no credit frame, a body past the buffer is null, a tiny buffer is null, buildStreamPrefix sizes the DATA header to the body, content-encoding is one indexed field line, an unlisted status is a literal, never 200, static statuses stay one indexed byte, a status outside 100 to 599 is sent as 500, buildStreamPrefix spells an unlisted status out, buildMaxStreamData raises one stream's limit, writeStreamFrame past the buffer writes nothing, writeStreamFrame with pos past the buffer writes nothing |
+| `udp/http3/h3/role.zig` | has the two sides, client is the first side |
+| `udp/http3/h3/StreamFrame.zig` | defaults to an uncut frame |
+| `udp/http3/h3/StreamPiece.zig` | a continuation has no request |
+| `udp/http3/h3/StreamRequest.zig` | keeps the stream ID and the request |
+| `udp/http3/h3/qpack/decoder_instruction.zig` | keeps the payload, has the three kinds |
+| `udp/http3/h3/qpack/DynamicTable.zig` | insert counts the size, a full table evicts the oldest, an entry past the capacity is EncoderStreamError, a 65th live entry is EncoderStreamError, setCapacity evicts down to the new size, evictOldest on an empty table is a no-op, maxEntries is capacity over 32 |
+| `udp/http3/h3/qpack/DynEntry.zig` | keeps the name and the value |
+| `udp/http3/h3/qpack/Field.zig` | keeps the name and the value |
+| `udp/http3/h3/qpack/huffman.zig` | decodes the RFC 7541 C.4 sample, decodes a path with digits and symbols, every symbol round trips, an empty input decodes to nothing, a full output is null, zero padding is null, padding past 7 bits is null, the EOS code is null |
+| `udp/http3/h3/qpack/IndexedFieldLine.zig` | keeps every field |
+| `udp/http3/h3/qpack/IntResult.zig` | keeps the value and the length |
+| `udp/http3/h3/qpack/LiteralNameRef.zig` | keeps every field |
+| `udp/http3/h3/qpack/qpack.zig` | decodePrefixedInt follows RFC 7541 C.1, encodePrefixedInt follows RFC 7541 C.1, a 62-bit value round trips, a cut continuation is Truncated, ten continuation bytes are IntegerOverflow, the static table follows RFC 9204 Appendix A, staticEntry past the table is null, decodeIndexedFieldLine reads static entries, a literal first bit is NotIndexed, encodeStaticIndexedFieldLine writes the index, decodeLiteralNameRef reads the value, a value past the input is Truncated, an indexed first byte is NotLiteralNameRef, encodeStaticLiteralNameRef round trips, encodeStaticLiteralNameRef writes RFC 9204 bytes |
+| `udp/http3/h3/qpack/qpack_dynamic.zig` | entrySize adds the 32-byte overhead, encodeRequiredInsertCount follows RFC 9204 4.5.1.1, decodeRequiredInsertCount rebuilds the count, an impossible count is DecompressionFailed, a count without a table is DecompressionFailed, resolveBase follows RFC 9204 4.5.1.2, encodes the decoder instructions, decodes the decoder instructions, an increment of zero is DecoderStreamError, a cut instruction is Truncated |
+| `udp/http3/h3/qpack/qpack_error.zig` | values follow RFC 9204 6, has the three codes |
+| `udp/http3/h3/qpack/StreamRegistry.zig` | opens one stream of each type, a second encoder stream is StreamCreationError, a second decoder stream is StreamCreationError, other stream types are ignored |
+| `udp/http3/h3/reassembly/feed.zig` | refused carries no slot, has the three outcomes |
+| `udp/http3/h3/reassembly/PendingStream.zig` | insert grows the contiguous prefix, a gap holds the prefix back, bytes past the buffer are dropped, complete needs FIN and the prefix, replenishStreamData grants past half the window, clear returns the slot to idle |
+| `udp/http3/h3/reassembly/Pool.zig` | a body in a later packet joins its head, bytes past a gap wait for it, a retransmitted frame is not doubled, one stream ID on two connections stays apart, a body past the slot is cut and counted, a configured slot size holds a larger body, a slot size below the minimum is raised, no pending streams refuses every stream, a new stream is refused while every slot moves, a stale slot is taken after STALE_US, the credit grows ahead of the stream, the credit follows what the client sent, a request head takes an orphan fragment's slot, a failed allocation frees what was opened |
+| `udp/http3/h3/reassembly/reassembly.zig` | the default size is above the minimum, a stale slot waits two seconds |
+| `udp/http3/serve/event.zig` | has the eight outcomes, carries the ClientHello length |
+| `udp/http3/serve/handshake.zig` | completeClientHello waits for the declared length, a ClientHello without TLS sends only the ServerHello, a TLS context sends the flight and sets 1-RTT keys, a retransmitted Initial sends nothing more, an incomplete ClientHello waits, a short header datagram is ignored |
+| `udp/http3/serve/maintenance.zig` | applyStreamCredit raises both limits, a smaller MAX_STREAM_DATA never lowers the limit, a truncated MAX_DATA stops the walk, applyAcks feeds an ACK into onAckFrame, CONNECTION_CLOSE moves to draining, sweepMaintenance removes an idle connection |
+| `udp/http3/serve/pump.zig` | copyStreamSlice spans prefix and body, copyStreamSlice of the prefix only, pumpLimit caps at window, cap, and flow control, pumpLimit with more in flight than the window adds nothing, streamContentLen adds the prefix, windowCap saturates a huge datagram size, sealAndQueue queues one packet and records the range, sealAndQueue at the last packet number sends nothing, pumpStream sends a body across packets, pumpStream stops at the stream credit, pumpStream without credit sends nothing, packStreamFrame seals a full packet and starts over |
+| `udp/http3/serve/ready.zig` | has the three outcomes, a hold without a slot is null |
+| `udp/http3/serve/respond.zig` | takeReadyRequest serves a whole request unheld, takeReadyRequest holds a request until FIN, a held request hands back its slot for credit, a refused head is overloaded, a refused frame without a head is dropped, a whole request is served without a pool slot, a raised stream size serves the body whole, buildRequest hands over the body and its counts, a bodyless request without FIN is incomplete, a bad Huffman path decodes to empty, highestBidiId skips unidirectional streams, handlerDeadline is null without a timeout, a body past the slot is served short and cut, a slot sized past the body serves it whole |
+| `udp/http3/serve/serve.zig` | processDatagram demuxes an Initial by DCID, a junk Initial fails to decrypt, an empty datagram is ignored, an unknown short header is only demuxed, an unknown Handshake packet opens no connection, a sealed ClientHello Initial is parsed, a partial ClientHello reports the packet number, sendSlotSize caps at the send ceiling, openReassemblyPool follows the config, a handshake then a GET queues a response |
+| `udp/http3/dispatch/async.zig` | BUSY_WAKE_MS is the maintenance interval, run with a non-IP address is ResolveFailed, run on a non-local address is BindFailed, openState without memory is OutOfMemory, openSendBatch sizes slots for the send ceiling |
+| `udp/http3/dispatch/epoll.zig` (Linux) | workerCount keeps an explicit count, workerCount of 0 follows the available CPUs, BUSY_WAIT_MS is the maintenance interval, run with a non-IP address is ResolveFailed, run on a non-local address is ListenFailed, serveWorker returns once stop is set, serveWorker without memory fails setup |
+| `udp/http3/dispatch/uring.zig` (Linux) | workerCount keeps an explicit count, RECV_SLOTS fits the ring, TIMEOUT_TAG collides with no other tag, MAINTENANCE_TS is the maintenance interval, parseMultishot recovers the peer and payload, parseMultishot with a cut peer address is null, parseMultishot shorter than the header is null, parseMultishot caps the payload at max_payload, run with a non-IP address is ResolveFailed, run on a non-local address is ListenFailed, serveWorker returns once stop is set, serveWorker without memory fails setup |
+| `udp/http3/dispatch/UringTx.zig` (Linux) | activeTailPending gates on a fully submitted buffer, reap matches only its own two tags, setGso reaches both buffers, submitAndSwap waits for the other buffer to drain |
+| `udp/http3/dispatch/WorkerCtx.zig` | failSetup sets failed, failSetup stops the group, stopped follows the shared flag, keeps the worker index |
+| `udp/http3/dispatch/WorkerState.zig` | open starts with an empty table, open sizes the pool from the config, a failed table allocation is OutOfMemory, a failed pool allocation frees the table |
 
 ### zix.Webrtc
 
@@ -455,18 +565,7 @@ Ports: 18082-18085.
 
 ### tests/integration/http3/
 
-#### `static_test.zig`
-
-Builds the trio the engine builds and calls `Router.dispatch`, so what is asserted is the response
-the engine would go on to frame, including the cache pin it hands back.
-
-| Test | What it verifies |
-| :- | :- |
-| Router serves an unmatched path from the static cache | 200, correct body and content type, and `static_slot` is handed back still pinned |
-| Router 404s an unmatched path with no file behind it | a missing file is a 404 and no pin is taken |
-| Router keeps routed paths ahead of the static fallback | a routed handler wins over a file that would shadow it |
-| Router 404s static paths when caching is off | the file exists, but this engine has no safe body source without the cache |
-| Router serves a multi-packet body that outlives the dispatch call | a 64 KiB body reads back intact after the Context is gone |
+Not wired in 0.6.x. These HTTP/3 cases now live in-file, see [Unit Tests: zix.Http3](#zixhttp3).
 
 ### tests/integration/webrtc/
 
@@ -656,13 +755,7 @@ Not wired in 0.6.x. These FIX cases now live in-file, see [Unit Tests: zix.Fix](
 
 ### tests/behaviour/http3/
 
-#### `config_test.zig`
-
-| Test | What it verifies |
-| :- | :- |
-| Static serving is off by default | empty `public_dir`, ttl 0, 256 entries |
-| Static fields are stored as set | all three round-trip |
-| Static serving needs caching, unlike the other engines | pins the deliberate asymmetry: on Http3 a ttl of 0 disables static serving entirely, because the response body outlives its handler |
+Not wired in 0.6.x. These HTTP/3 cases now live in-file, see [Unit Tests: zix.Http3](#zixhttp3).
 
 ### tests/behaviour/webrtc/
 
@@ -846,19 +939,7 @@ Port: 18100.
 
 ### tests/edge/http3/
 
-#### `static_test.zig`
-
-The boundaries where the engine has to decline rather than hand its send path a body it cannot hold.
-
-| Test | What it verifies |
-| :- | :- |
-| Declines a file past the snapshot ceiling | over 8 MiB is declined for bytes, while the descriptor path still resolves it for the other engines |
-| Serves a file exactly at the snapshot ceiling | the ceiling is inclusive |
-| Serves a zero-byte file as an empty body | an empty slice is already stable, nothing is snapshotted |
-| Bytes are a snapshot, not a window onto the file | an in-place rewrite does not change bytes already handed out |
-| Bytes survive a truncation to a shorter file | the dangerous shape: the file shrinks while a response is still sending |
-| Declines every unsafe path before touching the disk | traversal, absolute, and empty |
-| Bytes are snapshotted once and reused across requests | one copy backs concurrent responses, and each holds its own pin |
+Not wired in 0.6.x. These HTTP/3 cases now live in-file, see [Unit Tests: zix.Http3](#zixhttp3).
 
 ### tests/edge/webrtc/
 
