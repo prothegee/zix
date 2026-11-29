@@ -444,8 +444,6 @@ TLS 1.3 dengan floor TLS 1.2, di atas `std.crypto`, tanpa OpenSSL, dari package 
 
 __*16. HTTP/3 di atas QUIC, pure-Zig:*__
 
-> TBD: belum di-port ke zix 0.6.x. Section ini masih menjelaskan zix 0.5.x.
-
 `zix.Http3` menyajikan HTTP/3 (RFC 9114) di atas QUIC (RFC 9000 / 9001 / 9002), dibangun dari RFC di atas `std.crypto`: packet protection, handshake TLS 1.3 di atas CRYPTO stream, loss recovery, QPACK, dan dispatch per-core di atas substrat `zix.Udp`. `Router` comptime dan `tlz.Context` yang sama dengan engine TCP.
 
 > Transport HTTP terbaru hadir in-tree tanpa C QUIC library, berbagi router dan config TLS yang sudah dipakai untuk HTTP/1 dan HTTP/2.
@@ -496,7 +494,7 @@ Test berjalan tanpa tool eksternal: runner 69-protokol yang menggerakkan client 
 
 __*22. Static file serving dengan dukungan range:*__
 
-`public_dir` pada ketiga engine HTTP menyajikan route yang tak cocok sebagai file sebelum fallback 404, dengan pemeriksaan path aman-traversal, dan companion upload multipart (`public_dir_upload`) pada `zix.Http1`. Range request (RFC 7233, 206 / 416) disajikan pada `zix.Http1` dan `zix.Http2`, hanya file utuh pada `zix.Http3`. Di zix 0.6.x baru `zix.Http1` yang sudah di-port.
+`public_dir` pada ketiga engine HTTP menyajikan route yang tak cocok sebagai file sebelum fallback 404, dengan pemeriksaan path aman-traversal, dan companion upload multipart (`public_dir_upload`) pada `zix.Http1`. Range request (RFC 7233, 206 / 416) disajikan pada `zix.Http1` dan `zix.Http2`, hanya file utuh pada `zix.Http3`. Di zix 0.6.x `zix.Http1` dan `zix.Http3` sudah di-port.
 
 Atur `public_dir_cache_ttl_ms` di atas 0 agar file yang sudah di-resolve tetap terbuka dengan header responsnya sudah dirender, sehingga request berikutnya hanya membayar satu hash lookup alih-alih open plus stat, dan sibling terkompresi `.br` atau `.gz` di-resolve sekali dari disk alih-alih diprobe per request. Default-nya mati, dan pada `zix.Http3` inilah yang mengaktifkan penyajian static sama sekali (lihat [Configuration](./docs/zix-config-id.md)).
 
@@ -1272,7 +1270,7 @@ curl -X POST "http://localhost:9005/upload" \
 
 **Contoh:**
 - [examples/http1_static_cached.zig](examples/http1_static_cached.zig) - fallback yang sama dengan `public_dir_cache_ttl_ms` diatur, memperlihatkan jalur cache dan pengambilan sibling `.br` / `.gz`
-- [examples/tls/http3_static.zig](examples/tls/http3_static.zig) - penyajian static di atas HTTP/3, di mana cache-lah yang membuatnya mungkin sama sekali (TBD: belum di-port ke zix 0.6.x)
+- [examples/http3_static.zig](examples/http3_static.zig) - penyajian static di atas HTTP/3, di mana cache-lah yang membuatnya mungkin sama sekali
 - [examples/http1_static.zig](examples/http1_static.zig) - static serving dan range request
 - [examples/http1_upload.zig](examples/http1_upload.zig) - unggah raw dan multipart
 
@@ -2050,9 +2048,9 @@ pub fn main(process: std.process.Init) !void {
 
 ### HTTP/3
 
-> TBD: belum di-port ke zix 0.6.x. Section ini masih menjelaskan zix 0.5.x.
+> TBD: tidak ada client HTTP/3 di zix. Server di bawah sudah di-port ke zix 0.6.x.
 
-HTTP/3 berjalan di atas QUIC, yang berjalan di atas UDP, jadi `zix.Http3` berada pada substrat datagram `zix.Udp` yang sama di atas, bukan pada stack TCP / TLS. Ini adalah server HTTP/3 pure-Zig di atas QUIC (RFC 9114 / 9000 / 9001 / 9002). Transport QUIC, packet protection, glue handshake TLS 1.3, dan kompresi header QPACK semuanya ditulis dari RFC dan dibuktikan byte-exact terhadap worked example RFC. TLS 1.3 dilipat ke dalam handshake QUIC (tidak ada mode cleartext dan tidak ada TLS record layer), dikonfigurasi oleh `zix.tlz.Context` yang sama seperti engine TCP, jadi cert ECDSA P-256, Ed25519, atau RSA semuanya bekerja.
+HTTP/3 berjalan di atas QUIC, yang berjalan di atas UDP, jadi `zix.Http3` berada pada substrat datagram `zix.Udp` yang sama di atas, bukan pada stack TCP / TLS. Ini adalah server HTTP/3 pure-Zig di atas QUIC (RFC 9114 / 9000 / 9001 / 9002). Transport QUIC, packet protection, glue handshake TLS 1.3, dan kompresi header QPACK semuanya ditulis dari RFC dan dibuktikan byte-exact terhadap worked example RFC. TLS 1.3 dilipat ke dalam handshake QUIC (tidak ada mode cleartext dan tidak ada TLS record layer), dikonfigurasi oleh `zix.tlz.Context` yang sama seperti engine TCP, jadi cert ECDSA P-256, Ed25519, atau RSA semuanya bekerja. `io` adalah field config, sehingga `run()` tidak menerima argumen.
 
 Route adalah table comptime (`zix.Http3.Router`), berbentuk sama seperti `zix.Http1` / `zix.Http2`, di-dispatch pada path request terdekode.
 
@@ -2065,23 +2063,26 @@ fn home(_: *const zix.Http3.Request, res: *zix.Http3.Response, _: *zix.Http3.Con
 }
 
 const Routes = zix.Http3.Router(&[_]zix.Http3.Route{
-    .{ .path = "/", .handler = home },
+    .{
+        .path = "/",
+        .handler = home,
+    },
 });
 
 pub fn main(process: std.process.Init) !void {
     var tls = try zix.tlz.Context.init(std.heap.smp_allocator, process.io, .{
         .cert_path = "examples/certs/ecdsa_p256_cert.pem",
-        .key_path  = "examples/certs/ecdsa_p256_key.pem",
+        .key_path = "examples/certs/ecdsa_p256_key.pem",
     });
     defer tls.deinit();
 
     var server = zix.Http3.Server.init(Routes.dispatch, .{
-        .io             = process.io,
-        .allocator      = std.heap.smp_allocator,
-        .ip             = "127.0.0.1",
-        .port           = 9063,
+        .io = process.io,
+        .allocator = std.heap.smp_allocator,
+        .ip = "127.0.0.1",
+        .port = 9063,
         .dispatch_model = .ASYNC,
-        .tls            = &tls,
+        .tls = &tls,
     });
     defer server.deinit();
 
@@ -2099,14 +2100,17 @@ curl --http3-only -k https://127.0.0.1:9063/
 - `req.method` dan `req.path` diisi dari wire. Body response yang diserahkan ke `res.send` disalin setelah handler kembali, jadi boleh menunjuk ke memori static atau milik handler.
 - `req.body` membawa body request, dengan `req.bodyReceived()` untuk berapa byte body yang tiba dan `req.bodyComplete()` untuk apakah itu keseluruhannya, pasangan yang sama seperti `zix.Http1`. Request dengan body jarang tiba dalam satu paket, jadi engine menahannya sampai client mengakhiri stream QUIC-nya lalu menjalankan handler sekali, dengan body utuh. `max_request_stream_bytes` (default 8192) adalah body terbesar yang bisa diberikan utuh ke handler: naikkan ke upload terbesar yang diterima route. Melewatinya, body diantar terpotong dan terbaca false, jadi handler bisa menolak fragment alih-alih mem-parsing-nya. Ketika seluruh `max_pending_request_streams` slot milik worker sedang sibuk dengan request yang masih tiba, request baru dijawab 503, bukan dijalankan atas body yang engine tahu belum lengkap. Slice-nya meminjam buffer dekode, jadi salin bila ingin menyimpannya melewati pemanggilan handler.
 - `req.accept_encoding` membawa Accept-Encoding klien (kosong jika tidak ada). Handler menegosiasi body pre-compressed terhadapnya lalu memanggil `res.setContentEncoding(.br)` (atau `.gzip`), yang memancarkan header response `content-encoding`. Engine tidak pernah mengompresi di jalur kirim: `res.body` harus sudah ter-encode (menyajikan file `.br` / `.gz` yang sudah jadi), jadi tidak ada biaya codec per-request.
-- `ctx` membawa `stream_id` (raw escape hatch, QUIC tidak punya fd per-request), `io`, allocator arena per-request, dan helper timeout (`withTimeout` / `setTimeout` / `withDeadline` / `isExpired` / `timedOut`), bentuk yang sama seperti engine lainnya. Error handler otomatis diselesaikan sebagai satu 500 ketika belum ada yang terkirim (`res.sent`).
-- `run()` membutuhkan port non-zero dan TLS context: ia mengembalikan `error.ZixPortNotConfigured` atau `error.ZixTlsRequired` jika tidak (`init` hanya menyimpan config).
+- `ctx` membawa `stream_id` (raw escape hatch, QUIC tidak punya fd per-request), `io`, allocator arena per-request, dan helper timeout (`withTimeout` / `setTimeout` / `withDeadline` / `isExpired` / `timedOut`), bentuk yang sama seperti engine lainnya. `handler_timeout_ms` mengisi deadline-nya. Error handler otomatis diselesaikan sebagai satu 500 ketika belum ada yang terkirim (`res.sent`).
+- `run()` memeriksa config lebih dulu: ia mengembalikan `ZixHttp3_Server_PortNotConfigured` untuk port nol, `ZixHttp3_Server_TlsRequired` tanpa TLS context, `ZixHttp3_Server_DispatchModelUnsupported` untuk model yang tidak bisa dijalankan target, dan `ZixHttp3_Server_PublicDir*` untuk `public_dir` yang tidak bisa dimasuki (`init` hanya menyimpan config).
 
-**Dispatch model:** `.ASYNC` menjalankan satu loop recv single-worker dengan connection-id demux internal (migration-safe). `.EPOLL` / `.URING` menjalankan satu worker SO_REUSEPORT per core dengan readiness epoll atau completion io_uring di atasnya (`.URING` fold ke loop worker epoll saat io_uring tidak tersedia), dan keduanya khusus Linux. Connection-id steering per-core ditunda (fase 3).
+**Dispatch model:** `.ASYNC` menjalankan satu worker dengan connection-id demux internal (migration-safe) di setiap platform: `recvmmsg` / `sendmmsg` ter-batch di Linux, loop portabel di tempat lain. `.EPOLL` / `.URING` menjalankan satu worker SO_REUSEPORT per core dengan readiness epoll atau completion io_uring di atasnya, dan keduanya khusus Linux (worker `.URING` yang ring-nya tidak bisa start menjalankan loop epoll). `.IOCP` dan `.KQUEUE` ditolak. Connection-id steering per-core ditunda (fase 3).
 
-**Contoh:** [examples/tls/http3_basic.zig](examples/tls/http3_basic.zig) (port 9063) menyajikan `/`, query-sum `/baseline2`, `/big` 256 KiB yang menguji jalur kirim streamed multi-packet, `/negotiated` yang menyajikan body brotli-precompressed dengan `content-encoding: br` saat klien menerima br, dan `/echo` yang menjawab POST dengan jumlah byte yang diterima, apakah itu body utuh, beserta body-nya.
+**Contoh:** dibangun dengan `zig build zix-example-http3`.
 
-Lihat [`docs/hld-http3-id.md`](docs/hld-http3-id.md) dan [`docs/lld-http3-id.md`](docs/lld-http3-id.md) untuk desain lengkap dan internal per-layer.
+- [examples/http3_basic.zig](examples/http3_basic.zig) (port 9063) menyajikan `/`, query-sum `/baseline2`, `/big` 256 KiB yang menguji jalur kirim streamed multi-packet, `/negotiated` yang menyajikan body brotli-precompressed dengan `content-encoding: br` saat klien menerima br, dan `/echo` yang menjawab POST dengan jumlah byte yang diterima, apakah itu body utuh, beserta body-nya.
+- [examples/http3_static.zig](examples/http3_static.zig) (port 9078) menyajikan path yang tidak cocok dari `./public/h3` dengan static cache aktif, termasuk sibling `.br` dan file 256 KiB, dan menjawab 404 untuk file yang tidak ada.
+
+Lihat [`docs/hld-http3-id.md`](docs/hld-http3-id.md) dan [`docs/lld-http3-id.md`](docs/lld-http3-id.md) untuk desain lengkap dan internal per-file.
 
 <br>
 
