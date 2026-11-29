@@ -393,6 +393,18 @@ pub fn release(self: *Self, pinned: StaticHit) void {
     self.slots[pinned.slot].unpin();
 }
 
+/// Drop a pin by slot index, for a caller that outlived its StaticHit.
+///
+/// Note:
+/// - zix.Http3 keeps only the index on its send stream and releases when the
+///   stream retires.
+///
+/// Param:
+/// index - u32 (StaticHit.slot of the pin)
+pub fn releaseSlot(self: *Self, index: u32) void {
+    self.slots[index].unpin();
+}
+
 /// Outstanding pins on one slot. A slot that never returns to 0 is a leaked
 /// pin and can never expire.
 ///
@@ -656,6 +668,30 @@ test "zix utils static: StaticCache, release drops the pin" {
     cache.release(pinned);
 
     try std.testing.expectEqual(@as(u32, 0), cache.pinCount(pinned.slot));
+}
+
+test "zix utils static: StaticCache, releaseSlot drops the pin by index" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    writeFixture(&tmp, "q.txt", "q");
+
+    var root_buf: [64]u8 = undefined;
+    const root = fixtureRoot(&tmp, &root_buf);
+
+    var cache = try Self.init(4);
+    defer cache.deinit(std.testing.io);
+
+    const first = cache.acquire(std.testing.io, root, "q.txt", null, 1000, 1).?;
+    const second = cache.acquire(std.testing.io, root, "q.txt", null, 1000, 1).?;
+    try std.testing.expectEqual(first.slot, second.slot);
+    try std.testing.expectEqual(@as(u32, 2), cache.pinCount(first.slot));
+
+    cache.releaseSlot(first.slot);
+    try std.testing.expectEqual(@as(u32, 1), cache.pinCount(first.slot));
+
+    cache.releaseSlot(second.slot);
+    try std.testing.expectEqual(@as(u32, 0), cache.pinCount(first.slot));
 }
 
 test "zix utils static: StaticCache, acquireMapped carries resident bytes" {
