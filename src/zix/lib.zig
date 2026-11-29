@@ -110,6 +110,9 @@ pub const Uds = @import("uds/Uds.zig");
 /// ZIX Udp
 pub const Udp = @import("udp/Udp.zig");
 
+/// ZIX Http3
+pub const Http3 = @import("udp/http3/Http3.zig");
+
 /// ZIX Utils
 pub const utils = @import("utils/Utils.zig");
 
@@ -178,6 +181,11 @@ test "zix: Uds, exports the UDS server" {
 test "zix: Udp, exports the typed and raw servers" {
     try std.testing.expect(@hasDecl(Udp, "Server"));
     try std.testing.expect(@hasDecl(Udp, "Raw"));
+}
+
+test "zix: Http3, exports the HTTP/3 server" {
+    try std.testing.expect(@hasDecl(Http3, "Server"));
+    try std.testing.expect(@hasDecl(Http3.Server, "run"));
 }
 
 test "zix: utils, exports the compression facade" {
