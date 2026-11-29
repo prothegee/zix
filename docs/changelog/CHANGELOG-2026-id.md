@@ -340,6 +340,109 @@ __**Update:**__
 
     ---
 
+- **`zix.Http3`** (server):
+    - Di-port ke `src/zix/udp/http3/` untuk Zig 0.17, pada `.ASYNC`, `.EPOLL`, dan
+      `.URING`, dipecah ke `quic/`, `h3/`, `serve/`, dan `dispatch/`.
+      `dispatch/common.zig` sudah tidak ada: satu datagram lewat `serve/`, dan setiap
+      worker memiliki `WorkerState` (tabel koneksi dan reassembly pool).
+    - Breaking: `zix.Http3.Server` adalah struct biasa dengan field `config` dan
+      `handler`. `init(handler, config)` mempertahankan bentuk pemanggilannya dan tetap
+      tidak bisa gagal (dulu tipe yang di-generate per handler comptime).
+    - Breaking: error mengikuti `ZixHttp3_<Module>_<Condition>`.
+      `error.ZixPortNotConfigured` sekarang `ZixHttp3_Server_PortNotConfigured`,
+      `error.ZixTlsRequired` sekarang `ZixHttp3_Server_TlsRequired`,
+      `error.ZixDispatchModelUnsupported` sekarang
+      `ZixHttp3_Server_DispatchModelUnsupported`, `error.ZixPublicDirNotFound`,
+      `error.ZixPublicDirNotADirectory`, dan `error.ZixPublicDirUnreadable` sekarang
+      `ZixHttp3_Server_PublicDirNotFound`, `ZixHttp3_Server_PublicDirNotADirectory`, dan
+      `ZixHttp3_Server_PublicDirUnreadable`, `error.ZixHttp3ListenFailed` sekarang
+      `ZixHttp3_Server_ListenFailed`, dan `error.ZixHttp3WorkerSetupFailed` sekarang
+      `ZixHttp3_Server_SetupFailed`. `run()` juga bisa mengembalikan `ResolveFailed`,
+      `BindFailed`, `OutOfMemory`, dan `SpawnFailed` di bawah `ZixHttp3_Server_`.
+    - Breaking: setiap modul primitive memiliki satu set `Error`. `packet.ParseError`,
+      `protection.OpenError`, `frame.FrameError`, `flow.AckError`, `stream.ConnIdError`,
+      `h3.ControlError`, `h3.MessageError`, `h3.IdError`, `qpack_dynamic.TableError`,
+      `qpack_dynamic.RicError`, dan `qpack_dynamic.InstructionError` diganti. Error codec
+      mempertahankan kondisinya di bawah nama modul: `error.ZixTruncated` dari `packet`
+      sekarang `ZixHttp3_Packet_Truncated`, `error.ZixFrameEncodingError` dari `frame`
+      sekarang `ZixHttp3_Frame_FrameEncodingError`, `error.ZixDecrypt` sekarang
+      `ZixHttp3_Protection_Decrypt`, dan `error.ZixMessageError` sekarang
+      `ZixHttp3_H3_MessageError`.
+    - Breaking: record di file sendiri memiliki set-nya sendiri.
+      `FlowLimit.consume` mengembalikan `ZixHttp3_FlowLimit_FlowControlError`,
+      `ConnIdPool.onNewConnectionId` mengembalikan
+      `ZixHttp3_ConnIdPool_ConnectionIdLimitError`, `ControlStream`, `GoawayTracker`,
+      `MaxPushIdTracker`, `StreamRegistry.register` (dulu `error.ZixStreamCreationError`),
+      dan `DynamicTable.insert` memiliki set miliknya. `reassembly.Pool.init`
+      mengembalikan `ZixHttp3_Pool_OutOfMemory` dan `openReassemblyPool` mengembalikan
+      `ZixHttp3_Serve_OutOfMemory` (keduanya dulu `error.OutOfMemory` yang diinferensi).
+    - Breaking: konstanta nilai memakai SCREAM_CASE: `crypto.HASH_LENGTH`, `RETRY_SECRET`,
+      `CONFIDENTIALITY_DISREGARDED`, `protection.SHORT_SEAL_OVERHEAD_MAX`, konstanta
+      `recovery` (`GRANULARITY_US`, `PACKET_THRESHOLD`, `PERSISTENT_CONGESTION_THRESHOLD`,
+      `INITIAL_RTT_US`, `DEFAULT_MAX_ACK_DELAY_US`), `transport_params.EXTENSION_TYPE`,
+      `MIN_UDP_PAYLOAD_SIZE`, `DEFAULT_MAX_UDP_PAYLOAD_SIZE`, `quic_tls.TLS_1_3`,
+      `DEFAULT_ZERO_RTT`, `flight.INITIAL_MAX_DATA`, `INITIAL_MAX_STREAM_DATA`, tabel
+      `demux` `SLOT_CAPACITY`, stream type `h3` (`CONTROL_STREAM`, `PUSH_STREAM`,
+      `QPACK_ENCODER_STREAM`, `QPACK_DECODER_STREAM`), `qpack.STATIC_TABLE`,
+      `ENCODER_STREAM_TYPE`, `DECODER_STREAM_TYPE`, `qpack_dynamic.ENTRY_OVERHEAD`,
+      `request.MAX_REQUESTS_PER_PACKET`, konstanta `reassembly`
+      (`DEFAULT_PENDING_STREAMS`, `DEFAULT_STREAM_BYTES`, `MIN_STREAM_BYTES`, `STALE_US`),
+      dan konstanta serve serta connection (`MAX_CONNECTIONS`, `MAX_SEND_DATAGRAM_SIZE`,
+      `MAINTENANCE_INTERVAL_US`, `MAX_SEND_STREAMS`, `MAX_SENT_RANGES`,
+      `MAX_PTO_BACKOFF`). `crypto.initial_salt` mempertahankan nama RFC 9001.
+    - Breaking: ukuran arena handler `core.CTX_ARENA_BYTES` sekarang
+      `Context.ARENA_BYTES`.
+    - `protection.openInitial` dan `openHandshake` mempertahankan kondisi error long
+      header (`WrongHeaderForm`, `FixedBitZero`, `ConnectionIdTooLong`, `Truncated`),
+      semuanya dulu `error.ZixTruncated`.
+    - `CryptoStream.insert` menerima offset `u64` dan mengembalikan `Error!void`
+      (`ZixHttp3_CryptoStream_CryptoBufferExceeded`), `CryptoStream.readableLen`
+      menerima `*const Self` (bentuk pemanggilan sama).
+    - `PendingStream.insert`, `complete`, dan `clear` sekarang public.
+    - `flow.parseAck` dengan lebih dari 16 range menyimpan 16 terbesar, range lebih lama
+      diperiksa, dikonsumsi, dan dibuang, dan packet-nya dihitung belum di-ack (dulu
+      `error.ZixFrameEncodingError`, lalu jalur serve membuang ACK itu dan setiap frame
+      berikutnya dalam packet).
+    - `close.isStatelessReset` membandingkan token dalam waktu konstan (RFC 9000 10.3.1).
+    - `stream.parseNewConnectionId` mengembalikan `ZixHttp3_Stream_Truncated` untuk body
+      tanpa CID utuh dan reset token 16 byte (dulu diterima).
+    - `huffman.decode` mengembalikan null untuk padding melewati 7 bit atau tidak
+      semuanya satu (RFC 7541 5.2).
+    - Router memberi ukuran store path param-nya saat compile dari route PARAM dengan
+      `:param` terbanyak. Route dengan lebih dari 8 param dulu menjawab 404.
+    - Fallback static pindah ke `static.fallback`, seperti `zix.Http1` dan `zix.Http2`.
+      Clock cache static adalah milidetik awake `std.Io.Clock` dan window-nya
+      `StaticCacheRegistry.shared.ttl_ms`. `log.writeAccessRecord` sekarang public.
+    - `Context.withTimeout` dan `setTimeout` saturating di u64 max (dulu panic overflow).
+    - Byte random ServerHello datang dari `std.Io.randomSecure` di setiap target. Tanpa
+      entropy ServerHello di-skip dan baris WARN dicatat (hasil `getrandom` Linux dulu
+      diabaikan dan error Windows ditelan).
+    - `.ASYNC` di Linux mengembalikan `ZixHttp3_Server_ResolveFailed`, `BindFailed`, atau
+      `OutOfMemory` dari `run()` saat setup gagal (dulu hanya dicatat, lalu `run()`
+      kembali tanpa error).
+    - `.ASYNC` di Linux bangun setiap 250 ms tanpa koneksi dan setiap 5 ms dengan
+      koneksi (`SO_RCVTIMEO`), sehingga PTO resend dan idle sweep berjalan tanpa trafik,
+      dan cancel `config.io` mengakhiri loop (dulu `recvmmsg` memblokir yang tidak pernah
+      berhenti).
+    - `.EPOLL` menunggu 1000 ms tanpa koneksi (dulu `epoll_wait` dengan -1), dan
+      `.URING` membatasi wait-nya 1 s saat kernel punya `EXT_ARG`, sehingga flag stop
+      terlihat, seperti `zix.Udp`.
+    - Worker yang berhenti mengembalikan pin static yang masih dipegang koneksinya, lalu
+      membebaskan tabel, pool, dan batch-nya (dulu worker tidak pernah kembali).
+    - `run()` mencatat bahwa penyajian static tetap mati saat cache static tidak bisa
+      dipasang (baris lama menyebut setiap request static membuka ulang file-nya, yang
+      tidak benar di HTTP/3), dan server yang memasang cache mematikannya saat `run()`
+      kembali.
+    - `WorkerStats` dan signal dump dihapus. Worker mencatat satu hitungan yang dilayani
+      saat berhenti.
+    - Contoh: `examples/http3_basic.zig` (9063) dan `examples/http3_static.zig` (9078),
+      di-build dengan `zig build zix-example-http3` (dulu di bawah `examples/tls/`).
+      Keduanya memakai `zix.tlz.Context` (dulu `zix.Tls.Context`).
+    - Docs: `docs/hld-http3-*.md`, `docs/lld-http3-*.md`, referensi config HTTP/3,
+      inventaris test HTTP/3, dan section HTTP/3 di README.
+
+    ---
+
 - **`zix.Channel`**:
     - Di-port ke `src/zix/channel/` untuk Zig 0.17.
     - Breaking: `zix.Channel` adalah struct type-erased:
@@ -415,6 +518,37 @@ __**Update:**__
 __**Fix:**__
 
 - In zig 0.17.x, `recoverPublicKey` is treat as infallible.
+
+- **`zix.Http3`** (ditemukan oleh port):
+    - `CryptoStream.insert` menulis offset CRYPTO dari peer ke buffer 4096 byte tanpa
+      pemeriksaan batas: satu Initial client yang dibuat khusus mem-panic worker (Debug,
+      ReleaseSafe) atau merusak memori (ReleaseFast). Frame yang berakhir melewati buffer
+      sekarang tidak menulis apa pun (RFC 9000 7.5).
+    - `flight.buildHandshakeFlight` menulis melewati buffer 2048 byte-nya untuk DER
+      sertifikat melewati 2035 byte. Sekarang mengembalikan null sebelum ada tulisan.
+    - `demux.Table` berputar selamanya saat setiap bucket indeks terpakai (`addAlias`
+      kedua pada tabel penuh). Probe sekarang berhenti setelah satu putaran.
+    - `qpack.decodePrefixedInt` overflow shift-nya setelah 10 byte kelanjutan, panic dari
+      satu field line yang dibuat khusus. Lebih dari 9 sekarang
+      `ZixHttp3_Qpack_IntegerOverflow`.
+    - `DynamicTable.insert` menulis melewati array 64 entry-nya saat kapasitas di atas
+      2048, sekarang `ZixHttp3_DynamicTable_EncoderStreamError`. `evictOldest` pada tabel
+      kosong membaca entry tak terdefinisi dan meng-underflow hitungannya, sekarang
+      no-op.
+    - `request.parseStreamFrame` membaca `buf[0]` tanpa pemeriksaan: buffer kosong
+      mem-panic dan frame type lain diparse sebagai STREAM. Keduanya sekarang null.
+    - Panjang frame dari peer di `request` di-cast ke `usize` sebelum pemeriksaan batas,
+      panic melewati 4 GiB di target 32-bit. Panjang u64 sekarang dibandingkan lebih dulu.
+    - `protection.seal*` menulis header sebelum memeriksa ukuran `out`. Ukuran sekarang
+      diperiksa lebih dulu (`ZixHttp3_Protection_Truncated`).
+    - `sealAndQueue` overflow packet number di `u32` max: panic (Debug, ReleaseSafe) atau
+      nomor yang membungkus lalu memakai ulang nonce AEAD (ReleaseFast). Koneksi sekarang
+      tidak mengirim apa pun lagi.
+    - ServerHello dan Handshake flight di-drop saat batch send penuh padahal koneksi
+      ditandai sudah dijawab, sehingga Initial client yang dikirim ulang tidak mendapat
+      balasan dan handshake tidak pernah selesai. Batch sekarang di-flush lebih dulu.
+    - `sendSlotSize` meng-cast `max_datagram_size` dengan `@intCast`, panic melewati
+      `usize` di target 32-bit. Sekarang memakai `std.math.cast`, dibatasi ceiling kirim.
 
 - Test range `generator` memakai `or`, sehingga assertion batas selalu lolos.
   Sekarang memakai `and`.
