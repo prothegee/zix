@@ -143,7 +143,7 @@ Each server accepts an optional `logger: ?*Logger = null` in its config. When no
 | :- | :- | :- |
 | HTTP/1.1 | `access()` per request, `system()` lifecycle | `logger` in `zix.Http1` config |
 | HTTP/2 | `access()` per stream, `system()` lifecycle | `Http2ServerConfig.logger` |
-| HTTP/3 | `access()` per request, `system()` lifecycle | `Http3ServerConfig.logger` |
+| HTTP/3 | `access()` per request, `system()` lifecycle | `zix.Http3.ServerConfig.logger` |
 | TCP | `conn()` on connection close, `system()` lifecycle | `TcpServerConfig.logger` |
 | UDP | `packet()` per datagram, `system()` lifecycle | `UdpServerConfig.logger` |
 | UDS | `system()` lifecycle | `UdsServerConfig.logger` |
