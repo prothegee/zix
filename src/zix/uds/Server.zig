@@ -146,8 +146,10 @@ pub fn run(self: *const Self) Error!void {
 // --------------------------------------------------------- //
 // Test:
 
+const builtin = @import("builtin");
 const Logger = @import("../logger/Logger.zig");
 const echoHandler = @import("handler.zig").echoHandler;
+const frame = @import("frame.zig");
 
 fn mockHandler(stream: std.Io.net.Stream, io: std.Io) void {
     stream.close(io);
@@ -159,6 +161,37 @@ fn testConfig(path: []const u8) Config {
         .allocator = std.testing.allocator,
         .path = path,
     };
+}
+
+/// Connect to path, retrying while the server is still starting.
+fn testConnect(path: []const u8) !std.Io.net.Stream {
+    const address = try std.Io.net.UnixAddress.init(path);
+
+    var attempt: usize = 0;
+    while (attempt < 200) : (attempt += 1) {
+        if (address.connect(std.testing.io)) |stream| {
+            return stream;
+        } else |err| switch (err) {
+            error.FileNotFound,
+            error.ConnectionRefused,
+            => try std.testing.io.sleep(.fromMilliseconds(5), .awake),
+            else => return err,
+        }
+    }
+
+    return error.TestConnectTimedOut;
+}
+
+/// Send one frame and read the reply.
+fn testRoundtrip(client: std.Io.net.Stream, payload: []const u8, out: []u8) ![]u8 {
+    var write_buf: [64]u8 = undefined;
+    var stream_writer = client.writer(std.testing.io, &write_buf);
+    try frame.writeFrame(&stream_writer.interface, payload);
+
+    var read_buf: [64]u8 = undefined;
+    var stream_reader = client.reader(std.testing.io, &read_buf);
+
+    return frame.readFrame(&stream_reader.interface, out);
 }
 
 test "zix uds: Server, init with an empty path is PathEmpty" {
@@ -256,6 +289,41 @@ test "zix uds: Server, run with a path past the address limit is PathInvalid" {
     const server = try Self.init(echoHandler, config);
 
     try std.testing.expectError(Error.ZixUds_Server_PathInvalid, server.run());
+}
+
+test "zix uds: Server, run echoes a frame over a real socket" {
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.Io.net.UnixAddress.max_len]u8 = undefined;
+    const path = try std.fmt.bufPrint(
+        &path_buf,
+        ".zig-cache/tmp/{s}/server.sock",
+        .{tmp.sub_path},
+    );
+
+    var logger = try Logger.init(std.testing.allocator, .{});
+    defer logger.deinit();
+
+    var config = testConfig(path);
+    config.logger = &logger;
+
+    var server = try Self.init(echoHandler, config);
+    defer server.deinit();
+
+    var future = try std.testing.io.concurrent(run, .{&server});
+
+    const client = try testConnect(path);
+
+    var out: [16]u8 = undefined;
+    const reply = testRoundtrip(client, "ping", &out);
+
+    client.close(std.testing.io);
+    try future.cancel(std.testing.io);
+
+    try std.testing.expectEqualStrings("ping", try reply);
 }
 
 test "zix uds: Server, maps serve errors with the same condition" {
