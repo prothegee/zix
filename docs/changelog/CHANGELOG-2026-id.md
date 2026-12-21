@@ -340,6 +340,25 @@ __**Update:**__
 
     ---
 
+- **`zix.Udp`** (server):
+    - Di-port ke `src/zix/udp/` untuk Zig 0.17: `zix.Udp.Server(Packet)` yang typed, dan
+      `zix.Udp.Raw(handler)` di `.ASYNC`, `.EPOLL`, dan `.URING`.
+    - Breaking: error mengikuti `ZixUdp_Server_<Condition>` (typed) dan
+      `ZixUdp_Raw_<Condition>` (raw). `error.ZixPortNotConfigured` sekarang
+      `PortNotConfigured` di bawah kedua prefix. Di jalur raw
+      `error.ZixDispatchModelUnsupported` sekarang `ZixUdp_Raw_DispatchModelUnsupported`,
+      dan `error.ZixUdpWorkerSetupFailed` sekarang `ZixUdp_Raw_SetupFailed`.
+    - Breaking: `Raw.run()` menyebut langkah bind yang gagal, sama di setiap model.
+      `error.ZixUdpListenFailed` sekarang salah satu dari `ZixUdp_Raw_ParseFailed`
+      (`config.ip` bukan alamat IP), `ZixUdp_Raw_SocketFailed`,
+      `ZixUdp_Raw_ReusePortFailed`, atau `ZixUdp_Raw_BindFailed`.
+    - Breaking: `zix.Udp.Client` dan `zix.Udp.ClientConfig` dihapus, client pindah ke
+      `zix.Client.Udp` (belum di-port).
+    - Contoh: `examples/udp_server.zig`, `examples/udp_server_raw.zig`, dan
+      `examples/udp_server_tickrate.zig`, di-build dengan `zig build zix-example-udp`.
+
+    ---
+
 - **`zix.Http3`** (server):
     - Di-port ke `src/zix/udp/http3/` untuk Zig 0.17, pada `.ASYNC`, `.EPOLL`, dan
       `.URING`, dipecah ke `quic/`, `h3/`, `serve/`, dan `dispatch/`.
