@@ -18,7 +18,7 @@ Plain struct with defaults, no allocations at construction. Runtime-read fields:
 | :- | :- |
 | `io`, `ip`, `port`, `kernel_backlog` | all models (resolve + listen) |
 | `dispatch_model` | `run()` switch |
-| `workers` | .EPOLL and .URING worker count, ignored by .ASYNC |
+| `workers` | worker count on every model, 0 = cpu_count |
 | `handler_timeout_ms` | armed before every dispatch in all models |
 | `max_recv_buf` | per-connection buffer size on every model: .EPOLL / .URING slots (`ConnTable.alloc`), the .ASYNC pool-thread pair (`threadConnBufs`) |
 | `large_body_recv_buf` | `SO_RCVBUF` on the large-body (upload) path only, all models, 0 = kernel default |
@@ -195,7 +195,7 @@ The IMF-fixdate string is reformatted at most once per second per thread, and th
 
 ### serveConn(): blocking keep-alive loop
 
-Used by .ASYNC. Per-connection state: the pool thread's `recv_buf` + `body_buf` pair (`threadConnBufs`, each `max_recv_buf` bytes, `BUF_SIZE` 16 KB for a direct caller that passes 0) and `leftover: usize`.
+The .ASYNC workers call `serveReady`, the same loop, which returns `PARK` instead of blocking once a keep-alive connection has no byte of a next request. State while serving: the pool thread's `recv_buf` + `body_buf` pair (`threadConnBufs`, each `max_recv_buf` bytes, `BUF_SIZE` 16 KB for a direct caller that passes 0) and `leftover: usize`.
 
 ```
 0. TCP_NODELAY (opts.nodelay, skipped on Windows)
@@ -270,20 +270,37 @@ Splits pattern and path on `/` in lockstep. `:name` segments capture (empty path
 
 Lifecycle lines route through `config.logger.system(.INFO, "http1", ...)` when present. Without a logger they fall back to `std.debug.print` with a `zix: ` prefix only in Debug builds (`builtin.mode == .Debug`), and are silent in release. Every zix server uses this same gated `logSystem` shape (http, http2, grpc, fix, tcp, udp, uds), so a release build with no logger emits no init noise.
 
-### connEntry() (.ASYNC task body)
+### ConnPark (multiplexers/ConnPark.zig)
+
+One-shot readiness over `epoll` (Linux) or `kqueue` (macOS, BSD), shared by every worker.
+
+| Call | Effect |
+| :- | :- |
+| `watch(fd, token)` | park a new socket |
+| `wait(timeout_ms)` | the token of one readable socket, or null |
+| `rearm(fd, token)` | park a reported socket again |
+
+A socket is reported to one worker only, and stays quiet until that worker calls `rearm`. So one connection is never served by two workers.
+
+### .ASYNC workers (dispatch/async.zig)
 
 ```
-defer stream.close(io)
-core.serveConn(stream.socket.handle, handler, .{ .handler_timeout_ms })
+run():
+  1. resolve + listen (reuse_address = true, kernel_backlog)
+  2. park the listener (token 0)
+  3. start `workers` tasks with io.concurrent, or serve on this thread when the io has no concurrency
+  4. wait for a cancel
+  5. ConnRegistry.shutdownAll, cancel the tasks, close what is left
+
+worker:
+  token = park.wait(250 ms)
+    listener   -> accept one, register it, park it, rearm the listener
+    connection -> serveReady
+                    PARK  -> fewer connections than workers: wait 1 ms for the next request, else rearm
+                    CLOSE -> deregister, close, free the entry
 ```
 
-### runAsync()
-
-```
-1. resolve + listen (reuse_address = true, kernel_backlog)
-2. accept loop: srv.accept(io) catch continue
-      io.async(connEntry, ...)        // discard handle, task owns the stream
-```
+`ConnRegistry` is a linked list through the `ConnEntry` records, so adding and removing a connection costs the same for one or for many. An accept error maps to one action: `Canceled` and `SocketNotListening` stop the server, a full descriptor table or no memory waits 10 ms, anything else retries.
 
 ### EPOLL engine
 
