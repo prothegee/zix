@@ -331,7 +331,7 @@ Setiap engine mengirimkan client yang cocok: client gRPC, dan client `zix.Tcp`, 
 
 __*3. Tiga model dispatch yang dapat dipilih:*__
 
-- ASYNC (satu accept thread, io.async() per koneksi): latensi terendah pada beban moderat, dan satu-satunya model yang tersedia di semua platform.
+- ASYNC (satu accept thread, io.async() per koneksi, di `zix.Http1` grup worker dengan koneksi idle yang diparkir): latensi terendah pada beban moderat, dan satu-satunya model yang tersedia di semua platform.
 - EPOLL (shared-nothing: setiap worker memiliki SO_REUSEPORT listener + epoll instance, level-triggered, tanpa antrian bersama): khusus Linux, terbaik untuk jumlah koneksi tinggi.
 - URING (shared-nothing io_uring: topologi thread-per-core yang sama dengan EPOLL, tetapi completion-based sehingga sebagian besar transisi syscall di-batch ke dalam ring): khusus Linux.
 
@@ -730,12 +730,12 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-Manual I/O (batas konkurensi eksplisit via `async_limit`, dispatch `.ASYNC`):
+Manual I/O (batas konkurensi eksplisit via `concurrent_limit`, dispatch `.ASYNC`):
 ```zig
 pub fn main() !void {
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{
-        .async_limit = std.Io.Limit.limited(4), // pin pool io.async() ke 4 thread
-        // .async_limit = .unlimited             // biarkan runtime memutuskan
+        .concurrent_limit = std.Io.Limit.limited(4), // paling banyak 4 worker
+        // .concurrent_limit = .unlimited             // field workers yang menentukan
     });
     defer threaded.deinit();
 
@@ -766,7 +766,7 @@ pub fn main() !void {
 - [examples/http1_compression.zig](examples/http1_compression.zig) - `res.sendNegotiated` plus route gzip, deflate, dan br yang dipaksa
 - [examples/http1_manual_concurrent.zig](examples/http1_manual_concurrent.zig) - kontrol konkurensi eksplisit via `Io.Threaded`
 
-**Kapan digunakan:** mulai dari sini untuk layanan HTTP biasa. Auto I/O (default) adalah jalur paling sederhana dan membiarkan runtime mengukur thread pool-nya sendiri. Beralih ke manual I/O dengan `async_limit` hanya saat konkurensi harus dibatasi secara eksplisit: memori terbatas, anggaran worker tetap, atau load test deterministik. `.ASYNC` mendispatch lewat `io.async()`, jadi batasnya adalah `async_limit` (`concurrent_limit` hanya membatasi `io.concurrent()`). Saat pool penuh, `io.async()` menjalankan koneksi secara inline di accept loop, jadi paling banyak `async_limit + 1` koneksi berjalan bersamaan. `.EPOLL` dan `.URING` tidak membaca batas ini, keduanya memakai `workers`.
+**Kapan digunakan:** mulai dari sini untuk layanan HTTP biasa. Auto I/O (default) adalah jalur paling sederhana dan membiarkan runtime mengukur thread pool-nya sendiri. Beralih ke manual I/O dengan `concurrent_limit` hanya saat konkurensi harus dibatasi secara eksplisit: memori terbatas, anggaran worker tetap, atau load test deterministik. `.ASYNC` memulai worker-nya dengan `io.concurrent`, jadi `concurrent_limit` membatasinya. Koneksi keep-alive idle tidak dihitung, karena tidak memegang worker. `.EPOLL` dan `.URING` tidak membaca batas ini, keduanya memakai `workers`.
 
 <br>
 
@@ -893,9 +893,9 @@ Tiga model dispatch, dipilih via `config.dispatch_model` (enum `DispatchModel`).
 const DISPATCH_MODEL: zix.Http1.DispatchModel = if (builtin.os.tag == .linux) .URING else .ASYNC;
 ```
 
-**`.ASYNC` (accept tunggal, dispatch `io.async()`):**
+**`.ASYNC` (grup worker, koneksi idle diparkir):**
 
-Satu accept thread mendispatch setiap koneksi via `io.async()`. `workers` diabaikan. Diutamakan untuk SSE dan WebSocket (koneksi long-lived hanya memakai satu task, bukan slot worker). Cocok juga untuk `async_limit` eksplisit. Ini satu-satunya model yang tersedia di semua platform.
+`workers` thread melayani request, dan koneksi keep-alive idle tidak memegang satu pun. Koneksi SSE atau WebSocket memegang satu worker sampai selesai, jadi setel `workers` di atas jumlah yang diperkirakan terbuka bersamaan. Ini model untuk setiap target non-Linux.
 
 ```zig
 pub fn main(init: std.process.Init) !void {
@@ -904,7 +904,7 @@ pub fn main(init: std.process.Init) !void {
     }).dispatch, .{
         .io = init.io,
         .dispatch_model = .ASYNC, // wajib: .ASYNC, .EPOLL, atau .URING
-        // workers = 0 -> cpu_count worker untuk .EPOLL / .URING, diabaikan oleh .ASYNC
+        // workers = 0 -> cpu_count worker
     });
 ```
 
@@ -1189,7 +1189,7 @@ pub fn eventsHandler(req: *zix.Http1.Request, res: *zix.Http1.Response, ctx: *zi
 | `writeNamedEvent(event, data)` | `event: <event>\ndata: <data>\n\n` |
 | `comment(text)` | `: <text>\n` (keepalive) |
 
-**Model dispatch:** gunakan `.ASYNC`. Koneksi SSE bersifat long-lived, dan `.ASYNC` mendispatch setiap koneksi via `io.async()`, jadi satu stream terbuka hanya memakai satu task alih-alih menahan slot worker event loop.
+**Model dispatch:** gunakan `.ASYNC`, dan setel `workers` di atas jumlah stream yang diperkirakan terbuka bersamaan: satu stream terbuka memegang satu worker, koneksi keep-alive idle tidak memegang satu pun.
 
 ```zig
 var server = zix.Http1.Server.init(zix.Http1.Router(&[_]zix.Http1.Route{
