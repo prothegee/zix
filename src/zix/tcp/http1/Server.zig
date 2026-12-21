@@ -133,8 +133,8 @@ fn dispatchError(err: dispatch_async.Error) Error {
             => Error.ZixHttp1_Server_ResolveFailed,
         error.ZixHttp1_Async_ListenFailed
             => Error.ZixHttp1_Server_ListenFailed,
-        error.ZixHttp1_Async_AcceptFailed
-            => Error.ZixHttp1_Server_AcceptFailed,
+        error.ZixHttp1_Async_SetupFailed
+            => Error.ZixHttp1_Server_AsyncSetupFailed,
     };
 }
 
@@ -173,8 +173,6 @@ fn dispatchTlsServeError(err: tls_serve.Error) Error {
             => Error.ZixHttp1_Server_ResolveFailed,
         error.ZixHttp1_TlsServe_ListenFailed
             => Error.ZixHttp1_Server_ListenFailed,
-        error.ZixHttp1_TlsServe_AcceptFailed
-            => Error.ZixHttp1_Server_AcceptFailed,
         error.ZixHttp1_TlsServe_EntropyUnavailable,
         error.ZixHttp1_TlsServe_Canceled,
         error.ZixHttp1_TlsServe_Closed,
@@ -359,8 +357,8 @@ pub const Error = error {
     ZixHttp1_Server_ResolveFailed,
     /// E.Q.: error.ZixHttp1_Async_ListenFailed
     ZixHttp1_Server_ListenFailed,
-    /// E.Q.: error.ZixHttp1_Async_AcceptFailed
-    ZixHttp1_Server_AcceptFailed,
+    /// E.Q.: error.ZixHttp1_Async_SetupFailed
+    ZixHttp1_Server_AsyncSetupFailed,
     /// E.Q.: error.ZixHttp1_Epoll_SetupFailed
     ZixHttp1_Server_EpollSetupFailed,
     /// E.Q.: error.ZixHttp1_Uring_SetupFailed
@@ -489,6 +487,21 @@ test "zix http1: Server, init keeps the dispatch model" {
 
     try std.testing.expectEqual(.EPOLL, server.config.dispatch_model);
     try std.testing.expectEqual(@as(usize, 2), server.config.workers);
+}
+
+test "zix http1: Server, maps async failures" {
+    try std.testing.expectEqual(
+        Error.ZixHttp1_Server_ResolveFailed,
+        dispatchError(error.ZixHttp1_Async_ResolveFailed),
+    );
+    try std.testing.expectEqual(
+        Error.ZixHttp1_Server_ListenFailed,
+        dispatchError(error.ZixHttp1_Async_ListenFailed),
+    );
+    try std.testing.expectEqual(
+        Error.ZixHttp1_Server_AsyncSetupFailed,
+        dispatchError(error.ZixHttp1_Async_SetupFailed),
+    );
 }
 
 test "zix http1: Server, maps uring setup failures" {

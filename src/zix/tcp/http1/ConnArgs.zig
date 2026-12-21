@@ -8,7 +8,7 @@
 //! 
 //! ### brief:
 //! 
-//! Everything one accepted connection needs to be served.
+//! The server knobs every accepted connection is served with.
 //! 
 //! ### note:
 //! 
@@ -31,7 +31,6 @@
 
 const std = @import("std");
 const HandlerFn = @import("handler.zig").HandlerFn;
-const ConnRegistry = @import("ConnRegistry.zig");
 const BUF_SIZE = @import("ServeOpts.zig").BUF_SIZE;
 const WS_RECV_BUF_DEFAULT = @import("ServeOpts.zig").WS_RECV_BUF_DEFAULT;
 const Logger = @import("../../logger/Logger.zig");
@@ -40,11 +39,8 @@ const Logger = @import("../../logger/Logger.zig");
 // Fields:
 
 io: std.Io,
-stream: std.Io.net.Stream,
 handler: HandlerFn,
 handler_timeout_ms: u32 = 0,
-conn_timeout_ms: u32 = 0,
-registry: ?*ConnRegistry = null,
 send_date_header: bool = true,
 large_body_recv_buf: usize = 0,
 max_recv_buf: usize = BUF_SIZE,
@@ -75,10 +71,8 @@ const Context = @import("Context.zig");
 fn mockHandler(_: *Request, _: *Response, _: *Context) anyerror!void {}
 
 test "zix http1: ConnArgs, applies defaults" {
-    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
     const args: @This() = .{
         .io = std.testing.io,
-        .stream = .{ .socket = .{ .handle = -1, .address = address } },
         .handler = mockHandler,
     };
 
@@ -93,10 +87,8 @@ test "zix http1: ConnArgs, applies defaults" {
 }
 
 test "zix http1: ConnArgs, keeps explicit knobs" {
-    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
     const args: @This() = .{
         .io = std.testing.io,
-        .stream = .{ .socket = .{ .handle = -1, .address = address } },
         .handler = mockHandler,
         .max_recv_buf = 4096,
         .max_request_body = 1024,

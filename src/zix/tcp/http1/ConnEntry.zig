@@ -36,7 +36,17 @@ const std = @import("std");
 
 fd: std.posix.fd_t,
 done: std.atomic.Value(bool) = .init(false),
-deadline: std.Io.Clock.Timestamp,
+/// When ConnRegistry.evict shuts the connection down. The default never comes.
+deadline: std.Io.Clock.Timestamp = .{
+    .raw = .{ .nanoseconds = std.math.maxInt(i96) },
+    .clock = .real,
+},
+/// No request was read from the connection yet.
+fresh: bool = true,
+/// Set while the entry is in a ConnRegistry, which owns prev and next.
+linked: bool = false,
+prev: ?*Self = null,
+next: ?*Self = null,
 
 const Self = @This();
 
@@ -62,5 +72,25 @@ test "zix http1: ConnEntry, done is one way" {
     entry.done.store(true, .release);
 
     try std.testing.expect(entry.done.load(.acquire));
+}
+
+test "zix http1: ConnEntry, starts fresh and outside a registry" {
+    const entry: @This() = .{
+        .fd = 5,
+    };
+
+    try std.testing.expect(entry.fresh);
+    try std.testing.expect(!entry.linked);
+    try std.testing.expectEqual(@as(?*Self, null), entry.prev);
+    try std.testing.expectEqual(@as(?*Self, null), entry.next);
+}
+
+test "zix http1: ConnEntry, the default deadline is past now" {
+    const entry: @This() = .{
+        .fd = 6,
+    };
+    const now = std.Io.Clock.Timestamp.now(std.testing.io, .real);
+
+    try std.testing.expect(!now.compare(.gte, entry.deadline));
 }
 

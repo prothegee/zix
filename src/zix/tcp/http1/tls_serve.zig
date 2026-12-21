@@ -136,7 +136,6 @@ fn innerError(err: Inner) Error {
     return switch (err) {
         error.ZixHttp1_TlsServe_ResolveFailed => Error.ZixHttp1_TlsServe_ResolveFailed,
         error.ZixHttp1_TlsServe_ListenFailed => Error.ZixHttp1_TlsServe_ListenFailed,
-        error.ZixHttp1_TlsServe_AcceptFailed => Error.ZixHttp1_TlsServe_AcceptFailed,
         error.ZixHttp1_TlsServe_EntropyUnavailable => Error.ZixHttp1_TlsServe_EntropyUnavailable,
         error.ZixHttp1_TlsServe_Canceled => Error.ZixHttp1_TlsServe_Canceled,
         error.ZixHttp1_TlsServe_Closed => Error.ZixHttp1_TlsServe_Closed,
@@ -895,7 +894,6 @@ fn connWorker(conn_ctx: ConnCtx) void {
 pub const Error = error {
     ZixHttp1_TlsServe_ResolveFailed,
     ZixHttp1_TlsServe_ListenFailed,
-    ZixHttp1_TlsServe_AcceptFailed,
     ZixHttp1_TlsServe_EntropyUnavailable,
     ZixHttp1_TlsServe_Canceled,
     ZixHttp1_TlsServe_Closed,

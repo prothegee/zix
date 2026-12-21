@@ -41,6 +41,7 @@ const static = @import("static.zig");
 const CacheSize = @import("../../utils/cache/CacheSize.zig");
 const ConnArgs = @import("ConnArgs.zig");
 const ConnEntry = @import("ConnEntry.zig");
+const Served = @import("served.zig").Served;
 
 // --------------------------------------------------------- //
 // Private:
@@ -96,34 +97,52 @@ pub fn connDeadline(io: std.Io, timeout_ms: u32) std.Io.Clock.Timestamp {
     );
 }
 
-pub fn connEntry(args: ConnArgs) void {
+/// Install the per-thread request knobs and this thread's response cache.
+/// Call once on each worker thread, and pair it with endWorker.
+///
+/// Param:
+/// args - ConnArgs (the server knobs)
+///
+/// Return:
+/// - bool (pass it to endWorker)
+pub fn beginWorker(args: ConnArgs) bool {
     head.setDateHeader(args.send_date_header);
     static.setStatic(args.public_dir, args.io);
     header.setMaxResponseHeaders(args.max_response_headers);
     handler.setAccessLogger(args.logger);
     compress.setCompression(args.compress, args.compression_min_size, args.compression_max_out);
 
-    const cache_held = installCache(args);
-    defer if (cache_held) releaseCache();
+    return installCache(args);
+}
 
-    defer args.stream.close(args.io);
+/// End this thread's hold on its response cache.
+///
+/// Param:
+/// cache_held - bool (what beginWorker returned)
+///
+/// Return:
+/// - void
+pub fn endWorker(cache_held: bool) void {
+    if (cache_held) releaseCache();
+}
 
-    const fd = args.stream.socket.handle;
+/// Serve one readable connection on a thread that ran beginWorker.
+///
+/// Param:
+/// args - ConnArgs (the server knobs)
+/// entry - *ConnEntry (the connection, held by this thread alone)
+///
+/// Return:
+/// - Served (park the connection again, or close it)
+pub fn serveEntry(args: ConnArgs, entry: *ConnEntry) Served {
+    const fresh = entry.fresh;
+    entry.fresh = false;
 
-    var guard: ?ConnEntry = null;
-    if (args.registry) |registry| {
-        guard = ConnEntry{ .fd = fd, .deadline = connDeadline(args.io, args.conn_timeout_ms) };
-        registry.register(&guard.?, args.io) catch |err| switch (err) {
-            error.ZixHttp1_ConnRegistry_OutOfMemory => return,
-            error.ZixHttp1_ConnRegistry_ShutdownFailed => return,
-        };
-    }
-    defer if (args.registry) |registry| registry.deregister(&guard.?, args.io);
-
-    serve.serveConn(
-        fd,
+    return serve.serveReady(
+        entry.fd,
         args.handler,
         .{
+            .nodelay = fresh,
             .handler_timeout_ms = args.handler_timeout_ms,
             .large_body_recv_buf = args.large_body_recv_buf,
             .max_recv_buf = args.max_recv_buf,
@@ -150,7 +169,6 @@ fn probeHandler(
 fn testArgs(cache_on: bool) ConnArgs {
     return .{
         .io = std.testing.io,
-        .stream = undefined,
         .handler = probeHandler,
         .cache_response = cache_on,
         .cache_ttl_ms = 2500,
@@ -196,7 +214,7 @@ fn cachedHandler(
     try res.sendCached(req, "cached", 60_000);
 }
 
-/// Serves one connection the way connEntry does on a .ASYNC pool thread:
+/// Serves one connection the way a .ASYNC worker does:
 /// install the thread cache, then hand the fd to serve. Runs on its own
 /// thread so the threadlocal slots die with it.
 const ServeProbe = struct {
@@ -239,7 +257,7 @@ fn negotiatedHandler(
 }
 
 /// Serves one connection with the compression policy installed the way
-/// connEntry does on a .ASYNC pool thread. Runs on its own thread so the
+/// a .ASYNC worker does. Runs on its own thread so the
 /// threadlocal policy dies with it.
 const CompressProbe = struct {
     fn run(fd: std.posix.fd_t) void {
@@ -373,5 +391,23 @@ test "zix http1: connection, serves gzip through sendNegotiated" {
     defer std.testing.allocator.free(plain);
 
     try std.testing.expectEqualStrings(&NEGOTIATED_BODY, plain);
+}
+
+test "zix http1: connection, serveEntry parks and is no longer fresh" {
+    var fds: [2]std.posix.fd_t = undefined;
+    try pair.open(std.testing.io, &fds);
+    defer _ = std.posix.system.close(fds[0]);
+    defer _ = std.posix.system.close(fds[1]);
+
+    const request = "GET / HTTP/1.1\r\nHost: zix\r\n\r\n";
+    const rc = std.posix.system.write(fds[0], request, request.len);
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(rc));
+
+    var entry: ConnEntry = .{
+        .fd = fds[1],
+    };
+
+    try std.testing.expectEqual(Served.PARK, serveEntry(testArgs(false), &entry));
+    try std.testing.expect(!entry.fresh);
 }
 
