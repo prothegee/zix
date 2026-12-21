@@ -60,11 +60,25 @@ const Self = @This();
 
 const IS_LINUX = builtin.target.os.tag == .linux;
 
+/// What the private functions return, translated by innerError.
+const Inner = Error || std.mem.Allocator.Error;
+
+/// Map a private error onto the same condition of this module.
+fn innerError(err: Inner) Error {
+    @branchHint(.cold);
+
+    return switch (err) {
+        error.OutOfMemory => Error.ZixUdp_RecvBatch_OutOfMemory,
+        error.ZixUdp_RecvBatch_OutOfMemory => Error.ZixUdp_RecvBatch_OutOfMemory,
+        error.ZixUdp_RecvBatch_RecvFailed => Error.ZixUdp_RecvBatch_RecvFailed,
+    };
+}
+
 fn allocate(
     allocator: std.mem.Allocator,
     count: usize,
     slot_size: usize,
-) std.mem.Allocator.Error!Self {
+) Inner!Self {
     const data = try allocator.alloc(u8, count * slot_size);
     errdefer allocator.free(data);
 
@@ -138,9 +152,7 @@ pub const Error = error {
 /// - Self
 /// - Error.ZixUdp_RecvBatch_OutOfMemory when an allocation fails
 pub fn init(allocator: std.mem.Allocator, count: usize, slot_size: usize) Error!Self {
-    return allocate(allocator, count, slot_size) catch |err| switch (err) {
-        error.OutOfMemory => Error.ZixUdp_RecvBatch_OutOfMemory,
-    };
+    return allocate(allocator, count, slot_size) catch |err| innerError(err);
 }
 
 /// Free every slice of the batch.
@@ -223,6 +235,21 @@ fn testSend(port: u16, bytes: []const u8) !u16 {
     try sender.send(std.testing.io, &dest, bytes);
 
     return sender.address.getPort();
+}
+
+test "zix udp datagram: RecvBatch, innerError keeps the condition name" {
+    try std.testing.expectEqual(
+        Error.ZixUdp_RecvBatch_OutOfMemory,
+        innerError(error.OutOfMemory),
+    );
+    try std.testing.expectEqual(
+        Error.ZixUdp_RecvBatch_OutOfMemory,
+        innerError(error.ZixUdp_RecvBatch_OutOfMemory),
+    );
+    try std.testing.expectEqual(
+        Error.ZixUdp_RecvBatch_RecvFailed,
+        innerError(error.ZixUdp_RecvBatch_RecvFailed),
+    );
 }
 
 test "zix udp datagram: RecvBatch, init cuts the buffer into slots" {
