@@ -18,7 +18,7 @@ Struct polos dengan default, tanpa alokasi saat konstruksi. Field yang dibaca sa
 | :- | :- |
 | `io`, `ip`, `port`, `kernel_backlog` | semua model (resolve + listen) |
 | `dispatch_model` | switch di `run()` |
-| `workers` | jumlah worker .EPOLL dan .URING, diabaikan oleh .ASYNC |
+| `workers` | jumlah worker di setiap model, 0 = cpu_count |
 | `handler_timeout_ms` | dipasang sebelum setiap dispatch di semua model |
 | `max_recv_buf` | ukuran buffer per-connection pada semua model: slot .EPOLL / .URING (`ConnTable.alloc`), pasangan pool-thread .ASYNC (`threadConnBufs`) |
 | `large_body_recv_buf` | `SO_RCVBUF` khusus jalur body besar (upload), semua model, 0 = default kernel |
@@ -195,7 +195,7 @@ String IMF-fixdate diformat ulang paling banyak sekali per detik per thread, dan
 
 ### serveConn(): loop keep-alive blocking
 
-Dipakai .ASYNC. State per-koneksi: pasangan `recv_buf` + `body_buf` milik pool thread (`threadConnBufs`, masing-masing `max_recv_buf` byte, `BUF_SIZE` 16 KB untuk pemanggil langsung yang memberi 0) dan `leftover: usize`.
+Worker .ASYNC memanggil `serveReady`, loop yang sama, yang mengembalikan `PARK` alih-alih memblokir begitu koneksi keep-alive belum punya byte request berikutnya. State selama melayani: pasangan `recv_buf` + `body_buf` milik pool thread (`threadConnBufs`, masing-masing `max_recv_buf` byte, `BUF_SIZE` 16 KB untuk pemanggil langsung yang memberi 0) dan `leftover: usize`.
 
 ```
 0. TCP_NODELAY (opts.nodelay, dilewati di Windows)
@@ -270,20 +270,37 @@ Memecah pattern dan path pada `/` secara berpasangan. Segmen `:name` menangkap (
 
 Baris lifecycle dirutekan melalui `config.logger.system(.INFO, "http1", ...)` bila ada. Tanpa logger, baris jatuh ke `std.debug.print` dengan prefix `zix: ` hanya pada Debug build (`builtin.mode == .Debug`), dan diam pada release. Setiap server zix memakai bentuk `logSystem` ter-gate yang sama (http, http2, grpc, fix, tcp, udp, uds), jadi release build tanpa logger tidak mengeluarkan init noise.
 
-### connEntry() (badan task .ASYNC)
+### ConnPark (multiplexers/ConnPark.zig)
+
+Readiness one-shot di atas `epoll` (Linux) atau `kqueue` (macOS, BSD), dipakai bersama oleh semua worker.
+
+| Pemanggilan | Efek |
+| :- | :- |
+| `watch(fd, token)` | memarkir socket baru |
+| `wait(timeout_ms)` | token satu socket yang readable, atau null |
+| `rearm(fd, token)` | memarkir lagi socket yang sudah dilaporkan |
+
+Sebuah socket hanya dilaporkan ke satu worker, dan diam sampai worker itu memanggil `rearm`. Jadi satu koneksi tidak pernah dilayani dua worker.
+
+### Worker .ASYNC (dispatch/async.zig)
 
 ```
-defer stream.close(io)
-core.serveConn(stream.socket.handle, handler, .{ .handler_timeout_ms })
+run():
+  1. resolve + listen (reuse_address = true, kernel_backlog)
+  2. parkir listener (token 0)
+  3. mulai `workers` task dengan io.concurrent, atau layani di thread ini saat io tanpa concurrency
+  4. tunggu cancel
+  5. ConnRegistry.shutdownAll, cancel semua task, tutup yang tersisa
+
+worker:
+  token = park.wait(250 ms)
+    listener -> accept satu, daftarkan, parkir, rearm listener
+    koneksi  -> serveReady
+                  PARK  -> koneksi lebih sedikit dari worker: tunggu 1 ms, selain itu rearm
+                  CLOSE -> deregister, tutup, bebaskan entry
 ```
 
-### runAsync()
-
-```
-1. resolve + listen (reuse_address = true, kernel_backlog)
-2. accept loop: srv.accept(io) catch continue
-      io.async(connEntry, ...)        // handle dibuang, task memiliki stream
-```
+`ConnRegistry` adalah linked list lewat record `ConnEntry`, jadi menambah dan menghapus koneksi biayanya sama untuk satu atau banyak koneksi. Error accept dipetakan ke satu tindakan: `Canceled` dan `SocketNotListening` menghentikan server, tabel descriptor penuh atau memori habis menunggu 10 ms, selain itu dicoba lagi.
 
 ### Engine EPOLL
 
