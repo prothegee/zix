@@ -18,23 +18,24 @@ Lean HTTP/1.x server engine on raw fd I/O. Zero-allocation request parsing and r
 
 Three dispatch models, selected via `config.dispatch_model` (`DispatchModel` enum). Required: the caller must set it explicitly (no default). `.EPOLL` and `.URING` are Linux-only, and `run()` rejects them off Linux with `error.ZixDispatchModelUnsupported` rather than silently serving a different model (ADR-065).
 
-### .ASYNC: Single Accept, io.async() Dispatch
+### .ASYNC: Worker Group with Parked Connections
 
 ```mermaid
 flowchart TD
-    MAIN["main()\nServer.run()"] --> ACC["srv.accept(io)\nsuspends until TCP connection"]
-    ACC --> DISP["io.async(connEntry)"]
-    DISP --> ACC
-    DISP --> CONN["connEntry()\nextract raw fd"]
-    CONN --> SERVE["core.serveConn(fd, handler, opts)"]
-    SERVE --> LOOP["keep-alive loop\nrecvHead -> parseHead -> handler"]
-    LOOP --> LOOP
-    LOOP -->|close or error| Z["stream.close()"]
+    PARK["ConnPark (epoll or kqueue)\nlistener + idle connections"] -->|new connection| ACC["worker: accept"]
+    ACC -->|wait for the first byte| PARK
+    PARK -->|readable| SERVE["any free worker\nserve.serveReady"]
+    SERVE -->|pipelined request in the buffer| SERVE
+    SERVE -->|idle keep-alive| PARK
+    SERVE -->|close or error| CLOSE["close the socket"]
 ```
 
-- One accept thread, each connection dispatched as a concurrent task via `io.async()`.
-- `workers` is ignored (there is always exactly one accept thread).
-- The only model available on every platform, so it is the model every non-Linux target uses.
+- `workers` threads (0 = cpu_count) serve requests. An idle keep-alive connection waits in `ConnPark` and holds no thread and no buffer.
+- An SSE or WebSocket connection holds its worker until it ends. Set `workers` above the number of such connections expected at once.
+- With fewer connections than workers, a worker waits up to 1 ms for the next request before it parks the connection. That skips the park round trip for a client that asks again right away.
+- A failed accept is logged at WARN and never ends the server. When descriptors or memory run out, the next accept waits 10 ms.
+- Canceling `run()` shuts down every open connection, also one in the middle of a request, then returns without an error. An idle worker sees the stop within 250 ms.
+- Runs on Linux, macOS, and the BSDs, so it is the model every non-Linux target uses.
 
 ### .EPOLL: Shared-Nothing Event Loop (Linux only)
 
@@ -152,7 +153,7 @@ ip:                               []const u8,
 port:                             u16,                     // must be non-zero
 logger:                           ?*Logger = null,         // lifecycle lines, see Logging section
 dispatch_model:                   DispatchModel,
-workers:                          usize = 0,               // 0 = cpu_count, ignored by .ASYNC
+workers:                          usize = 0,               // 0 = cpu_count
 worker_stack_size_bytes:          usize = 1 * 1024 * 1024,
 compress_worker_stack_size_bytes: usize = 2 * 1024 * 1024, // worker stack when compress is on
 kernel_backlog:                   u31 = 1 * 1024,          // TCP listen() backlog
@@ -177,7 +178,7 @@ public_dir_cache_max_entries:     u32 = 256,               // static file cache 
 
 The full field reference (meaning, trade-offs, when to change) lives in [`docs/zix-config-en.md`](zix-config-en.md).
 
-Note: under `.ASYNC` the connection loop borrows the pool thread's receive + body buffer pair (`core.threadConnBufs`), each `max_recv_buf` bytes, reused by every connection that thread serves. `max_recv_buf` therefore sizes the per-connection buffer under every dispatch model (a direct `core.serveConn` caller that leaves `ServeOpts.max_recv_buf` at 0 gets `core.BUF_SIZE` = 16 KB). `large_body_recv_buf` sets `SO_RCVBUF` on the large-body (upload) path only, leaving small-request cells on the kernel default. `tls` opts into native https: when non-null the server serves HTTP/1.1 over TLS on a gated path, otherwise cleartext. The `compress`, `compression_min_size`, and `compression_max_out` fields (the last renamed from `max_gzip_out`) are read at runtime under every dispatch model: a handler opts in with `res.sendNegotiated`. A handler that needs one coding explicitly calls `zix.utils.compression.encode` and sets `Content-Encoding` itself. A declared Content-Length past `max_request_body` is refused with `413` before the body is read (0 disables the check), and a chunked body is bounded by the receive buffer instead, since it declares no length up front.
+Note: under `.ASYNC` the serve loop borrows the worker's receive + body buffer pair (`core.threadConnBufs`), each `max_recv_buf` bytes, reused by every connection that thread serves. `max_recv_buf` therefore sizes the per-connection buffer under every dispatch model (a direct `core.serveConn` caller that leaves `ServeOpts.max_recv_buf` at 0 gets `core.BUF_SIZE` = 16 KB). `large_body_recv_buf` sets `SO_RCVBUF` on the large-body (upload) path only, leaving small-request cells on the kernel default. `tls` opts into native https: when non-null the server serves HTTP/1.1 over TLS on a gated path, otherwise cleartext. The `compress`, `compression_min_size`, and `compression_max_out` fields (the last renamed from `max_gzip_out`) are read at runtime under every dispatch model: a handler opts in with `res.sendNegotiated`. A handler that needs one coding explicitly calls `zix.utils.compression.encode` and sets `Content-Encoding` itself. A declared Content-Length past `max_request_body` is refused with `413` before the body is read (0 disables the check), and a chunked body is bounded by the receive buffer instead, since it declares no length up front.
 
 Note: `ws_recv_buf` (default 16 KiB) sizes the buffer of a WebSocket connection and is the largest accepted frame. It is independent of `max_recv_buf`: a connection switches its buffer to `ws_recv_buf` when it upgrades, under every dispatch model, and the unmask scratch has the same size (per worker on `.EPOLL` and `.URING`, per pool thread on `.ASYNC`). `0` falls back to 16 KiB. Raising `max_recv_buf` for uploads does not grow WebSocket connections.
 
@@ -187,12 +188,12 @@ Note: `send_date_header` defaults to `true` for RFC 7231 compliance. Set `false`
 
 `zix.Http1` exposes one timeout, `handler_timeout_ms`, the per-handler execution budget. When non-zero, the server arms a thread-local deadline before each dispatch. The handler opts in by calling `zix.Http1.isExpired()` between expensive steps and responding early, or shortens its own budget with `zix.Http1.setTimeout()`.
 
-`conn_timeout_ms` (ADR-062) is the connection-lifetime guard: a `ConnRegistry` plus a background timer thread shuts down connections exceeding the configured lifetime. It is active on the blocking model (`.ASYNC`), where a slow or idle connection parks a task. On `.EPOLL` and `.URING` it is a documented no-op: their event loops own connection lifetime, and an idle keep-alive connection holds no thread, just one slot and its buffer.
+`conn_timeout_ms` (ADR-062), the connection-lifetime guard, is not in 0.6.x yet. `ConnRegistry` tracks every `.ASYNC` connection today and ends them when the server stops, the timeout sweep over it is still open. On `.EPOLL` and `.URING` it is a documented no-op: their event loops own connection lifetime, and an idle keep-alive connection holds no thread, just one slot and its buffer.
 
 | Timeout | `zix.Http1` | Mechanism |
 | :- | :- | :- |
 | `handler_timeout_ms` | yes | thread-local deadline armed per dispatch, handler-opt-in |
-| `conn_timeout_ms` | yes (`.ASYNC`) | `ConnRegistry` + background timer thread |
+| `conn_timeout_ms` | not yet | planned as a sweep over `ConnRegistry` (`.ASYNC`) |
 
 If connection-lifetime enforcement under `.EPOLL` / `.URING` is ever needed, the natural fit is an idle-deadline sweep over the per-worker table (no extra thread), not the timer-thread `ConnRegistry`.
 
@@ -279,7 +280,7 @@ Content types the table names for query content: `application/sql`, `application
 ```mermaid
 sequenceDiagram
     participant Client
-    participant Serve as core.serveConn
+    participant Serve as serve.serveReady
     participant Handler as HandlerFn
 
     Client->>Serve: TCP connect (fd)
