@@ -27,7 +27,7 @@ Sebuah sel dibiarkan kosong saat tidak berlaku (handle wajib seperti `io` tidak 
 
 | nilai | arti |
 | :- | :- |
-| `.ASYNC` | satu accept thread, satu `io.async()` per koneksi. Terbaik untuk latency rendah pada jumlah koneksi sedang. |
+| `.ASYNC` | satu accept thread, satu `io.async()` per koneksi. Terbaik untuk latency rendah pada jumlah koneksi sedang. Di `zix.Http1`: `workers` thread, koneksi idle diparkir tanpa thread. |
 | `.EPOLL` | shared-nothing: tiap worker memiliki satu listener SO_REUSEPORT plus satu instance epoll. Terbaik untuk jumlah koneksi sangat tinggi. Khusus Linux, di luar Linux `run()` mengembalikan `error.ZixDispatchModelUnsupported`. |
 | `.URING` | io_uring shared-nothing: topologi per-core yang sama dengan `.EPOLL`, berbasis completion sehingga sebagian besar syscall di-batch. Khusus Linux, memeriksa ring saat startup lalu melipat ke `.EPOLL` saat io_uring tidak tersedia. |
 
@@ -40,7 +40,7 @@ Sebuah sel dibiarkan kosong saat tidak berlaku (handle wajib seperti `io` tidak 
 | port | wajib | port bind, harus non-zero | | | | | nol tidak divalidasi: bind ke port ephemeral pilihan kernel |
 | dispatch_model | wajib | model concurrency (lihat tabel di atas) | menentukan keseluruhan strategi | `.EPOLL`/`.URING` untuk jumlah koneksi tinggi di Linux | | | model salah membatasi throughput, di luar Linux hanya `.ASYNC` yang jalan |
 | kernel_backlog | 1024 | TCP listen backlog sebelum accept() | kedalaman antrian accept kernel | naikkan saat lonjakan koneksi | koneksi baru dibuang saat lonjakan | lebih banyak memori kernel untuk antrian | terlalu kecil membuang koneksi saat spike |
-| workers | 0 | jumlah accept thread, 0 = cpu_count | paralelisme antar core | biarkan 0 (otomatis), atau patok jumlahnya | lebih sedikit core dipakai | oversubscription dan context-switching | diabaikan oleh `.ASYNC` |
+| workers | 0 | jumlah worker, 0 = cpu_count | paralelisme antar core | biarkan 0 (otomatis), atau patok jumlahnya | lebih sedikit core dipakai | oversubscription dan context-switching | koneksi SSE atau WebSocket terbuka memegang satu worker di `.ASYNC` |
 | worker_stack_size_bytes | 1048576 | stack worker thread untuk handler thread .EPOLL/.URING. Di `zix.Http1` field ini sudah diterima tetapi belum diterapkan | RSS per thread (demand-paged) | naikkan untuk handler dalam atau local stack besar, turunkan untuk memangkas RSS | stack overflow pada handler dalam | RSS terbuang per worker | biaya rendah sampai kedalamannya dipakai |
 | compress_worker_stack_size_bytes | 2097152 | stack worker saat compression aktif, diterapkan sebagai floor: stack efektif = max(worker_stack_size_bytes, ini). Di `zix.Http1` field ini sudah diterima tetapi belum diterapkan | RSS per thread pada .EPOLL/.URING dengan compression | naikkan bila handler yang mengompres butuh lebih | decoder brotli menyimpan sekitar 32 KB tabel di stack, stack kecil dapat overflow | RSS terbuang per worker | tanpa efek saat compression off |
 | busy_poll_us | 50 | spin window SO_BUSY_POLL dalam mikrodetik untuk koneksi yang diterima (.EPOLL) | hot, kernel busy-spin sebelum menidurkan worker | naikkan untuk memangkas tail latency saat beban, 0 untuk hemat CPU idle | spin lebih pendek, lebih banyak wakeup idle-sleep, tail latency lebih tinggi | core spin 100% saat idle | no-op tanpa dukungan SO_BUSY_POLL kernel |
