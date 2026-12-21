@@ -27,7 +27,7 @@ A cell is left blank when it does not apply (a required handle like `io` has no 
 
 | value | meaning |
 | :- | :- |
-| `.ASYNC` | one accept thread, one `io.async()` per connection. Best for low latency at moderate connection counts. |
+| `.ASYNC` | one accept thread, one `io.async()` per connection. Best for low latency at moderate connection counts. On `zix.Http1`: `workers` threads, idle connections parked without a thread. |
 | `.EPOLL` | shared-nothing: each worker owns one SO_REUSEPORT listener plus one epoll instance. Best for very high connection counts. Linux-only, `run()` returns `error.ZixDispatchModelUnsupported` elsewhere. |
 | `.URING` | shared-nothing io_uring: same per-core topology as `.EPOLL`, completion-based so most syscalls are batched away. Linux-only, probes the ring at startup and folds to `.EPOLL` when io_uring is unavailable. |
 
@@ -40,7 +40,7 @@ A cell is left blank when it does not apply (a required handle like `io` has no 
 | port | required | bind port, must be non-zero | | | | | zero is not validated: binds a kernel-chosen ephemeral port |
 | dispatch_model | required | concurrency model (see table above) | picks the whole strategy | `.EPOLL`/`.URING` for high connection counts on Linux | | | wrong model caps throughput, off Linux only `.ASYNC` runs |
 | kernel_backlog | 1024 | TCP listen backlog before accept() | kernel accept queue depth | raise under bursty connection storms | new connections dropped during a burst | more kernel memory for the queue | too low drops connections during spikes |
-| workers | 0 | accept thread count, 0 = cpu_count | parallelism across cores | leave 0 (auto), or pin a count | fewer cores used | oversubscription and context-switching | ignored by `.ASYNC` |
+| workers | 0 | worker count, 0 = cpu_count | parallelism across cores | leave 0 (auto), or pin a count | fewer cores used | oversubscription and context-switching | an open SSE or WebSocket connection holds one worker under `.ASYNC` |
 | worker_stack_size_bytes | 1048576 | worker thread stack for the .EPOLL/.URING handler threads. On `zix.Http1` the field is accepted but not applied yet | per-thread RSS (demand-paged) | raise for deep handlers or large stack locals, lower to trim RSS | stack overflow in deep handlers | wasted RSS per worker | cost is low until the depth is used |
 | compress_worker_stack_size_bytes | 2097152 | worker stack when compression is on, applied as a floor: effective stack is max(worker_stack_size_bytes, this). On `zix.Http1` the field is accepted but not applied yet | per-thread RSS under .EPOLL/.URING with compression | raise if a compressing handler needs more | the brotli decoder keeps about 32 KB of tables on the stack, a small stack can overflow | wasted RSS per worker | no effect when compression is off |
 | busy_poll_us | 50 | SO_BUSY_POLL spin window in microseconds for accepted connections (.EPOLL) | hot, kernel busy-spins before sleeping the worker | raise to cut tail latency under load, 0 to save idle CPU | shorter spin, more idle-sleep wakeups, higher tail latency | cores spin at 100% when idle | no-op without kernel SO_BUSY_POLL support |
