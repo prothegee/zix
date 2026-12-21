@@ -136,7 +136,19 @@ __**Update:**__
       not applied yet.
     - `max_entries` and `max_value_bytes` are replaced by `cache_max_entries` and
       `cache_max_value_bytes`.
-    - `.ASYNC` copies every `Config` field onto each connection.
+    - `.ASYNC` serves on a fixed group of `workers` threads (0 = cpu_count, was ignored) and
+      parks idle keep-alive connections in `epoll` or `kqueue`, where they hold no thread:
+        - Fixed: memory leaked on every accepted connection, and an idle connection could keep
+          new ones waiting once every pool thread was taken.
+        - Fixed: any accept error ended the server. It is logged at WARN now, and the next
+          accept waits 10 ms when descriptors or memory ran out.
+        - Fixed: canceling `run()` left open connections running and reported a failure. It
+          ends them now and returns without an error.
+        - Breaking: the io `async_limit` no longer caps it. Use `workers` or
+          `concurrent_limit`.
+        - Breaking: `ZixHttp1_Server_AcceptFailed` is removed, and
+          `ZixHttp1_Server_AsyncSetupFailed` is new.
+        - An SSE or WebSocket connection holds one worker until it ends.
     - `.EPOLL` and `.URING` install `send_date_header`, `max_response_headers`,
       `handler_timeout_ms`, `max_request_body`, and `large_body_recv_buf` per worker.
       The per-connection buffer follows `max_recv_buf` (was a fixed 16 KiB).
@@ -144,9 +156,8 @@ __**Update:**__
     - `response_cache` is active on `.ASYNC`, `.EPOLL`, and `.URING`:
         - `.EPOLL` and `.URING` build one cache per worker and free it when the
           worker ends.
-        - `.ASYNC` builds one cache per io pool thread (`utils/cache/async.zig`).
-          The caches are freed when the accept loop ends, and a cache an open
-          connection still uses is freed when that connection ends.
+        - `.ASYNC` builds one cache per worker (`utils/cache/async.zig`), freed when the
+          server ends.
         - `cache_max_total_bytes` is not part of `zix.Http1` `Config`.
     - `.IOCP` and `.KQUEUE` return `error.ZixHttp1_Server_DispatchModel_NotSupported`
       from `run()`. `run()` lists every dispatch model, so a new model does not
@@ -175,9 +186,7 @@ __**Update:**__
       are ported.
     - `http1_manual_concurrent`, `http1_sse`, `http1_cache`, and `http1_compression`
       are ported.
-    - `http1_manual_concurrent` caps the io with `async_limit`, not `concurrent_limit`.
-      `.ASYNC` dispatches through `io.async()`, and `concurrent_limit` only caps
-      `io.concurrent()`, so the old limit had no effect.
+    - `http1_manual_concurrent` caps the `.ASYNC` workers with the io `concurrent_limit`.
     - `http1_sse` embeds its HTML page, so it runs from any directory.
     - `http1_cache` uses `res.sendFromCache` and `res.sendCached`.
     - `http1_compression` uses `res.sendNegotiated` and `zix.utils.compression.encode`.
