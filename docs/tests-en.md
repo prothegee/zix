@@ -69,20 +69,47 @@ Since 0.6.x these tests live in each source file under `src/zix/tcp/` and run th
 
 ### zix.Udp
 
+Since 0.6.x these tests live in each source file under `src/zix/udp/` and run through `src/zix/test.zig` (`zig build zix-unit_edge-test`). They also cover what the old integration, behaviour, and edge UDP files did. The client tests land with `zix.Client.Udp`.
+
 | Module | Coverage |
 | :- | :- |
-| `udp/config.zig` | `refAllDecls` + defaults: `UdpServerConfig`, `UdpClientConfig`, `allow_args` default, and `Endianness` enum backing values |
-| `udp/packet.zig` | `refAllDecls` + behavioral: NATIVE no-op, u8 array not swapped, LITTLE/BIG round-trip, non-native swaps integers and float array elements, `FeedbackResult` all variants |
-| `udp/server.zig` | `refAllDecls` + behavioral: port zero -> `error.ZixPortNotConfigured`, nonzero port succeeds, config fields preserved |
-| `udp/client.zig` | `refAllDecls` |
+| `udp/Udp.zig` | every re-export (Server, Raw, ServerConfig, DispatchModel, Endianness, FeedbackResult, toEndian, HandlerFn, Sink), has no Client, a zero port rejected through the namespace |
+| `udp/Config.zig` | every default, explicit overrides, a zero port kept by the record, a negative `poll_timeout_ms`, the u32 max `conn_timeout_ms` |
+| `udp/args.zig` | parsePort (valid, past the u16 max, malformed, negative, empty), `--ip` and `--port` overrides, a bad or missing value keeps the config, unknown flags ignored, the last repeated port wins, a port override of 0 |
+| `udp/log.zig` | logSystem writes to the attached logger, respects the console level, falls back to std.log, warnPacket without a logger is dropped |
+| `udp/endianness.zig` | backing values NATIVE 0, LITTLE 1, BIG 2, exactly three members |
+| `udp/packet.zig` | NATIVE and the host order are no-ops, u8 arrays and bool fields left alone, integer, float, and array fields swapped, LITTLE and BIG round-trip |
+| `udp/feedback.zig` | ACK 0x06, NACK 0x15, the three FeedbackResult tags |
+| `udp/ClientRecord.zig` | keeps the peer address and index, a different port is a different peer, an IPv6 peer |
+| `udp/server.zig` | PortNotConfigured, config kept, port override, pollInterval edges, fmtAddr, trackClient, checkDisconnections, snapshotPeers, run is ResolveFailed and BindFailed, loopback: echo, ACK, NACK, a silent drop, a broadcast relay |
+| `udp/handler.zig` | a HandlerFn replies through the sink or replies nothing |
+| `udp/Sink.zig` | reply and replyTo queue, the bytes are copied, a full batch flushes first, a reply past the buffer or a failed flush is dropped |
+| `udp/serve.zig` | serveDatagram hands over the bytes and the peer, replies to the sender, passes an empty datagram |
+| `udp/raw.zig` | PortNotConfigured, config kept, port override, IOCP, KQUEUE, and EPOLL off Linux are DispatchModelUnsupported, ParseFailed, BindFailed on EPOLL and URING, OutOfMemory, the `.ASYNC` error mapping keeps every condition name, loopback echo until canceled |
+| `udp/datagram/address.zig` | IPv4-mapped and native IPv6 round-trip, big-endian port, parseBind and its ParseFailed cases |
+| `udp/datagram/Datagram.zig` | keeps the payload view and the sender port, an empty payload |
+| `udp/datagram/PortableSink.zig` | keeps the socket and io |
+| `udp/datagram/socket.zig` | open binds, clears IPV6_V6ONLY, sets SO_REUSEPORT, two sockets share a port, BindFailed on a taken port and a non-local address, ParseFailed on a host name, buffer sizes |
+| `udp/datagram/gso.zig` | control message layout, groupLen limits, probe, sendSegments on the wire and on a bad descriptor |
+| `udp/datagram/RecvBatch.zig` | slot layout, OutOfMemory frees the rest, recv, recvNow on an empty socket, the receive timeout, RecvFailed on a bad descriptor, truncation to the slot, the private error mapping |
+| `udp/datagram/SendBatch.zig` | queue, reserve, and commit limits, OutOfMemory frees the rest, flush with sendmmsg, GSO, a portable sink, and a ring, SendFailed on a bad descriptor, the private error mapping |
+| `udp/dispatch/WorkerCtx.zig` | failSetup sets failed and stops the group, stopped follows the shared flag |
+| `udp/dispatch/async.zig` | socket and batch errors keep their condition name, ParseFailed, BindFailed, OutOfMemory, loopback echo until canceled on both loops, a full batch flushed mid-handler |
+| `udp/dispatch/epoll.zig` (Linux) | workerCount, socket errors keep their condition name, ParseFailed, BindFailed, OutOfMemory, serveWorker echoes, returns once stop is set, fails setup without memory |
+| `udp/dispatch/uring.zig` (Linux) | workerCount, ring constants, parseMultishot edges, one-shot receive, socket errors keep their condition name, ParseFailed, BindFailed, OutOfMemory, serveWorker echoes, returns once stop is set, fails setup without memory |
 
 ### zix.Uds
 
+Since 0.6.x these tests live in each source file under `src/zix/uds/` and run through `src/zix/test.zig` (`zig build zix-unit_edge-test`). They also cover what the old integration, behaviour, and edge UDS files did. The client tests land with `zix.Client.Uds`.
+
 | Module | Coverage |
 | :- | :- |
-| `uds/config.zig` | `refAllDecls` + defaults: `UdsServerConfig` (kernel_backlog=128, max_recv_buf=4096), `UdsClientConfig` |
-| `uds/server.zig` | `refAllDecls` + behavioral: empty path -> `error.ZixPathEmpty`, valid path succeeds and deinit is safe |
-| `uds/client.zig` | `refAllDecls` |
+| `uds/Uds.zig` | the exported names, ServerConfig identity, HandlerFn shape, echoHandler matches HandlerFn, an empty path rejected through the namespace |
+| `uds/Config.zig` | defaults (kernel_backlog 128, max_recv_buf 4096, timeouts 0, logger null), explicit overrides, the u31 and u32 max, an empty path kept by the record |
+| `uds/frame.zig` | 4-byte big-endian header, round-trip, frames in order, an empty payload, TooLarge, Closed on a truncated header or payload, WriteFailed |
+| `uds/handler.zig` | echoHandler echoes frames in order, an empty frame, a payload at the 4096 cap, closes past the cap, returns when the peer closes or on a truncated header |
+| `uds/serve.zig` | msToTimeval, applyConnTimeout (Linux), logSystem, PathInvalid, ListenFailed, a loopback echo, the socket file removed on cancel |
+| `uds/Server.zig` | PathEmpty, handler and timeouts kept, MaxRecvBufZero, ListenFailed, PathInvalid, error mapping, `run()` echoes a frame over a real socket (Linux) |
 
 ### zix.Channel
 
@@ -505,30 +532,11 @@ Drives the real router path over a socketpair, so what is asserted is the bytes 
 
 ### tests/integration/udp/
 
-#### `config_test.zig`
-
-| Test | What it verifies |
-| :- | :- |
-| `UdpServer.init` valid config | init with real ip and port succeeds |
-| `UdpServer.init` port zero | returns `error.ZixPortNotConfigured` |
-| `UdpClient.init` zero bind_port | returns `error.ZixPortNotConfigured` before any socket call |
-
-#### `packet_test.zig`
-
-| Test | What it verifies |
-| :- | :- |
-| Round-trip LITTLE | `toEndian` -> `fromEndian` restores original bytes |
-| Round-trip BIG | same for BIG endian |
-| `FeedbackResult.packet` value | `.packet` variant stores and returns the full packet |
+Not wired in 0.6.x. These UDP cases now live in-file, see [Unit Tests: zix.Udp](#zixudp).
 
 ### tests/integration/uds/
 
-#### `config_test.zig`
-
-| Test | What it verifies |
-| :- | :- |
-| `UdsServer.init` valid path | succeeds and `deinit` is safe |
-| `HandlerFn` type check | `zix.Uds.echoHandler` satisfies `zix.Uds.HandlerFn` |
+Not wired in 0.6.x. These UDS cases now live in-file, see [Unit Tests: zix.Uds](#zixuds).
 
 ### tests/integration/logger/
 
@@ -684,41 +692,11 @@ RFC 10008 QUERY support through the public `zix.Http1` surface.
 
 ### tests/behaviour/udp/
 
-#### `config_test.zig`
-
-| Test | What it verifies |
-| :- | :- |
-| `UdpServerConfig` conn_timeout_ms | default 5000 |
-| `UdpServerConfig` poll_timeout_ms | default 2000 |
-| `UdpServerConfig` auto_ack | default false |
-| `UdpServerConfig` broadcast | default false |
-| `UdpServerConfig` endianness | default LITTLE |
-| `UdpServerConfig` allow_args | default false |
-| `Udp.DispatchModel` re-export | resolves to the shared dispatch enum |
-| `UdpClientConfig` endianness | default LITTLE |
-| `UdpClientConfig` recv_timeout_ms | default 0 (disabled) |
-
-#### `packet_test.zig`
-
-| Test | What it verifies |
-| :- | :- |
-| `toEndian` NATIVE is a no-op | bytes unchanged on any host |
-| u8 array fields never swapped | `id [4]u8` untouched by LITTLE and BIG |
-| Non-native swaps integer fields | `i32` field byte-swapped |
-| Non-native swaps float array elements | `[2]f64` elements each swapped |
+Not wired in 0.6.x. These UDP cases now live in-file, see [Unit Tests: zix.Udp](#zixudp).
 
 ### tests/behaviour/uds/
 
-#### `config_test.zig`
-
-| Test | What it verifies |
-| :- | :- |
-| `UdsServerConfig` backlog default | 128 |
-| `UdsServerConfig` max_recv_buf default | 4096 |
-| `UdsClientConfig` stores path | path field preserved |
-| UDS frame length header | 4-byte big-endian u32 encodes and decodes correctly |
-| UDS frame zero-length payload | encodes as four zero bytes |
-| UDS frame header size | always exactly 4 bytes |
+Not wired in 0.6.x. These UDS cases now live in-file, see [Unit Tests: zix.Uds](#zixuds).
 
 ### tests/behaviour/fix/
 
@@ -807,27 +785,11 @@ Not wired in 0.6.x. These TCP cases now live in-file, see [Unit Tests: zix.Tcp (
 
 ### tests/edge/udp/
 
-#### `config_test.zig`
-
-| Test | What it verifies |
-| :- | :- |
-| Port zero | `UdpServer.init` returns `error.ZixPortNotConfigured` |
-| Non-zero port | `UdpServer.init` succeeds |
-
-#### `packet_test.zig`
-
-| Test | What it verifies |
-| :- | :- |
-| `Endianness` enum backing values stable | NATIVE=0, LITTLE=1, BIG=2 |
-| `FeedbackResult` ack/nack are tag-only | active tag matches .ack and .nack |
+Not wired in 0.6.x. These UDP cases now live in-file, see [Unit Tests: zix.Udp](#zixudp).
 
 ### tests/edge/uds/
 
-#### `config_test.zig`
-
-| Test | What it verifies |
-| :- | :- |
-| Empty path -> `error.ZixPathEmpty` | `UdsServer.init(.{ .path = "" })` returns PathEmpty |
+Not wired in 0.6.x. These UDS cases now live in-file, see [Unit Tests: zix.Uds](#zixuds).
 
 ### tests/edge/logger/
 
