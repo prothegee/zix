@@ -6,7 +6,9 @@ Unix Domain Socket server and client. Same-host IPC only (no network routing).
 
 ## Status
 
-Implemented. See ADR-010 for design rationale.
+The server is implemented. See ADR-010 for design rationale.
+
+The client parts below describe the 0.5.x client. It moves to `zix.Client.Uds` and is not in 0.6.x yet.
 
 ---
 
@@ -15,7 +17,7 @@ Implemented. See ADR-010 for design rationale.
 - Explicit over implicit: same config pattern as `zix.Udp`.
 - Same-host IPC using stream sockets (connection-oriented).
 - Length-prefixed framing built into the default echo handler and the client API.
-- No cross-protocol dependencies: `src/uds/` has no import from `src/tcp/` or `src/udp/`.
+- No cross-protocol dependencies: `src/zix/uds/` has no import from `src/zix/tcp/` or `src/zix/udp/`.
 - Namespace follows the same pattern: `zix.Uds.Server`, `zix.Uds.Client`.
 
 ---
@@ -23,14 +25,16 @@ Implemented. See ADR-010 for design rationale.
 ## Source Layout
 
 ```
-src/uds/
-    config.zig   // UdsServerConfig, UdsClientConfig
-    server.zig   // UdsServer, HandlerFn, echoHandler
-    client.zig   // UdsClient
-    Uds.zig      // namespace aggregator
+src/zix/uds/
+    Config.zig   // ServerConfig
+    Server.zig   // init, deinit, run
+    serve.zig    // accept loop, connection timeouts
+    handler.zig  // HandlerFn, echoHandler
+    frame.zig    // readFrame, writeFrame
+    Uds.zig      // namespace
 ```
 
-Export from `src/lib.zig`:
+Export from `src/zix/lib.zig`:
 ```zig
 pub const Uds = @import("uds/Uds.zig");
 ```
@@ -106,7 +110,7 @@ sequenceDiagram
     participant H as HandlerFn task
 
     C->>S: Unix stream connect
-    S->>H: io.concurrent(handler, stream)
+    S->>H: connections.concurrent(handler, stream)
     Note over S: immediately back to accept()
 
     loop frame loop
@@ -124,7 +128,11 @@ sequenceDiagram
 
 | Error | Source | Meaning |
 | :- | :- | :- |
-| `error.ZixPathEmpty` | `Server.init()` | `config.path` is empty |
+| `ZixUds_Server_PathEmpty` | `Server.init()` | `config.path` is empty |
+| `ZixUds_Server_Unsupported` | `Server.init()`, `run()` | the target has no unix sockets |
+| `ZixUds_Server_MaxRecvBufZero` | `Server.run()` | `config.max_recv_buf` is 0 |
+| `ZixUds_Server_PathInvalid` | `Server.run()` | `config.path` does not fit a unix socket address |
+| `ZixUds_Server_ListenFailed` | `Server.run()` | bind or listen failed |
 | `error.ZixMessageTooLarge` | `Client.recvMsg()` | server frame payload exceeds caller's `buf.len` |
 | `error.ZixConnectionClosed` | `Client.recvMsg()` | server closed the connection mid-frame |
 
@@ -149,7 +157,7 @@ sequenceDiagram
 
 ## Logger Integration
 
-`UdsServerConfig.logger: ?*Logger = null`. When non-null:
+`ServerConfig.logger: ?*Logger = null`. When non-null:
 - `system(.INFO, "uds", ...)` on bind, accepted connection, and shutdown.
 
 The server does not call `frame()` automatically: `frame()` is available for manual use inside `HandlerFn` implementations that want per-frame logging:
@@ -181,7 +189,7 @@ See `docs/hld-logger-en.md` for log line format and config details.
 
 ## Platform Support
 
-UDS stream sockets require `std.Io.net.has_unix_sockets == true`. This is true on Linux, macOS, and Windows 10 RS4+. WASI is not supported. Both `Server.init()` and `Client.connect()` emit `@compileError` on unsupported platforms.
+UDS stream sockets require `std.Io.net.has_unix_sockets == true`. This is true on Linux, macOS, and Windows 10 RS4+. WASI is not supported. On an unsupported target `Server.init()` returns `ZixUds_Server_Unsupported`.
 
 ---
 
