@@ -118,6 +118,16 @@ fn closeSockets(fds: []const std.posix.socket_t) void {
     for (fds) |fd| socket.close(fd);
 }
 
+/// Map a socket error onto the same condition of this module.
+fn socketError(err: socket.Error) Error {
+    return switch (err) {
+        error.ZixUdp_Socket_ParseFailed => Error.ZixUdp_Uring_ParseFailed,
+        error.ZixUdp_Socket_SocketFailed => Error.ZixUdp_Uring_SocketFailed,
+        error.ZixUdp_Socket_ReusePortFailed => Error.ZixUdp_Uring_ReusePortFailed,
+        error.ZixUdp_Socket_BindFailed => Error.ZixUdp_Uring_BindFailed,
+    };
+}
+
 /// Close the sockets bound so far, log the failed bind, map its error.
 fn bindFailed(
     config: Config,
@@ -132,13 +142,7 @@ fn bindFailed(
         .{ config.ip, config.port, @errorName(err) },
     );
 
-    return switch (err) {
-        error.ZixUdp_Socket_ParseFailed => Error.ZixUdp_Uring_ResolveFailed,
-        error.ZixUdp_Socket_SocketFailed,
-        error.ZixUdp_Socket_ReusePortFailed,
-        error.ZixUdp_Socket_BindFailed,
-        => Error.ZixUdp_Uring_ListenFailed,
-    };
+    return socketError(err);
 }
 
 /// Bind one SO_REUSEPORT socket per entry of fds, in worker order.
@@ -542,10 +546,14 @@ fn serveWorker(comptime handler: HandlerFn, ctx: WorkerCtx) void {
 pub const Error = error {
     /// The target is not Linux
     ZixUdp_Uring_DispatchModelUnsupported,
-    /// config.ip is not an IP address
-    ZixUdp_Uring_ResolveFailed,
-    /// bind of one worker socket failed
-    ZixUdp_Uring_ListenFailed,
+    /// E.Q.: error.ZixUdp_Socket_ParseFailed
+    ZixUdp_Uring_ParseFailed,
+    /// E.Q.: error.ZixUdp_Socket_SocketFailed
+    ZixUdp_Uring_SocketFailed,
+    /// E.Q.: error.ZixUdp_Socket_ReusePortFailed
+    ZixUdp_Uring_ReusePortFailed,
+    /// E.Q.: error.ZixUdp_Socket_BindFailed
+    ZixUdp_Uring_BindFailed,
     /// No memory for the socket or thread tables
     ZixUdp_Uring_OutOfMemory,
     /// A worker thread could not start
@@ -568,8 +576,10 @@ pub const Error = error {
 /// Return:
 /// - void when every worker stops cleanly
 /// - Error.ZixUdp_Uring_DispatchModelUnsupported when the target is not Linux
-/// - Error.ZixUdp_Uring_ResolveFailed when config.ip is not an IP address
-/// - Error.ZixUdp_Uring_ListenFailed when a worker socket cannot bind
+/// - Error.ZixUdp_Uring_ParseFailed when config.ip is not an IP address
+/// - Error.ZixUdp_Uring_SocketFailed when a worker socket cannot be created
+/// - Error.ZixUdp_Uring_ReusePortFailed when SO_REUSEPORT is refused
+/// - Error.ZixUdp_Uring_BindFailed when a worker socket cannot bind
 /// - Error.ZixUdp_Uring_OutOfMemory when the tables cannot be allocated
 /// - Error.ZixUdp_Uring_SpawnFailed when a worker thread cannot start
 /// - Error.ZixUdp_Uring_SetupFailed when a worker loop cannot set up or run
@@ -794,6 +804,25 @@ fn testMultishotBuf(buf: []u8, namelen: u32, port: u16, payload: []const u8) usi
     return payload_off + payload.len;
 }
 
+test "zix udp: uring, socketError keeps the condition name" {
+    try std.testing.expectEqual(
+        Error.ZixUdp_Uring_ParseFailed,
+        socketError(error.ZixUdp_Socket_ParseFailed),
+    );
+    try std.testing.expectEqual(
+        Error.ZixUdp_Uring_SocketFailed,
+        socketError(error.ZixUdp_Socket_SocketFailed),
+    );
+    try std.testing.expectEqual(
+        Error.ZixUdp_Uring_ReusePortFailed,
+        socketError(error.ZixUdp_Socket_ReusePortFailed),
+    );
+    try std.testing.expectEqual(
+        Error.ZixUdp_Uring_BindFailed,
+        socketError(error.ZixUdp_Socket_BindFailed),
+    );
+}
+
 test "zix udp: uring, workerCount keeps an explicit count" {
     try std.testing.expectEqual(@as(usize, 3), workerCount(3));
 }
@@ -909,7 +938,7 @@ test "zix udp: uring, waitOnce with nothing in flight times out" {
     try std.testing.expect(waitOnce(&ring));
 }
 
-test "zix udp: uring, run with a non-IP address is ResolveFailed" {
+test "zix udp: uring, run with a non-IP address is ParseFailed" {
     if (comptime !IS_LINUX) return error.SkipZigTest;
 
     // Console off: the expected error line must not reach std.log.err.
@@ -917,12 +946,12 @@ test "zix udp: uring, run with a non-IP address is ResolveFailed" {
     defer logger.deinit();
 
     try std.testing.expectError(
-        Error.ZixUdp_Uring_ResolveFailed,
+        Error.ZixUdp_Uring_ParseFailed,
         run(testEcho, testConfig("not-an-ip", 9100, &logger)),
     );
 }
 
-test "zix udp: uring, run on a non-local address is ListenFailed" {
+test "zix udp: uring, run on a non-local address is BindFailed" {
     if (comptime !IS_LINUX) return error.SkipZigTest;
 
     var logger = try Logger.init(std.testing.allocator, .{});
@@ -931,7 +960,7 @@ test "zix udp: uring, run on a non-local address is ListenFailed" {
     var config = testConfig("192.0.2.1", 9100, &logger);
     config.workers = 2;
 
-    try std.testing.expectError(Error.ZixUdp_Uring_ListenFailed, run(testEcho, config));
+    try std.testing.expectError(Error.ZixUdp_Uring_BindFailed, run(testEcho, config));
 }
 
 test "zix udp: uring, run without memory for the tables is OutOfMemory" {

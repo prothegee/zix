@@ -99,13 +99,39 @@ fn setRecvTimeout(fd: std.posix.socket_t, ms: u32) void {
     };
 }
 
+/// Map a socket error onto the same condition of this module.
+fn socketError(err: socket.Error) Error {
+    return switch (err) {
+        error.ZixUdp_Socket_ParseFailed => Error.ZixUdp_Async_ParseFailed,
+        error.ZixUdp_Socket_SocketFailed => Error.ZixUdp_Async_SocketFailed,
+        error.ZixUdp_Socket_ReusePortFailed => Error.ZixUdp_Async_ReusePortFailed,
+        error.ZixUdp_Socket_BindFailed => Error.ZixUdp_Async_BindFailed,
+    };
+}
+
+/// Map a send batch error onto the same condition of this module.
+fn sendBatchError(err: SendBatch.Error) Error {
+    return switch (err) {
+        error.ZixUdp_SendBatch_OutOfMemory => Error.ZixUdp_Async_OutOfMemory,
+        error.ZixUdp_SendBatch_SendFailed => Error.ZixUdp_Async_SendFailed,
+    };
+}
+
+/// Map a receive batch error onto the same condition of this module.
+fn recvBatchError(err: RecvBatch.Error) Error {
+    return switch (err) {
+        error.ZixUdp_RecvBatch_OutOfMemory => Error.ZixUdp_Async_OutOfMemory,
+        error.ZixUdp_RecvBatch_RecvFailed => Error.ZixUdp_Async_RecvFailed,
+    };
+}
+
 /// Open the raw socket of the Linux loop.
 fn openSocket(config: Config) Error!std.posix.socket_t {
     return socket.open(config.ip, config.port, config.reuse_address) catch |err| switch (err) {
         error.ZixUdp_Socket_ParseFailed => {
             log.logSystem(config, .ERROR, "the address is not usable: {s}", .{config.ip});
 
-            return Error.ZixUdp_Async_ResolveFailed;
+            return socketError(err);
         },
         error.ZixUdp_Socket_SocketFailed,
         error.ZixUdp_Socket_ReusePortFailed,
@@ -118,7 +144,7 @@ fn openSocket(config: Config) Error!std.posix.socket_t {
                 .{ config.ip, config.port, @errorName(err) },
             );
 
-            return Error.ZixUdp_Async_BindFailed;
+            return socketError(err);
         },
     };
 }
@@ -131,11 +157,7 @@ fn initSendBatch(config: Config) Error!SendBatch {
         config.allocator,
         config.send_batch,
         buf_bytes,
-    ) catch |err| switch (err) {
-        error.ZixUdp_SendBatch_OutOfMemory,
-        error.ZixUdp_SendBatch_SendFailed,
-        => Error.ZixUdp_Async_OutOfMemory,
-    };
+    ) catch |err| sendBatchError(err);
 }
 
 /// Linux loop: a recvmmsg batch in, the handler per datagram, sendmmsg out.
@@ -161,11 +183,7 @@ fn runBatched(comptime handler: HandlerFn, config: Config) Error!void {
         config.allocator,
         config.recv_batch,
         config.max_recv_buf,
-    ) catch |err| switch (err) {
-        error.ZixUdp_RecvBatch_OutOfMemory,
-        error.ZixUdp_RecvBatch_RecvFailed,
-        => return Error.ZixUdp_Async_OutOfMemory,
-    };
+    ) catch |err| return recvBatchError(err);
     defer rx.deinit();
 
     var tx = try initSendBatch(config);
@@ -212,7 +230,7 @@ fn runPortable(comptime handler: HandlerFn, config: Config) Error!void {
         else => {
             log.logSystem(config, .ERROR, "the address is not usable: {s}", .{config.ip});
 
-            return Error.ZixUdp_Async_ResolveFailed;
+            return Error.ZixUdp_Async_ParseFailed;
         },
     };
 
@@ -279,11 +297,22 @@ fn runPortable(comptime handler: HandlerFn, config: Config) Error!void {
 
 pub const Error = error {
     /// config.ip is not an IP address
-    ZixUdp_Async_ResolveFailed,
+    /// E.Q.: error.ZixUdp_Socket_ParseFailed
+    ZixUdp_Async_ParseFailed,
+    /// E.Q.: error.ZixUdp_Socket_SocketFailed
+    ZixUdp_Async_SocketFailed,
+    /// E.Q.: error.ZixUdp_Socket_ReusePortFailed
+    ZixUdp_Async_ReusePortFailed,
     /// bind on config.ip:config.port failed
+    /// E.Q.: error.ZixUdp_Socket_BindFailed
     ZixUdp_Async_BindFailed,
     /// The receive or send batch could not be allocated
+    /// E.Q.: error.ZixUdp_RecvBatch_OutOfMemory, error.ZixUdp_SendBatch_OutOfMemory
     ZixUdp_Async_OutOfMemory,
+    /// E.Q.: error.ZixUdp_RecvBatch_RecvFailed
+    ZixUdp_Async_RecvFailed,
+    /// E.Q.: error.ZixUdp_SendBatch_SendFailed
+    ZixUdp_Async_SendFailed,
 };
 
 /// Serve raw datagrams on one worker until config.io cancels the loop.
@@ -294,7 +323,9 @@ pub const Error = error {
 ///
 /// Return:
 /// - void when config.io cancels the loop
-/// - Error.ZixUdp_Async_ResolveFailed when config.ip is not an IP address
+/// - Error.ZixUdp_Async_ParseFailed when config.ip is not an IP address
+/// - Error.ZixUdp_Async_SocketFailed when the socket cannot be created
+/// - Error.ZixUdp_Async_ReusePortFailed when SO_REUSEPORT is refused
 /// - Error.ZixUdp_Async_BindFailed when the bind fails
 /// - Error.ZixUdp_Async_OutOfMemory when a batch cannot be allocated
 pub fn run(comptime handler: HandlerFn, config: Config) Error!void {
@@ -385,6 +416,47 @@ fn testExchange(client: std.Io.net.Socket, port: u16, bytes: []const u8, out: []
     return error.TestNoReply;
 }
 
+test "zix udp: async, socketError keeps the condition name" {
+    try std.testing.expectEqual(
+        Error.ZixUdp_Async_ParseFailed,
+        socketError(error.ZixUdp_Socket_ParseFailed),
+    );
+    try std.testing.expectEqual(
+        Error.ZixUdp_Async_SocketFailed,
+        socketError(error.ZixUdp_Socket_SocketFailed),
+    );
+    try std.testing.expectEqual(
+        Error.ZixUdp_Async_ReusePortFailed,
+        socketError(error.ZixUdp_Socket_ReusePortFailed),
+    );
+    try std.testing.expectEqual(
+        Error.ZixUdp_Async_BindFailed,
+        socketError(error.ZixUdp_Socket_BindFailed),
+    );
+}
+
+test "zix udp: async, sendBatchError keeps the condition name" {
+    try std.testing.expectEqual(
+        Error.ZixUdp_Async_OutOfMemory,
+        sendBatchError(error.ZixUdp_SendBatch_OutOfMemory),
+    );
+    try std.testing.expectEqual(
+        Error.ZixUdp_Async_SendFailed,
+        sendBatchError(error.ZixUdp_SendBatch_SendFailed),
+    );
+}
+
+test "zix udp: async, recvBatchError keeps the condition name" {
+    try std.testing.expectEqual(
+        Error.ZixUdp_Async_OutOfMemory,
+        recvBatchError(error.ZixUdp_RecvBatch_OutOfMemory),
+    );
+    try std.testing.expectEqual(
+        Error.ZixUdp_Async_RecvFailed,
+        recvBatchError(error.ZixUdp_RecvBatch_RecvFailed),
+    );
+}
+
 test "zix udp: async, setRecvTimeout splits seconds and microseconds" {
     if (comptime !IS_LINUX) return error.SkipZigTest;
 
@@ -417,7 +489,7 @@ test "zix udp: async, setBusyPoll with zero is a no-op" {
     setBusyPoll(fd, 0);
 }
 
-test "zix udp: async, run with a non-IP address is ResolveFailed" {
+test "zix udp: async, run with a non-IP address is ParseFailed" {
     // Console off: the expected error line must not reach std.log.err.
     var logger = try Logger.init(std.testing.allocator, .{});
     defer logger.deinit();
@@ -425,7 +497,7 @@ test "zix udp: async, run with a non-IP address is ResolveFailed" {
     var config = testConfig(9100, &logger);
     config.ip = "not-an-ip";
 
-    try std.testing.expectError(Error.ZixUdp_Async_ResolveFailed, run(testEcho, config));
+    try std.testing.expectError(Error.ZixUdp_Async_ParseFailed, run(testEcho, config));
 }
 
 test "zix udp: async, run on a non-local address is BindFailed" {

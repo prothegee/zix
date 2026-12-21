@@ -89,6 +89,16 @@ fn closeSockets(fds: []const std.posix.socket_t) void {
     for (fds) |fd| socket.close(fd);
 }
 
+/// Map a socket error onto the same condition of this module.
+fn socketError(err: socket.Error) Error {
+    return switch (err) {
+        error.ZixUdp_Socket_ParseFailed => Error.ZixUdp_Epoll_ParseFailed,
+        error.ZixUdp_Socket_SocketFailed => Error.ZixUdp_Epoll_SocketFailed,
+        error.ZixUdp_Socket_ReusePortFailed => Error.ZixUdp_Epoll_ReusePortFailed,
+        error.ZixUdp_Socket_BindFailed => Error.ZixUdp_Epoll_BindFailed,
+    };
+}
+
 /// Close the sockets bound so far, log the failed bind, map its error.
 fn bindFailed(
     config: Config,
@@ -103,13 +113,7 @@ fn bindFailed(
         .{ config.ip, config.port, @errorName(err) },
     );
 
-    return switch (err) {
-        error.ZixUdp_Socket_ParseFailed => Error.ZixUdp_Epoll_ResolveFailed,
-        error.ZixUdp_Socket_SocketFailed,
-        error.ZixUdp_Socket_ReusePortFailed,
-        error.ZixUdp_Socket_BindFailed,
-        => Error.ZixUdp_Epoll_ListenFailed,
-    };
+    return socketError(err);
 }
 
 /// Bind one SO_REUSEPORT socket per entry of fds, in worker order.
@@ -188,10 +192,14 @@ fn loop(
 pub const Error = error {
     /// The target is not Linux
     ZixUdp_Epoll_DispatchModelUnsupported,
-    /// config.ip is not an IP address
-    ZixUdp_Epoll_ResolveFailed,
-    /// bind of one worker socket failed
-    ZixUdp_Epoll_ListenFailed,
+    /// E.Q.: error.ZixUdp_Socket_ParseFailed
+    ZixUdp_Epoll_ParseFailed,
+    /// E.Q.: error.ZixUdp_Socket_SocketFailed
+    ZixUdp_Epoll_SocketFailed,
+    /// E.Q.: error.ZixUdp_Socket_ReusePortFailed
+    ZixUdp_Epoll_ReusePortFailed,
+    /// E.Q.: error.ZixUdp_Socket_BindFailed
+    ZixUdp_Epoll_BindFailed,
     /// No memory for the socket or thread tables
     ZixUdp_Epoll_OutOfMemory,
     /// A worker thread could not start
@@ -295,8 +303,10 @@ pub fn serveWorker(comptime handler: HandlerFn, ctx: WorkerCtx) void {
 /// Return:
 /// - void when every worker stops cleanly
 /// - Error.ZixUdp_Epoll_DispatchModelUnsupported when the target is not Linux
-/// - Error.ZixUdp_Epoll_ResolveFailed when config.ip is not an IP address
-/// - Error.ZixUdp_Epoll_ListenFailed when a worker socket cannot bind
+/// - Error.ZixUdp_Epoll_ParseFailed when config.ip is not an IP address
+/// - Error.ZixUdp_Epoll_SocketFailed when a worker socket cannot be created
+/// - Error.ZixUdp_Epoll_ReusePortFailed when SO_REUSEPORT is refused
+/// - Error.ZixUdp_Epoll_BindFailed when a worker socket cannot bind
 /// - Error.ZixUdp_Epoll_OutOfMemory when the tables cannot be allocated
 /// - Error.ZixUdp_Epoll_SpawnFailed when a worker thread cannot start
 /// - Error.ZixUdp_Epoll_SetupFailed when a worker loop cannot set up or run
@@ -475,6 +485,25 @@ fn testRoundtrip(port: u16, bytes: []const u8, out: []u8) ![]u8 {
     return message.data;
 }
 
+test "zix udp: epoll, socketError keeps the condition name" {
+    try std.testing.expectEqual(
+        Error.ZixUdp_Epoll_ParseFailed,
+        socketError(error.ZixUdp_Socket_ParseFailed),
+    );
+    try std.testing.expectEqual(
+        Error.ZixUdp_Epoll_SocketFailed,
+        socketError(error.ZixUdp_Socket_SocketFailed),
+    );
+    try std.testing.expectEqual(
+        Error.ZixUdp_Epoll_ReusePortFailed,
+        socketError(error.ZixUdp_Socket_ReusePortFailed),
+    );
+    try std.testing.expectEqual(
+        Error.ZixUdp_Epoll_BindFailed,
+        socketError(error.ZixUdp_Socket_BindFailed),
+    );
+}
+
 test "zix udp: epoll, workerCount keeps an explicit count" {
     try std.testing.expectEqual(@as(usize, 3), workerCount(3));
 }
@@ -487,7 +516,7 @@ test "zix udp: epoll, workerCount of 0 follows the available CPUs" {
     try std.testing.expectEqual(cpu_affinity.availableCpuCount(), workerCount(0));
 }
 
-test "zix udp: epoll, run with a non-IP address is ResolveFailed" {
+test "zix udp: epoll, run with a non-IP address is ParseFailed" {
     if (comptime !IS_LINUX) return error.SkipZigTest;
 
     // Console off: the expected error line must not reach std.log.err.
@@ -495,12 +524,12 @@ test "zix udp: epoll, run with a non-IP address is ResolveFailed" {
     defer logger.deinit();
 
     try std.testing.expectError(
-        Error.ZixUdp_Epoll_ResolveFailed,
+        Error.ZixUdp_Epoll_ParseFailed,
         run(testEcho, testConfig("not-an-ip", 9100, &logger)),
     );
 }
 
-test "zix udp: epoll, run on a non-local address is ListenFailed" {
+test "zix udp: epoll, run on a non-local address is BindFailed" {
     if (comptime !IS_LINUX) return error.SkipZigTest;
 
     var logger = try Logger.init(std.testing.allocator, .{});
@@ -509,7 +538,7 @@ test "zix udp: epoll, run on a non-local address is ListenFailed" {
     var config = testConfig("192.0.2.1", 9100, &logger);
     config.workers = 2;
 
-    try std.testing.expectError(Error.ZixUdp_Epoll_ListenFailed, run(testEcho, config));
+    try std.testing.expectError(Error.ZixUdp_Epoll_BindFailed, run(testEcho, config));
 }
 
 test "zix udp: epoll, run without memory for the tables is OutOfMemory" {

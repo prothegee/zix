@@ -63,13 +63,22 @@ fn unsupported(config: Config) Error {
     return Error.ZixUdp_Raw_DispatchModelUnsupported;
 }
 
+/// Map an .ASYNC error onto the same condition of this module.
+fn asyncError(err: async_model.Error) Error {
+    return switch (err) {
+        error.ZixUdp_Async_ParseFailed => Error.ZixUdp_Raw_ParseFailed,
+        error.ZixUdp_Async_SocketFailed => Error.ZixUdp_Raw_SocketFailed,
+        error.ZixUdp_Async_ReusePortFailed => Error.ZixUdp_Raw_ReusePortFailed,
+        error.ZixUdp_Async_BindFailed => Error.ZixUdp_Raw_BindFailed,
+        error.ZixUdp_Async_OutOfMemory => Error.ZixUdp_Raw_OutOfMemory,
+        error.ZixUdp_Async_RecvFailed => Error.ZixUdp_Raw_RecvFailed,
+        error.ZixUdp_Async_SendFailed => Error.ZixUdp_Raw_SendFailed,
+    };
+}
+
 /// Run the .ASYNC model, its errors mapped into this module's set.
 fn runAsync(comptime handler: HandlerFn, config: Config) Error!void {
-    return async_model.run(handler, config) catch |err| switch (err) {
-        error.ZixUdp_Async_ResolveFailed => Error.ZixUdp_Raw_ResolveFailed,
-        error.ZixUdp_Async_BindFailed => Error.ZixUdp_Raw_ListenFailed,
-        error.ZixUdp_Async_OutOfMemory => Error.ZixUdp_Raw_OutOfMemory,
-    };
+    return async_model.run(handler, config) catch |err| asyncError(err);
 }
 
 /// Run the .EPOLL model, its errors mapped into this module's set.
@@ -78,8 +87,10 @@ fn runEpoll(comptime handler: HandlerFn, config: Config) Error!void {
 
     return epoll_model.run(handler, config) catch |err| switch (err) {
         error.ZixUdp_Epoll_DispatchModelUnsupported => Error.ZixUdp_Raw_DispatchModelUnsupported,
-        error.ZixUdp_Epoll_ResolveFailed => Error.ZixUdp_Raw_ResolveFailed,
-        error.ZixUdp_Epoll_ListenFailed => Error.ZixUdp_Raw_ListenFailed,
+        error.ZixUdp_Epoll_ParseFailed => Error.ZixUdp_Raw_ParseFailed,
+        error.ZixUdp_Epoll_SocketFailed => Error.ZixUdp_Raw_SocketFailed,
+        error.ZixUdp_Epoll_ReusePortFailed => Error.ZixUdp_Raw_ReusePortFailed,
+        error.ZixUdp_Epoll_BindFailed => Error.ZixUdp_Raw_BindFailed,
         error.ZixUdp_Epoll_OutOfMemory => Error.ZixUdp_Raw_OutOfMemory,
         error.ZixUdp_Epoll_SpawnFailed => Error.ZixUdp_Raw_SpawnFailed,
         error.ZixUdp_Epoll_SetupFailed => Error.ZixUdp_Raw_SetupFailed,
@@ -92,8 +103,10 @@ fn runUring(comptime handler: HandlerFn, config: Config) Error!void {
 
     return uring_model.run(handler, config) catch |err| switch (err) {
         error.ZixUdp_Uring_DispatchModelUnsupported => Error.ZixUdp_Raw_DispatchModelUnsupported,
-        error.ZixUdp_Uring_ResolveFailed => Error.ZixUdp_Raw_ResolveFailed,
-        error.ZixUdp_Uring_ListenFailed => Error.ZixUdp_Raw_ListenFailed,
+        error.ZixUdp_Uring_ParseFailed => Error.ZixUdp_Raw_ParseFailed,
+        error.ZixUdp_Uring_SocketFailed => Error.ZixUdp_Raw_SocketFailed,
+        error.ZixUdp_Uring_ReusePortFailed => Error.ZixUdp_Raw_ReusePortFailed,
+        error.ZixUdp_Uring_BindFailed => Error.ZixUdp_Raw_BindFailed,
         error.ZixUdp_Uring_OutOfMemory => Error.ZixUdp_Raw_OutOfMemory,
         error.ZixUdp_Uring_SpawnFailed => Error.ZixUdp_Raw_SpawnFailed,
         error.ZixUdp_Uring_SetupFailed => Error.ZixUdp_Raw_SetupFailed,
@@ -107,16 +120,31 @@ pub const Error = error {
     /// config.port is 0
     ZixUdp_Raw_PortNotConfigured,
     /// The dispatch model cannot run here
+    /// E.Q.: error.ZixUdp_Epoll_DispatchModelUnsupported,
+    /// error.ZixUdp_Uring_DispatchModelUnsupported
     ZixUdp_Raw_DispatchModelUnsupported,
-    /// config.ip is not an IP address
-    ZixUdp_Raw_ResolveFailed,
-    /// bind of a server socket failed
-    ZixUdp_Raw_ListenFailed,
-    /// A batch or a worker table could not be allocated
+    /// E.Q.: error.ZixUdp_Async_ParseFailed, error.ZixUdp_Epoll_ParseFailed,
+    /// error.ZixUdp_Uring_ParseFailed
+    ZixUdp_Raw_ParseFailed,
+    /// E.Q.: error.ZixUdp_Async_SocketFailed, error.ZixUdp_Epoll_SocketFailed,
+    /// error.ZixUdp_Uring_SocketFailed
+    ZixUdp_Raw_SocketFailed,
+    /// E.Q.: error.ZixUdp_Async_ReusePortFailed, error.ZixUdp_Epoll_ReusePortFailed,
+    /// error.ZixUdp_Uring_ReusePortFailed
+    ZixUdp_Raw_ReusePortFailed,
+    /// E.Q.: error.ZixUdp_Async_BindFailed, error.ZixUdp_Epoll_BindFailed,
+    /// error.ZixUdp_Uring_BindFailed
+    ZixUdp_Raw_BindFailed,
+    /// E.Q.: error.ZixUdp_Async_OutOfMemory, error.ZixUdp_Epoll_OutOfMemory,
+    /// error.ZixUdp_Uring_OutOfMemory
     ZixUdp_Raw_OutOfMemory,
-    /// A worker thread could not start
+    /// E.Q.: error.ZixUdp_Async_RecvFailed
+    ZixUdp_Raw_RecvFailed,
+    /// E.Q.: error.ZixUdp_Async_SendFailed
+    ZixUdp_Raw_SendFailed,
+    /// E.Q.: error.ZixUdp_Epoll_SpawnFailed, error.ZixUdp_Uring_SpawnFailed
     ZixUdp_Raw_SpawnFailed,
-    /// A worker failed to set up or run its loop
+    /// E.Q.: error.ZixUdp_Epoll_SetupFailed, error.ZixUdp_Uring_SetupFailed
     ZixUdp_Raw_SetupFailed,
 };
 
@@ -187,8 +215,10 @@ pub fn Raw(comptime handler: HandlerFn) type {
         /// - void when the serve loop ends
         /// - Error.ZixUdp_Raw_DispatchModelUnsupported for .IOCP, .KQUEUE, or
         ///   .EPOLL and .URING off Linux
-        /// - Error.ZixUdp_Raw_ResolveFailed when config.ip is not an IP address
-        /// - Error.ZixUdp_Raw_ListenFailed when a bind fails
+        /// - Error.ZixUdp_Raw_ParseFailed when config.ip is not an IP address
+        /// - Error.ZixUdp_Raw_SocketFailed when a socket cannot be created
+        /// - Error.ZixUdp_Raw_ReusePortFailed when SO_REUSEPORT is refused
+        /// - Error.ZixUdp_Raw_BindFailed when a bind fails
         /// - Error.ZixUdp_Raw_OutOfMemory when a batch or table cannot be allocated
         /// - Error.ZixUdp_Raw_SpawnFailed when a worker thread cannot start
         /// - Error.ZixUdp_Raw_SetupFailed when a worker loop cannot set up or run
@@ -261,6 +291,37 @@ fn testFreePort() !u16 {
 /// run() of server, as a concurrent task body.
 fn testRun(server: *const EchoServer) Error!void {
     return server.run();
+}
+
+test "zix udp: Raw, asyncError keeps the condition name" {
+    try std.testing.expectEqual(
+        Error.ZixUdp_Raw_ParseFailed,
+        asyncError(error.ZixUdp_Async_ParseFailed),
+    );
+    try std.testing.expectEqual(
+        Error.ZixUdp_Raw_SocketFailed,
+        asyncError(error.ZixUdp_Async_SocketFailed),
+    );
+    try std.testing.expectEqual(
+        Error.ZixUdp_Raw_ReusePortFailed,
+        asyncError(error.ZixUdp_Async_ReusePortFailed),
+    );
+    try std.testing.expectEqual(
+        Error.ZixUdp_Raw_BindFailed,
+        asyncError(error.ZixUdp_Async_BindFailed),
+    );
+    try std.testing.expectEqual(
+        Error.ZixUdp_Raw_OutOfMemory,
+        asyncError(error.ZixUdp_Async_OutOfMemory),
+    );
+    try std.testing.expectEqual(
+        Error.ZixUdp_Raw_RecvFailed,
+        asyncError(error.ZixUdp_Async_RecvFailed),
+    );
+    try std.testing.expectEqual(
+        Error.ZixUdp_Raw_SendFailed,
+        asyncError(error.ZixUdp_Async_SendFailed),
+    );
 }
 
 test "zix udp: Raw, init with port zero is PortNotConfigured" {
@@ -349,7 +410,7 @@ test "zix udp: Raw, run with EPOLL off Linux is DispatchModelUnsupported" {
     try std.testing.expectError(Error.ZixUdp_Raw_DispatchModelUnsupported, server.run());
 }
 
-test "zix udp: Raw, run with a non-IP address is ResolveFailed" {
+test "zix udp: Raw, run with a non-IP address is ParseFailed" {
     var logger = try Logger.init(std.testing.allocator, .{});
     defer logger.deinit();
 
@@ -358,10 +419,10 @@ test "zix udp: Raw, run with a non-IP address is ResolveFailed" {
 
     const server = try TestServer.init(config, .{});
 
-    try std.testing.expectError(Error.ZixUdp_Raw_ResolveFailed, server.run());
+    try std.testing.expectError(Error.ZixUdp_Raw_ParseFailed, server.run());
 }
 
-test "zix udp: Raw, run EPOLL on a non-local address is ListenFailed" {
+test "zix udp: Raw, run EPOLL on a non-local address is BindFailed" {
     if (comptime !IS_LINUX) return error.SkipZigTest;
 
     var logger = try Logger.init(std.testing.allocator, .{});
@@ -374,10 +435,10 @@ test "zix udp: Raw, run EPOLL on a non-local address is ListenFailed" {
 
     const server = try TestServer.init(config, .{});
 
-    try std.testing.expectError(Error.ZixUdp_Raw_ListenFailed, server.run());
+    try std.testing.expectError(Error.ZixUdp_Raw_BindFailed, server.run());
 }
 
-test "zix udp: Raw, run URING on a non-local address is ListenFailed" {
+test "zix udp: Raw, run URING on a non-local address is BindFailed" {
     if (comptime !IS_LINUX) return error.SkipZigTest;
 
     var logger = try Logger.init(std.testing.allocator, .{});
@@ -390,7 +451,7 @@ test "zix udp: Raw, run URING on a non-local address is ListenFailed" {
 
     const server = try TestServer.init(config, .{});
 
-    try std.testing.expectError(Error.ZixUdp_Raw_ListenFailed, server.run());
+    try std.testing.expectError(Error.ZixUdp_Raw_BindFailed, server.run());
 }
 
 test "zix udp: Raw, run without memory is OutOfMemory" {
