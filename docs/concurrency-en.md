@@ -32,6 +32,8 @@ The gate is one shared predicate, `zix.utils.dispatch_support.isSupported`, that
 
 ## .ASYNC: Single Accept, io.async() Dispatch
 
+**`zix.Http1` differs since 0.6.x:** its `.ASYNC` runs `workers` threads (0 = cpu_count) and parks idle connections in `epoll` or `kqueue`, so there is no accept thread and no `io.async()` per connection. `workers` and the io `concurrent_limit` cap it, `async_limit` does not. An SSE or WebSocket connection holds one worker. See [`docs/hld-http1-en.md`](hld-http1-en.md). The rest of this section describes the other engines.
+
 One accept thread dispatches each accepted connection as a concurrent task via `io.async()`
 (non-blocking). The caller owns the `std.Io` backend. Best for low-latency workloads and
 long-lived connections (SSE, WebSocket), and the only model available on every platform.
@@ -54,7 +56,7 @@ Handler tasks (one per active connection):
 - You need an explicit `async_limit` (resource-constrained deployments).
   `concurrent_limit` does not apply: it only caps `io.concurrent()`.
 - `dispatch_model = .ASYNC` in the server config.
-- `workers` is ignored (there is always exactly one accept thread).
+- `workers` is ignored (there is always exactly one accept thread), except on `zix.Http1`.
 
 **Example** (`examples/http1_sse.zig`, `examples/http1_websocket.zig`):
 ```zig
@@ -69,7 +71,7 @@ var server = zix.Http1.Server.init(zix.Http1.Router(&[_]zix.Http1.Route{
 **Manual concurrency limit** (`examples/http1_manual_concurrent.zig`):
 ```zig
 var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{
-    .async_limit = std.Io.Limit.limited(4),
+    .concurrent_limit = std.Io.Limit.limited(4), // zix.Http1 workers, async_limit on the other engines
 });
 defer threaded.deinit();
 
@@ -214,8 +216,8 @@ Only byte-identical primitives are shared, in `src/multiplexers/`. Today that is
 | `dispatch_model = .ASYNC` | single accept, io.async() | 1 accept thread, io.async() per connection |
 | `dispatch_model = .EPOLL` | shared-nothing epoll workers | one worker per core, each with its own listener and epoll instance |
 | `dispatch_model = .URING` | shared-nothing io_uring workers | one worker per core, each with its own listener and ring |
-| `workers = 0` | cpu_count threads | worker count for `.EPOLL` and `.URING` on every engine, ignored by `.ASYNC` |
-| `workers = N` | N threads | explicit worker count for `.EPOLL` and `.URING`, ignored by `.ASYNC` |
+| `workers = 0` | cpu_count threads | worker count for `.EPOLL` and `.URING` on every engine, ignored by `.ASYNC` except on `zix.Http1` |
+| `workers = N` | N threads | explicit worker count for `.EPOLL` and `.URING`, ignored by `.ASYNC` except on `zix.Http1` |
 
 ---
 
