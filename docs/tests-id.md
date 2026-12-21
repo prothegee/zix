@@ -69,20 +69,47 @@ Sejak 0.6.x pengujian ini ada di setiap berkas sumber di bawah `src/zix/tcp/` da
 
 ### zix.Udp
 
+Sejak 0.6.x pengujian ini ada di setiap berkas sumber di bawah `src/zix/udp/` dan dijalankan lewat `src/zix/test.zig` (`zig build zix-unit_edge-test`). Pengujian ini juga mencakup isi berkas UDP integration, behaviour, dan edge yang lama. Pengujian client menyusul bersama `zix.Client.Udp`.
+
 | Modul | Cakupan |
 | :- | :- |
-| `udp/config.zig` | `refAllDecls` + default: `UdpServerConfig`, `UdpClientConfig`, default `allow_args`, dan nilai backing enum `Endianness` |
-| `udp/packet.zig` | `refAllDecls` + perilaku: NATIVE tanpa operasi, array u8 tidak ditukar, round-trip LITTLE/BIG, non-native menukar elemen integer dan float array, semua varian `FeedbackResult` |
-| `udp/server.zig` | `refAllDecls` + perilaku: port nol menghasilkan `error.ZixPortNotConfigured`, port bukan-nol berhasil, field konfigurasi tersimpan |
-| `udp/client.zig` | `refAllDecls` |
+| `udp/Udp.zig` | setiap re-export (Server, Raw, ServerConfig, DispatchModel, Endianness, FeedbackResult, toEndian, HandlerFn, Sink), tanpa Client, port nol ditolak lewat namespace |
+| `udp/Config.zig` | setiap default, override eksplisit, port nol disimpan apa adanya, `poll_timeout_ms` negatif, `conn_timeout_ms` u32 maksimum |
+| `udp/args.zig` | parsePort (valid, melewati u16 maksimum, salah bentuk, negatif, kosong), override `--ip` dan `--port`, nilai buruk atau hilang mempertahankan config, flag tak dikenal diabaikan, port berulang yang terakhir dipakai, override port ke 0 |
+| `udp/log.zig` | logSystem menulis ke logger yang terpasang, mengikuti level console, fallback ke std.log, warnPacket tanpa logger dibuang |
+| `udp/endianness.zig` | nilai backing NATIVE 0, LITTLE 1, BIG 2, tepat tiga anggota |
+| `udp/packet.zig` | NATIVE dan urutan byte host tanpa efek, array u8 dan field bool tidak disentuh, field integer, float, dan array ditukar, round-trip LITTLE dan BIG |
+| `udp/feedback.zig` | ACK 0x06, NACK 0x15, tiga tag FeedbackResult |
+| `udp/ClientRecord.zig` | menyimpan alamat peer dan index, port berbeda adalah peer berbeda, peer IPv6 |
+| `udp/server.zig` | PortNotConfigured, config tersimpan, override port, edge pollInterval, fmtAddr, trackClient, checkDisconnections, snapshotPeers, run adalah ResolveFailed dan BindFailed, loopback: echo, ACK, NACK, drop tanpa balasan, relay broadcast |
+| `udp/handler.zig` | HandlerFn membalas lewat sink atau tidak membalas |
+| `udp/Sink.zig` | reply dan replyTo masuk antrian, byte disalin, batch penuh di-flush dulu, balasan yang melewati buffer atau flush yang gagal dibuang |
+| `udp/serve.zig` | serveDatagram menyerahkan byte dan peer, membalas pengirim, meneruskan datagram kosong |
+| `udp/raw.zig` | PortNotConfigured, config tersimpan, override port, IOCP, KQUEUE, dan EPOLL di luar Linux adalah DispatchModelUnsupported, ParseFailed, BindFailed di EPOLL dan URING, OutOfMemory, pemetaan error `.ASYNC` mempertahankan setiap nama kondisi, echo loopback sampai di-cancel |
+| `udp/datagram/address.zig` | round-trip IPv4-mapped dan IPv6 native, port big-endian, parseBind dan kasus ParseFailed |
+| `udp/datagram/Datagram.zig` | menyimpan view payload dan port pengirim, payload kosong |
+| `udp/datagram/PortableSink.zig` | menyimpan socket dan io |
+| `udp/datagram/socket.zig` | open mem-bind, mematikan IPV6_V6ONLY, memasang SO_REUSEPORT, dua socket berbagi port, BindFailed pada port terpakai dan alamat non-lokal, ParseFailed pada nama host, ukuran buffer |
+| `udp/datagram/gso.zig` | layout control message, batas groupLen, probe, sendSegments di jaringan dan pada descriptor buruk |
+| `udp/datagram/RecvBatch.zig` | layout slot, OutOfMemory membebaskan sisanya, recv, recvNow pada socket kosong, receive timeout, RecvFailed pada descriptor buruk, pemotongan ke ukuran slot, pemetaan error privat |
+| `udp/datagram/SendBatch.zig` | batas queue, reserve, dan commit, OutOfMemory membebaskan sisanya, flush lewat sendmmsg, GSO, sink portable, dan ring, SendFailed pada descriptor buruk, pemetaan error privat |
+| `udp/dispatch/WorkerCtx.zig` | failSetup mengisi failed dan menghentikan group, stopped mengikuti flag bersama |
+| `udp/dispatch/async.zig` | error socket dan batch mempertahankan nama kondisinya, ParseFailed, BindFailed, OutOfMemory, echo loopback sampai di-cancel di kedua loop, batch penuh di-flush di tengah handler |
+| `udp/dispatch/epoll.zig` (Linux) | workerCount, error socket mempertahankan nama kondisinya, ParseFailed, BindFailed, OutOfMemory, serveWorker melakukan echo, kembali setelah stop diisi, setup gagal tanpa memori |
+| `udp/dispatch/uring.zig` (Linux) | workerCount, konstanta ring, edge parseMultishot, receive one-shot, error socket mempertahankan nama kondisinya, ParseFailed, BindFailed, OutOfMemory, serveWorker melakukan echo, kembali setelah stop diisi, setup gagal tanpa memori |
 
 ### zix.Uds
 
+Sejak 0.6.x pengujian ini ada di setiap berkas sumber di bawah `src/zix/uds/` dan dijalankan lewat `src/zix/test.zig` (`zig build zix-unit_edge-test`). Pengujian ini juga mencakup isi berkas UDS integration, behaviour, dan edge yang lama. Pengujian client menyusul bersama `zix.Client.Uds`.
+
 | Modul | Cakupan |
 | :- | :- |
-| `uds/config.zig` | `refAllDecls` + default: `UdsServerConfig` (kernel_backlog=128, max_recv_buf=4096), `UdsClientConfig` |
-| `uds/server.zig` | `refAllDecls` + perilaku: path kosong menghasilkan `error.ZixPathEmpty`, path valid berhasil dan deinit aman |
-| `uds/client.zig` | `refAllDecls` |
+| `uds/Uds.zig` | nama yang diekspor, identitas ServerConfig, bentuk HandlerFn, echoHandler cocok dengan HandlerFn, path kosong ditolak lewat namespace |
+| `uds/Config.zig` | default (kernel_backlog 128, max_recv_buf 4096, timeout 0, logger null), override eksplisit, u31 dan u32 maksimum, path kosong disimpan apa adanya |
+| `uds/frame.zig` | header 4 byte big-endian, round-trip, frame berurutan, payload kosong, TooLarge, Closed pada header atau payload terpotong, WriteFailed |
+| `uds/handler.zig` | echoHandler memantulkan frame berurutan, frame kosong, payload tepat di batas 4096, menutup jika melewati batas, kembali saat peer menutup atau header terpotong |
+| `uds/serve.zig` | msToTimeval, applyConnTimeout (Linux), logSystem, PathInvalid, ListenFailed, echo loopback, berkas socket dihapus saat cancel |
+| `uds/Server.zig` | PathEmpty, handler dan timeout tersimpan, MaxRecvBufZero, ListenFailed, PathInvalid, pemetaan error, `run()` memantulkan frame lewat socket asli (Linux) |
 
 ### zix.Channel
 
@@ -505,30 +532,11 @@ Menjalankan jalur router sungguhan lewat socketpair, jadi yang diuji adalah byte
 
 ### tests/integration/udp/
 
-#### `config_test.zig`
-
-| Pengujian | Yang diverifikasi |
-| :- | :- |
-| `UdpServer.init` konfigurasi valid | init dengan ip dan port nyata berhasil |
-| `UdpServer.init` port nol | menghasilkan `error.ZixPortNotConfigured` |
-| `UdpClient.init` bind_port nol | menghasilkan `error.ZixPortNotConfigured` sebelum pemanggilan socket apa pun |
-
-#### `packet_test.zig`
-
-| Pengujian | Yang diverifikasi |
-| :- | :- |
-| Round-trip LITTLE | `toEndian` -> `fromEndian` memulihkan byte asli |
-| Round-trip BIG | sama untuk endian BIG |
-| Nilai `FeedbackResult.packet` | varian `.packet` menyimpan dan mengembalikan packet lengkap |
+Tidak di-wire di 0.6.x. Kasus UDP ini sekarang ada di dalam berkas, lihat [Unit Tests: zix.Udp](#zixudp).
 
 ### tests/integration/uds/
 
-#### `config_test.zig`
-
-| Pengujian | Yang diverifikasi |
-| :- | :- |
-| `UdsServer.init` path valid | berhasil dan `deinit` aman |
-| Pemeriksaan tipe `HandlerFn` | `zix.Uds.echoHandler` memenuhi `zix.Uds.HandlerFn` |
+Tidak di-wire di 0.6.x. Kasus UDS ini sekarang ada di dalam berkas, lihat [Unit Tests: zix.Uds](#zixuds).
 
 ### tests/integration/logger/
 
@@ -684,41 +692,11 @@ Dukungan QUERY RFC 10008 lewat permukaan publik `zix.Http1`.
 
 ### tests/behaviour/udp/
 
-#### `config_test.zig`
-
-| Pengujian | Yang diverifikasi |
-| :- | :- |
-| `UdpServerConfig` conn_timeout_ms | default 5000 |
-| `UdpServerConfig` poll_timeout_ms | default 2000 |
-| `UdpServerConfig` auto_ack | default false |
-| `UdpServerConfig` broadcast | default false |
-| `UdpServerConfig` endianness | default LITTLE |
-| `UdpServerConfig` allow_args | default false |
-| Re-export `Udp.DispatchModel` | resolve ke enum dispatch bersama |
-| `UdpClientConfig` endianness | default LITTLE |
-| `UdpClientConfig` recv_timeout_ms | default 0 (nonaktif) |
-
-#### `packet_test.zig`
-
-| Pengujian | Yang diverifikasi |
-| :- | :- |
-| `toEndian` NATIVE adalah operasi tanpa efek | byte tidak berubah pada host apa pun |
-| Field array u8 tidak pernah ditukar | `id [4]u8` tidak disentuh oleh LITTLE dan BIG |
-| Non-native menukar field integer | field `i32` di-byte-swap |
-| Non-native menukar elemen float array | elemen `[2]f64` masing-masing ditukar |
+Tidak di-wire di 0.6.x. Kasus UDP ini sekarang ada di dalam berkas, lihat [Unit Tests: zix.Udp](#zixudp).
 
 ### tests/behaviour/uds/
 
-#### `config_test.zig`
-
-| Pengujian | Yang diverifikasi |
-| :- | :- |
-| Default backlog `UdsServerConfig` | 128 |
-| Default max_recv_buf `UdsServerConfig` | 4096 |
-| `UdsClientConfig` menyimpan path | field path tersimpan |
-| Header panjang frame UDS | u32 big-endian 4-byte di-encode dan di-decode dengan benar |
-| Payload panjang nol frame UDS | di-encode sebagai empat byte nol |
-| Ukuran header frame UDS | selalu tepat 4 byte |
+Tidak di-wire di 0.6.x. Kasus UDS ini sekarang ada di dalam berkas, lihat [Unit Tests: zix.Uds](#zixuds).
 
 ### tests/behaviour/fix/
 
@@ -807,27 +785,11 @@ Tidak di-wire di 0.6.x. Kasus TCP ini sekarang ada di dalam berkas, lihat [Unit 
 
 ### tests/edge/udp/
 
-#### `config_test.zig`
-
-| Pengujian | Yang diverifikasi |
-| :- | :- |
-| Port nol | `UdpServer.init` menghasilkan `error.ZixPortNotConfigured` |
-| Port bukan-nol | `UdpServer.init` berhasil |
-
-#### `packet_test.zig`
-
-| Pengujian | Yang diverifikasi |
-| :- | :- |
-| Nilai backing enum `Endianness` stabil | NATIVE=0, LITTLE=1, BIG=2 |
-| `FeedbackResult` ack/nack hanya tag | tag aktif cocok dengan .ack dan .nack |
+Tidak di-wire di 0.6.x. Kasus UDP ini sekarang ada di dalam berkas, lihat [Unit Tests: zix.Udp](#zixudp).
 
 ### tests/edge/uds/
 
-#### `config_test.zig`
-
-| Pengujian | Yang diverifikasi |
-| :- | :- |
-| Path kosong menghasilkan `error.ZixPathEmpty` | `UdsServer.init(.{ .path = "" })` menghasilkan PathEmpty |
+Tidak di-wire di 0.6.x. Kasus UDS ini sekarang ada di dalam berkas, lihat [Unit Tests: zix.Uds](#zixuds).
 
 ### tests/edge/logger/
 
