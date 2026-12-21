@@ -38,6 +38,7 @@ const parser = @import("parser.zig");
 const reader = @import("reader.zig");
 const Request = @import("Request.zig");
 const Response = @import("Response.zig");
+const Served = @import("served.zig").Served;
 const ServeOpts = @import("ServeOpts.zig");
 const writer = @import("writer.zig");
 const ws_pending = @import("websocket/pending.zig");
@@ -138,23 +139,17 @@ fn threadWsBufs(size: usize) ?struct { recv: []u8, payload: []u8 } {
     };
 }
 
-// --------------------------------------------------------- //
-// Public:
-
-/// Keep-alive connection loop. The caller owns closing the fd. Pass a raw fd
-/// extracted from the accepted stream.
+/// The request loop behind serveConn and serveReady.
 ///
 /// Param:
-/// fd - std.posix.fd_t (the connection)
-/// handler_fn - handler.HandlerFn (the route or top-level handler)
-/// opts - ServeOpts (per-connection serve knobs)
-/// io - std.Io (the worker io)
-pub fn serveConn(
+/// park_idle - comptime bool (hand an idle keep-alive connection back)
+fn serveLoop(
+    comptime park_idle: bool,
     fd: std.posix.fd_t,
     handler_fn: handler.HandlerFn,
     opts: ServeOpts,
     io: std.Io,
-) void {
+) Served {
     if (opts.nodelay) {
         if (comptime builtin.target.os.tag != .windows) {
             // std.posix.TCP is void on the BSDs in Zig 0.16: TCP_NODELAY is 1 there.
@@ -182,7 +177,7 @@ pub fn serveConn(
     // size across every dispatch model.
     const recv_size = if (opts.max_recv_buf == 0) ServeOpts.BUF_SIZE else opts.max_recv_buf;
 
-    const bufs = threadConnBufs(recv_size) orelse return;
+    const bufs = threadConnBufs(recv_size) orelse return .CLOSE;
     const recv_buf = bufs.recv;
     const body_buf = bufs.body;
 
@@ -200,12 +195,12 @@ pub fn serveConn(
                     => {},
                 };
 
-                return;
+                return .CLOSE;
             },
             error.ZixHttp1_Reader_Closed,
             error.ZixHttp1_Reader_ReadFailed,
             error.ZixHttp1_Reader_SetBufFailed,
-            => return,
+            => return .CLOSE,
         };
 
         const result = parser.parseHead(recv_buf[0..hdr.filled]) catch |err| switch (err) {
@@ -221,7 +216,7 @@ pub fn serveConn(
                     => {},
                 };
 
-                return;
+                return .CLOSE;
             },
         };
         const head = result.head;
@@ -230,7 +225,7 @@ pub fn serveConn(
             writer.send100ContinueFD(fd) catch |err| switch (err) {
                 error.ZixHttp1_Writer_BrokenPipe,
                 error.ZixHttp1_Writer_HeadBuild,
-                => return,
+                => return .CLOSE,
             };
         }
 
@@ -269,7 +264,7 @@ pub fn serveConn(
                         => {},
                     };
 
-                    return;
+                    return .CLOSE;
                 },
                 .TOO_LARGE => {
                     writer.writeAllFD(
@@ -283,9 +278,9 @@ pub fn serveConn(
                         => {},
                     };
 
-                    return;
+                    return .CLOSE;
                 },
-                .NEED_MORE => return,
+                .NEED_MORE => return .CLOSE,
             }
 
             has_body = true;
@@ -308,7 +303,7 @@ pub fn serveConn(
                     => {},
                 };
 
-                return;
+                return .CLOSE;
             }
 
             has_body = true;
@@ -380,7 +375,7 @@ pub fn serveConn(
         if (ws_pending.take()) |pending| {
             const ws_size =
                 if (opts.ws_recv_buf == 0) ServeOpts.WS_RECV_BUF_DEFAULT else opts.ws_recv_buf;
-            const ws_bufs = threadWsBufs(ws_size) orelse return;
+            const ws_bufs = threadWsBufs(ws_size) orelse return .CLOSE;
             var ws_out_buf: [WS_OUT_SIZE]u8 = undefined;
 
             ws_pump.serveBlocking(
@@ -391,10 +386,10 @@ pub fn serveConn(
                 &ws_out_buf,
             );
 
-            return;
+            return .CLOSE;
         }
 
-        if (!head.keep_alive) return;
+        if (!head.keep_alive) return .CLOSE;
 
         if (head.chunked_request) {
             // Bytes the chunked read pulled past the end of the body: a
@@ -423,7 +418,54 @@ pub fn serveConn(
                 leftover = 0;
             }
         }
+
+        if (park_idle and leftover == 0) return .PARK;
     }
+}
+
+// --------------------------------------------------------- //
+// Public:
+
+/// Keep-alive connection loop. The caller owns closing the fd. Pass a raw fd
+/// extracted from the accepted stream.
+///
+/// Param:
+/// fd - std.posix.fd_t (the connection)
+/// handler_fn - handler.HandlerFn (the route or top-level handler)
+/// opts - ServeOpts (per-connection serve knobs)
+/// io - std.Io (the worker io)
+pub fn serveConn(
+    fd: std.posix.fd_t,
+    handler_fn: handler.HandlerFn,
+    opts: ServeOpts,
+    io: std.Io,
+) void {
+    _ = serveLoop(false, fd, handler_fn, opts, io);
+}
+
+/// Serve a readable connection until it goes idle or ends.
+///
+/// Note:
+/// - Pipelined requests are served before it returns.
+/// - A request that arrives in pieces holds the calling thread until it is
+///   whole. So does an SSE or WebSocket connection, until it ends.
+///
+/// Param:
+/// fd - std.posix.fd_t (the connection, readable now)
+/// handler_fn - handler.HandlerFn (the route or top-level handler)
+/// opts - ServeOpts (set nodelay only on the first call of a connection)
+/// io - std.Io (the worker io)
+///
+/// Return:
+/// - Served.PARK when nothing of a next request arrived, wait for it elsewhere
+/// - Served.CLOSE when the connection ended, the caller closes the fd
+pub fn serveReady(
+    fd: std.posix.fd_t,
+    handler_fn: handler.HandlerFn,
+    opts: ServeOpts,
+    io: std.Io,
+) Served {
+    return serveLoop(true, fd, handler_fn, opts, io);
 }
 
 // --------------------------------------------------------- //
@@ -603,5 +645,68 @@ test "zix http1: serve, WebSocket frame past ws_recv_buf gets 1009" {
     thread.join();
 
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0x88, 2, 0x03, 0xF1 }, &close);
+}
+
+test "zix http1: serve, serveReady parks an idle keep-alive connection" {
+    var fds: [2]std.posix.fd_t = undefined;
+    try pair.open(std.testing.io, &fds);
+    defer _ = std.posix.system.close(fds[0]);
+    defer _ = std.posix.system.close(fds[1]);
+
+    try testWriteAll(fds[0], "GET / HTTP/1.1\r\nHost: zix\r\n\r\n");
+
+    const served = serveReady(fds[1], okHandler, .{}, std.testing.io);
+
+    try std.testing.expectEqual(Served.PARK, served);
+}
+
+test "zix http1: serve, serveReady answers a pipelined burst before it parks" {
+    var fds: [2]std.posix.fd_t = undefined;
+    try pair.open(std.testing.io, &fds);
+    defer _ = std.posix.system.close(fds[0]);
+
+    const request = "GET / HTTP/1.1\r\nHost: zix\r\n\r\n";
+    try testWriteAll(fds[0], request ++ request ++ request);
+
+    const served = serveReady(fds[1], okHandler, .{}, std.testing.io);
+    _ = std.posix.system.close(fds[1]);
+
+    try std.testing.expectEqual(Served.PARK, served);
+
+    var buf: [2048]u8 = undefined;
+    var filled: usize = 0;
+    while (true) {
+        const count = try reader.readOnceFD(fds[0], buf[filled..]);
+        if (count == 0) break;
+
+        filled += count;
+    }
+
+    const answers = std.mem.count(u8, buf[0..filled], "HTTP/1.1 200");
+    try std.testing.expectEqual(@as(usize, 3), answers);
+}
+
+test "zix http1: serve, serveReady closes on Connection: close" {
+    var fds: [2]std.posix.fd_t = undefined;
+    try pair.open(std.testing.io, &fds);
+    defer _ = std.posix.system.close(fds[0]);
+    defer _ = std.posix.system.close(fds[1]);
+
+    try testWriteAll(fds[0], "GET / HTTP/1.1\r\nHost: zix\r\nConnection: close\r\n\r\n");
+
+    const served = serveReady(fds[1], okHandler, .{}, std.testing.io);
+
+    try std.testing.expectEqual(Served.CLOSE, served);
+}
+
+test "zix http1: serve, serveReady closes when the peer hung up" {
+    var fds: [2]std.posix.fd_t = undefined;
+    try pair.open(std.testing.io, &fds);
+    defer _ = std.posix.system.close(fds[1]);
+    _ = std.posix.system.close(fds[0]);
+
+    const served = serveReady(fds[1], okHandler, .{}, std.testing.io);
+
+    try std.testing.expectEqual(Served.CLOSE, served);
 }
 
