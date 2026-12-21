@@ -1,6 +1,8 @@
 # HLD: zix.Udp
 
-UDP server dan client yang dibangun di atas Zig 0.16.x `std.Io`. Tidak terkait dengan lapisan TCP/HTTP.
+UDP server dibangun di atas Zig 0.17.x `std.Io`. Tidak ada hubungan dengan lapisan TCP/HTTP.
+
+Bagian client di bawah menjelaskan client 0.5.x. Client itu pindah ke `zix.Client.Udp` dan belum ada di 0.6.x.
 
 ---
 
@@ -10,7 +12,7 @@ UDP server dan client yang dibangun di atas Zig 0.16.x `std.Io`. Tidak terkait d
 - Interoperabilitas lintas bahasa: client dapat berupa Go, C++, Rust, atau bahasa lain yang menggunakan layout `extern struct` yang sama.
 - Tidak ada tipe paket yang dikodekan secara tetap: pengguna mendefinisikan `extern struct` sendiri, zix diparameterisasi atas tipe tersebut saat comptime.
 - Endianness yang dapat dikonfigurasi diterapkan secara transparan saat mengirim dan menerima.
-- Pemisahan tanggung jawab: `src/udp/` tidak mengimpor apapun dari `src/tcp/`.
+- Pemisahan tanggung jawab: `src/zix/udp/` tidak mengimpor apapun dari `src/zix/tcp/`.
 
 ---
 
@@ -20,9 +22,9 @@ UDP server dan client yang dibangun di atas Zig 0.16.x `std.Io`. Tidak terkait d
 
 ```mermaid
 flowchart TD
-    A["UdpServer(Packet).run()"] --> B["IpAddress.bind(io, .dgram .udp)"]
+    A["Server(Packet).run()"] --> B["IpAddress.bind(io, .dgram .udp)"]
     B --> C["receive loop"]
-    C --> D["socket.receiveTimeout(io, buf, poll_timeout)"]
+    C --> D["tunggu readable (poll_timeout_ms), lalu socket.receive(io, buf)"]
     D -->|Timeout| E["checkDisconnections(clients, now)"]
     E --> C
     D -->|datagram| F{"size == @sizeOf(Packet)?"}
@@ -77,16 +79,16 @@ flowchart TD
 
 ```mermaid
 graph TD
-    zix["src/lib.zig"] --> Udp["udp/Udp.zig\nzix.Udp"]
+    zix["src/zix/lib.zig"] --> Udp["udp/Udp.zig\nzix.Udp"]
 
-    Udp --> config["config.zig\nEndianness, DispatchModel\nUdpServerConfig, UdpClientConfig"]
-    Udp --> packet["packet.zig\nFeedbackResult\ntoEndian, fromEndian"]
-    Udp --> server["server.zig\nUdpServer(Packet) (typed)"]
-    Udp --> client["client.zig\nUdpClient(Packet)"]
-    Udp --> core["core.zig\nHandlerFn, Sink (raw)"]
-    Udp --> datagram["datagram.zig\nsocket raw-fd\nrecvmmsg / sendmmsg"]
-    Udp --> raw["raw.zig\nfacade Raw(handler)\nrun() switch"]
-    raw --> dispatch["dispatch/\ncommon + async / pool /\nmixed / epoll / uring"]
+    Udp --> config["Config.zig, endianness.zig\nargs.zig"]
+    Udp --> packet["packet.zig, feedback.zig\ntoEndian, fromEndian\nFeedbackResult"]
+    Udp --> server["server.zig, ClientRecord.zig\nServer(Packet) (typed)"]
+    Udp --> raw["raw.zig\nRaw(handler)\nrun() switch"]
+    Udp --> handler["handler.zig, Sink.zig\nHandlerFn, Sink (raw)"]
+    raw --> dispatch["dispatch/\nasync / epoll / uring\nWorkerCtx"]
+    dispatch --> serve["serve.zig\nserveDatagram"]
+    dispatch --> datagram["datagram/\nsocket, address, gso\nRecvBatch, SendBatch"]
 ```
 
 ---
@@ -97,7 +99,7 @@ Akses melalui `const zix = @import("zix");`
 
 | Simbol | Tipe | Deskripsi |
 | :- | :- | :- |
-| `zix.Udp.Server(Packet)` | generic fn | Mengembalikan tipe `UdpServer(Packet)` (typed messaging) |
+| `zix.Udp.Server(Packet)` | generic fn | Mengembalikan tipe `Server(Packet)` (typed messaging) |
 | `zix.Udp.Client(Packet)` | generic fn | Mengembalikan tipe `UdpClient(Packet)` |
 | `zix.Udp.Raw(handler)` | generic fn | Mengembalikan tipe server datagram raw-bytes (ADR-049) |
 | `zix.Udp.Sink` | struct | Antrian balasan untuk handler raw (`reply`, `replyTo`) |
@@ -110,12 +112,12 @@ Akses melalui `const zix = @import("zix");`
 | `zix.Udp.toEndian(Packet, pkt, end)` | fn | Terapkan endianness sebelum pengiriman ke jaringan |
 | `zix.Udp.fromEndian(Packet, pkt, end)` | fn | Terapkan endianness setelah penerimaan dari jaringan |
 
-### Metode UdpServer(Packet)
+### Metode Server(Packet)
 
 | Metode | Deskripsi |
 | :- | :- |
 | `init(config, args)` | Port harus bukan nol. Saat `config.allow_args` diset, membaca `--ip` / `--port` dari `args`, jika tidak berikan `.{}` dan args diabaikan |
-| `run()` | Bind socket (io dari config.io), masuk ke receive loop. Memblokir sampai terjadi error. |
+| `run()` | Bind socket (io dari config.io), masuk ke receive loop. Memblokir sampai config.io meng-cancel loop, atau terjadi error setup. |
 | `deinit()` | Lepaskan resource. |
 
 ### Metode UdpClient(Packet)
@@ -129,10 +131,10 @@ Akses melalui `const zix = @import("zix");`
 
 ---
 
-## UdpServerConfig
+## ServerConfig
 
 ```zig
-pub const UdpServerConfig = struct {
+pub const ServerConfig = struct {
     io:                    std.Io,                     // caller-owned, must outlive the server
     allocator:             std.mem.Allocator,          // caller-owned (client list + broadcast snapshots, raw batches)
     ip:                    []const u8,                 // bind address
@@ -140,7 +142,7 @@ pub const UdpServerConfig = struct {
     allow_args:            bool       = false,          // when true, init reads --ip / --port from args
     endianness:            Endianness = .LITTLE,
     conn_timeout_ms:       u32        = 5000, // silence before client considered disconnected
-    poll_timeout_ms:       i64        = 2000, // receiveTimeout interval for disconnect checks
+    poll_timeout_ms:       i64        = 2000, // readiness wait per loop, the disconnect check period
     auto_ack:              bool       = false, // send 0x06 ACK to sender on receipt
     error_report:          bool       = false, // send 0x15 NACK on malformed/oversized datagram
     auto_echo:             bool       = false, // send received packet back to sender only
@@ -220,7 +222,7 @@ Satu `init(config, args)` menerima process args. Flag `allow_args` menentukan ap
 | `false` (default) | Args diabaikan. Port diambil dari struct konfigurasi. Berikan `.{}` untuk `args`. | tidak ada |
 | `true` | Flag yang dikenali menimpa konfigurasi. Flag yang hilang atau tidak dikenali mempertahankan nilai konfigurasi. | `--ip` / `--port` (server), `--bind-ip` / `--bind-port` / `--server-port` (client) |
 
-Guard port tidak bergantung pada `allow_args`: `init()` gagal dengan `error.ZixPortNotConfigured` saat port hasil bernilai nol. Validasi dilakukan saat `init()`, bukan saat `run()`.
+Guard port tidak bergantung pada `allow_args`: `init()` gagal dengan `error.ZixUdp_Server_PortNotConfigured` (typed) atau `error.ZixUdp_Raw_PortNotConfigured` (raw) saat port hasil bernilai nol. Validasi dilakukan saat `init()`, bukan saat `run()`.
 
 ---
 
@@ -252,7 +254,7 @@ flowchart TD
     B --> C{"poll_timeout_ms\nelapsed since last check?"}
     C -->|yes| D["checkDisconnections()"]
     C -->|no| E["skip check"]
-    F["receiveTimeout (Timeout error)"] --> D
+    F["poll wait (tanpa datagram dalam poll_timeout_ms)"] --> D
     D --> G["for each client:\nelapsed = now - last_seen"]
     G --> H{"elapsed >= conn_timeout_ms?"}
     H -->|yes| I["swapRemove from clients list\nlog disconnect"]
@@ -313,9 +315,30 @@ Gunakan `std.heap.smp_allocator` (atau general-purpose allocator apapun) agar `f
 
 ---
 
+## Penanganan Error
+
+| Error | Sumber | Arti |
+| :- | :- | :- |
+| `ZixUdp_Server_PortNotConfigured` | `Server(Packet).init()` | port hasil bernilai 0 |
+| `ZixUdp_Server_ResolveFailed` | `Server(Packet).run()` | `config.ip` bukan alamat IP |
+| `ZixUdp_Server_BindFailed` | `Server(Packet).run()` | bind gagal |
+| `ZixUdp_Raw_PortNotConfigured` | `Raw(handler).init()` | port hasil bernilai 0 |
+| `ZixUdp_Raw_DispatchModelUnsupported` | `Raw(handler).run()` | `.IOCP`, `.KQUEUE`, atau `.EPOLL` / `.URING` di luar Linux |
+| `ZixUdp_Raw_ParseFailed` | `Raw(handler).run()` | `config.ip` bukan alamat IP |
+| `ZixUdp_Raw_SocketFailed` | `Raw(handler).run()` | socket tidak bisa dibuat |
+| `ZixUdp_Raw_ReusePortFailed` | `Raw(handler).run()` | kernel menolak SO_REUSEPORT |
+| `ZixUdp_Raw_BindFailed` | `Raw(handler).run()` | bind gagal |
+| `ZixUdp_Raw_OutOfMemory` | `Raw(handler).run()` | batch atau tabel worker tidak bisa dialokasikan |
+| `ZixUdp_Raw_SpawnFailed` | `Raw(handler).run()` | thread worker tidak bisa dimulai |
+| `ZixUdp_Raw_SetupFailed` | `Raw(handler).run()` | worker tidak bisa menyiapkan atau menjalankan loop-nya |
+
+Set raw juga menamai `ZixUdp_Raw_RecvFailed` dan `ZixUdp_Raw_SendFailed`. `run()` saat ini tidak mengembalikannya: receive atau send yang gagal paling jauh dicatat di log dan loop tetap melayani.
+
+---
+
 ## Catatan RFC
 
-- **RFC 768 (UDP)**: Port 0 adalah reserved. `init()` menolaknya dengan `error.ZixPortNotConfigured`. Payload maksimum adalah 65.507 byte, diberlakukan saat comptime melalui `@compileError`.
+- **RFC 768 (UDP)**: Port 0 adalah reserved. `init()` menolaknya dengan `error.ZixUdp_Server_PortNotConfigured` (typed) atau `error.ZixUdp_Raw_PortNotConfigured` (raw). Payload maksimum adalah 65.507 byte, diberlakukan saat comptime melalui `@compileError`.
 - **RFC 791 / konvensi jaringan**: `Endianness.BIG` bersesuaian dengan network byte order (big-endian).
 - Deteksi disconnect berbasis timeout tidak memiliki RFC (perilaku tingkat aplikasi karena UDP tidak memiliki koneksi).
 - Nilai byte ACK (0x06) dan NACK (0x15) adalah kode kontrol ASCII, tidak didefinisikan oleh RFC UDP manapun.
@@ -324,7 +347,7 @@ Gunakan `std.heap.smp_allocator` (atau general-purpose allocator apapun) agar `f
 
 ## Integrasi Logger
 
-`UdpServerConfig.logger: ?*Logger = null`. Ketika bernilai non-null:
+`ServerConfig.logger: ?*Logger = null`. Ketika bernilai non-null:
 - `system(.INFO, "udp", ...)` saat bind dan shutdown.
 - `packet(.RECV, peer, size, err)` di dalam `processPacket` setelah setiap datagram diterima. `peer` adalah alamat pengirim. `size` adalah `@sizeOf(Packet)`.
 
@@ -354,7 +377,7 @@ Berdampingan dengan typed `Server(Packet)`, `zix.Udp.Raw(handler)` melayani data
 
 - Handler: `fn(datagram: []const u8, peer: *const std.Io.net.IpAddress, sink: *Sink) void`. Ia menerima byte apa adanya (hingga `max_recv_buf`), peer, dan `Sink`. `sink.reply(bytes)` membalas pengirim tanpa konversi address, `sink.replyTo(peer, bytes)` membalas peer eksplisit.
 - I/O batched (Linux): menerima dalam batch `recvmmsg` (`recv_batch`), mengirim dalam batch `sendmmsg` (`send_batch`). Balasan digabung jadi satu `sendmmsg` per batch yang diterima. Non-Linux jatuh ke satu loop receive `std.Io.net`.
-- Dispatch (`dispatch_model`, enum yang sama dengan engine TCP, dipartisi sesuai ADR-043 ke `src/udp/dispatch/`): `.ASYNC` menjalankan satu worker. `.EPOLL` / `.URING` menjalankan satu worker SO_REUSEPORT per CPU (per-core shared-nothing) dan khusus Linux, ditolak di luar Linux dengan `error.ZixDispatchModelUnsupported`. `.EPOLL` adalah epoll readiness loop, `.URING` io_uring completion loop nyata (fallback ke epoll saat io_uring tidak tersedia).
+- Dispatch (`dispatch_model`, enum yang sama dengan engine TCP, dipartisi sesuai ADR-043 ke `src/zix/udp/dispatch/`): `.ASYNC` menjalankan satu worker. `.EPOLL` / `.URING` menjalankan satu worker SO_REUSEPORT per CPU (per-core shared-nothing) dan khusus Linux, ditolak di luar Linux dengan `error.ZixUdp_Raw_DispatchModelUnsupported`. `.EPOLL` adalah epoll readiness loop, `.URING` io_uring completion loop nyata (fallback ke epoll saat io_uring tidak tersedia).
 
 ```zig
 fn handler(dg: []const u8, peer: *const std.Io.net.IpAddress, sink: *zix.Udp.Sink) void {
