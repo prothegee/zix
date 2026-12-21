@@ -32,6 +32,8 @@ Gate-nya satu predikat bersama, `zix.utils.dispatch_support.isSupported`, yang d
 
 ## .ASYNC: Single Accept, Dispatch io.async()
 
+**`zix.Http1` berbeda sejak 0.6.x:** `.ASYNC`-nya menjalankan `workers` thread (0 = cpu_count) dan memarkir koneksi idle di `epoll` atau `kqueue`, jadi tidak ada accept thread dan tidak ada `io.async()` per koneksi. Batasnya `workers` dan `concurrent_limit` milik io, bukan `async_limit`. Koneksi SSE atau WebSocket memegang satu worker. Lihat [`docs/hld-http1-id.md`](hld-http1-id.md). Sisa bagian ini menjelaskan engine lain.
+
 Satu accept thread mendispatch setiap koneksi yang diterima sebagai concurrent task melalui `io.async()` (non-blocking). Pemanggil memiliki backend `std.Io`. Paling baik untuk beban kerja latensi rendah dan koneksi yang berumur panjang (SSE, WebSocket), dan satu-satunya model yang tersedia di semua platform.
 
 ```
@@ -52,7 +54,7 @@ Handler tasks (one per active connection):
 - Perlu `async_limit` eksplisit (deployment dengan sumber daya terbatas).
   `concurrent_limit` tidak berlaku: ia hanya membatasi `io.concurrent()`.
 - `dispatch_model = .ASYNC` di config server.
-- `workers` diabaikan (selalu tepat satu accept thread).
+- `workers` diabaikan (selalu tepat satu accept thread), kecuali di `zix.Http1`.
 
 **Contoh** (`examples/http1_sse.zig`, `examples/http1_websocket.zig`):
 ```zig
@@ -67,7 +69,7 @@ var server = zix.Http1.Server.init(zix.Http1.Router(&[_]zix.Http1.Route{
 **Batas konkurensi manual** (`examples/http1_manual_concurrent.zig`):
 ```zig
 var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{
-    .async_limit = std.Io.Limit.limited(4),
+    .concurrent_limit = std.Io.Limit.limited(4), // worker zix.Http1, async_limit di engine lain
 });
 defer threaded.deinit();
 
@@ -213,8 +215,8 @@ Hanya primitive byte-identical yang dibagikan, di `src/multiplexers/`. Saat ini 
 | `dispatch_model = .ASYNC` | single accept, io.async() | 1 accept thread, io.async() per koneksi |
 | `dispatch_model = .EPOLL` | worker epoll shared-nothing | satu worker per core, masing-masing dengan listener dan epoll instance sendiri |
 | `dispatch_model = .URING` | worker io_uring shared-nothing | satu worker per core, masing-masing dengan listener dan ring sendiri |
-| `workers = 0` | cpu_count thread | jumlah worker untuk `.EPOLL` dan `.URING` di setiap engine, diabaikan oleh `.ASYNC` |
-| `workers = N` | N thread | jumlah worker eksplisit untuk `.EPOLL` dan `.URING`, diabaikan oleh `.ASYNC` |
+| `workers = 0` | cpu_count thread | jumlah worker untuk `.EPOLL` dan `.URING` di setiap engine, diabaikan oleh `.ASYNC` kecuali di `zix.Http1` |
+| `workers = N` | N thread | jumlah worker eksplisit untuk `.EPOLL` dan `.URING`, diabaikan oleh `.ASYNC` kecuali di `zix.Http1` |
 
 ---
 
