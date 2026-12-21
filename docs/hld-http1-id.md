@@ -18,23 +18,24 @@ Engine server HTTP/1.x ramping di atas raw fd I/O. Parsing request dan penulisan
 
 Tiga model dispatch, dipilih melalui `config.dispatch_model` (enum `DispatchModel`). Wajib: pemanggil harus menyetelnya secara eksplisit (tidak ada default). `.EPOLL` dan `.URING` khusus Linux, dan `run()` menolak keduanya di luar Linux dengan `error.ZixDispatchModelUnsupported` alih-alih diam-diam menyajikan model lain (ADR-065).
 
-### .ASYNC: Accept Tunggal, Dispatch io.async()
+### .ASYNC: Grup Worker dengan Koneksi yang Diparkir
 
 ```mermaid
 flowchart TD
-    MAIN["main()\nServer.run()"] --> ACC["srv.accept(io)\nsuspends until TCP connection"]
-    ACC --> DISP["io.async(connEntry)"]
-    DISP --> ACC
-    DISP --> CONN["connEntry()\nextract raw fd"]
-    CONN --> SERVE["core.serveConn(fd, handler, opts)"]
-    SERVE --> LOOP["keep-alive loop\nrecvHead -> parseHead -> handler"]
-    LOOP --> LOOP
-    LOOP -->|close or error| Z["stream.close()"]
+    PARK["ConnPark (epoll or kqueue)\nlistener + idle connections"] -->|new connection| ACC["worker: accept"]
+    ACC -->|wait for the first byte| PARK
+    PARK -->|readable| SERVE["any free worker\nserve.serveReady"]
+    SERVE -->|pipelined request in the buffer| SERVE
+    SERVE -->|idle keep-alive| PARK
+    SERVE -->|close or error| CLOSE["close the socket"]
 ```
 
-- Satu accept thread, setiap koneksi di-dispatch sebagai task konkuren melalui `io.async()`.
-- `workers` diabaikan (selalu tepat satu accept thread).
-- Satu-satunya model yang tersedia di semua platform, jadi ini model yang dipakai setiap target non-Linux.
+- `workers` thread (0 = cpu_count) melayani request. Koneksi keep-alive idle menunggu di `ConnPark` tanpa memegang thread maupun buffer.
+- Koneksi SSE atau WebSocket memegang worker-nya sampai selesai. Setel `workers` di atas jumlah koneksi seperti itu yang diperkirakan terbuka bersamaan.
+- Saat koneksi lebih sedikit dari worker, worker menunggu request berikutnya sampai 1 ms sebelum memarkir koneksi. Ini melewati biaya parkir untuk client yang langsung meminta lagi.
+- Accept yang gagal dicatat di WARN dan tidak pernah menghentikan server. Saat descriptor atau memori habis, accept berikutnya menunggu 10 ms.
+- Meng-cancel `run()` menutup setiap koneksi terbuka, juga yang sedang di tengah request, lalu kembali tanpa error. Worker idle melihat penghentian dalam 250 ms.
+- Berjalan di Linux, macOS, dan BSD, jadi ini model yang dipakai setiap target non-Linux.
 
 ### .EPOLL: Event Loop Shared-Nothing (khusus Linux)
 
@@ -152,7 +153,7 @@ ip:                               []const u8,
 port:                             u16,                     // harus non-zero
 logger:                           ?*Logger = null,         // baris lifecycle, lihat bagian Logging
 dispatch_model:                   DispatchModel,
-workers:                          usize = 0,               // 0 = cpu_count, diabaikan .ASYNC
+workers:                          usize = 0,               // 0 = cpu_count
 worker_stack_size_bytes:          usize = 1 * 1024 * 1024,
 compress_worker_stack_size_bytes: usize = 2 * 1024 * 1024, // stack worker saat compress aktif
 kernel_backlog:                   u31 = 1 * 1024,          // backlog listen() TCP
@@ -177,7 +178,7 @@ public_dir_cache_max_entries:     u32 = 256,               // jumlah slot cache 
 
 Referensi field lengkap (arti, trade-off, kapan diubah) ada di [`docs/zix-config-id.md`](zix-config-id.md).
 
-Catatan: pada `.ASYNC` loop koneksi meminjam pasangan buffer receive + body milik pool thread (`core.threadConnBufs`), masing-masing `max_recv_buf` byte, dipakai ulang oleh setiap koneksi yang dilayani thread itu. `max_recv_buf` karenanya menentukan ukuran buffer per-connection pada semua dispatch model (pemanggil `core.serveConn` langsung yang membiarkan `ServeOpts.max_recv_buf` di 0 mendapat `core.BUF_SIZE` = 16 KB). `large_body_recv_buf` menyetel `SO_RCVBUF` hanya pada jalur body besar (upload), membiarkan cell request kecil pada default kernel. `tls` opt-in ke native https: saat non-null server menyajikan HTTP/1.1 di atas TLS pada jalur ter-gate, selain itu cleartext. Field `compress`, `compression_min_size`, dan `compression_max_out` (yang terakhir di-rename dari `max_gzip_out`) dibaca saat runtime pada semua dispatch model: handler opt-in dengan `res.sendNegotiated`. Handler yang butuh satu coding secara eksplisit memanggil `zix.utils.compression.encode` dan menyetel `Content-Encoding` sendiri. Content-Length yang dideklarasikan melewati `max_request_body` ditolak dengan `413` sebelum body dibaca (0 mematikan cek), dan body chunked dibatasi receive buffer karena tidak mendeklarasikan panjang di muka.
+Catatan: pada `.ASYNC` loop serve meminjam pasangan buffer receive + body milik worker (`core.threadConnBufs`), masing-masing `max_recv_buf` byte, dipakai ulang oleh setiap koneksi yang dilayani thread itu. `max_recv_buf` karenanya menentukan ukuran buffer per-connection pada semua dispatch model (pemanggil `core.serveConn` langsung yang membiarkan `ServeOpts.max_recv_buf` di 0 mendapat `core.BUF_SIZE` = 16 KB). `large_body_recv_buf` menyetel `SO_RCVBUF` hanya pada jalur body besar (upload), membiarkan cell request kecil pada default kernel. `tls` opt-in ke native https: saat non-null server menyajikan HTTP/1.1 di atas TLS pada jalur ter-gate, selain itu cleartext. Field `compress`, `compression_min_size`, dan `compression_max_out` (yang terakhir di-rename dari `max_gzip_out`) dibaca saat runtime pada semua dispatch model: handler opt-in dengan `res.sendNegotiated`. Handler yang butuh satu coding secara eksplisit memanggil `zix.utils.compression.encode` dan menyetel `Content-Encoding` sendiri. Content-Length yang dideklarasikan melewati `max_request_body` ditolak dengan `413` sebelum body dibaca (0 mematikan cek), dan body chunked dibatasi receive buffer karena tidak mendeklarasikan panjang di muka.
 
 Catatan: `ws_recv_buf` (default 16 KiB) menentukan ukuran buffer koneksi WebSocket dan menjadi frame terbesar yang diterima. Nilai ini terpisah dari `max_recv_buf`: koneksi mengganti buffer-nya ke `ws_recv_buf` saat upgrade, di setiap dispatch model, dan scratch unmask punya ukuran yang sama (per worker di `.EPOLL` dan `.URING`, per pool thread di `.ASYNC`). `0` jatuh ke 16 KiB. Menaikkan `max_recv_buf` untuk upload tidak membesarkan koneksi WebSocket.
 
@@ -187,12 +188,12 @@ Catatan: `send_date_header` default `true` untuk kepatuhan RFC 7231. Set `false`
 
 `zix.Http1` mengekspos satu timeout, `handler_timeout_ms`, budget eksekusi per-handler. Saat non-zero, server memasang deadline thread-local sebelum setiap dispatch. Handler ikut serta dengan memanggil `zix.Http1.isExpired()` di antara langkah mahal dan merespons lebih awal, atau memperpendek budget-nya sendiri dengan `zix.Http1.setTimeout()`.
 
-`conn_timeout_ms` (ADR-062) adalah guard masa hidup koneksi: `ConnRegistry` plus background timer thread menutup koneksi yang melebihi masa hidup terkonfigurasi. Aktif pada model blocking (`.ASYNC`), tempat koneksi lambat atau idle menahan task. Pada `.EPOLL` dan `.URING` ia no-op terdokumentasi: event loop-nya memiliki umur koneksi, dan koneksi keep-alive idle tidak menahan thread, hanya satu slot dan buffernya.
+`conn_timeout_ms` (ADR-062), guard masa hidup koneksi, belum ada di 0.6.x. `ConnRegistry` saat ini mencatat setiap koneksi `.ASYNC` dan mengakhirinya saat server berhenti, sweep timeout di atasnya masih terbuka. Pada `.EPOLL` dan `.URING` ia no-op terdokumentasi: event loop-nya memiliki umur koneksi, dan koneksi keep-alive idle tidak menahan thread, hanya satu slot dan buffernya.
 
 | Timeout | `zix.Http1` | Mekanisme |
 | :- | :- | :- |
 | `handler_timeout_ms` | ya | deadline thread-local dipasang per dispatch, opt-in handler |
-| `conn_timeout_ms` | ya (`.ASYNC`) | `ConnRegistry` + background timer thread |
+| `conn_timeout_ms` | belum | direncanakan sebagai sweep atas `ConnRegistry` (`.ASYNC`) |
 
 Jika penegakan masa hidup koneksi pada `.EPOLL` / `.URING` suatu saat dibutuhkan, yang paling cocok adalah sweep idle-deadline atas tabel per-worker (tanpa thread tambahan), bukan `ConnRegistry` timer-thread.
 
@@ -279,7 +280,7 @@ Content type yang ada di tabel untuk query content: `application/sql`, `applicat
 ```mermaid
 sequenceDiagram
     participant Client
-    participant Serve as core.serveConn
+    participant Serve as serve.serveReady
     participant Handler as HandlerFn
 
     Client->>Serve: TCP connect (fd)
