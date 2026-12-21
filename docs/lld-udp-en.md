@@ -4,11 +4,11 @@ Internal implementation details for the UDP layer. For design rationale see [`do
 
 ---
 
-## server.zig: UdpServer(Packet)
+## server.zig: Server(Packet)
 
 ### Comptime size assert
 
-At the top of `UdpServer(Packet)`:
+At the top of `Server(Packet)`:
 ```zig
 // RFC 768: max UDP payload = 65,535 - 8 (UDP header) - 20 (min IPv4 header) = 65,507 bytes.
 if (@sizeOf(Packet) > 65_507) @compileError("Packet size exceeds maximum UDP payload of 65,507 bytes (RFC 768)");
@@ -32,14 +32,16 @@ Client identity is the remote address. The index is informational, it is not sta
 
 ```
 1. Bind: IpAddress.parse(ip, port) -> addr.bind(io, .dgram .udp) -> Socket
-2. poll_timeout = Io.Timeout { .duration = fromMilliseconds(poll_timeout_ms) }
+2. tasks: std.Io.Group, tasks.cancel(io) when run() returns
 3. Loop:
-      msg = socket.receiveTimeout(io, buf, poll_timeout)
-      if Timeout:
+      io.checkCancel() -> return when canceled
+      ready = waitReady(socket, READABLE, poll_timeout_ms)
+      if not ready:
         now = Timestamp.now(io, .awake)
         checkDisconnections(clients, now, conn_timeout_ms)
         last_check = now
         continue
+      msg = socket.receive(io, buf)
       if msg.flags.trunc or msg.data.len != @sizeOf(Packet):
         if error_report: socket.send(io, &msg.from, &[_]u8{0x15})
         continue
@@ -47,7 +49,7 @@ Client identity is the remote address. The index is informational, it is not sta
       upsert ClientRecord for msg.from
       rate-limited checkDisconnections (if elapsed >= poll_timeout_ms since last_check)
       if broadcast: heap-alloc peer snapshot []IpAddress from clients
-      io.concurrent(processPacket, Task{ ... })
+      tasks.concurrent(io, processPacket, Task{ ... })
 ```
 
 ### Task
@@ -57,14 +59,13 @@ const Task = struct {
     buf:          [@sizeOf(Packet)]u8,  // copy of received datagram bytes
     from:         std.Io.net.IpAddress, // sender address
     socket:       std.Io.net.Socket,    // shared: UDP send is kernel-atomic per datagram
-    io:           std.Io,
-    config:       UdpServerConfig,
+    config:       Config,
     peers:        []std.Io.net.IpAddress, // heap-allocated snapshot, freed in processPacket
     sender_index: usize,
 };
 ```
 
-`Task` is passed by value to `io.concurrent()`. All fields are value types or handles that are safe to copy (no shared mutable state except `socket`, which is safe because UDP `send()` is kernel-atomic per datagram).
+`Task` is passed by value to `tasks.concurrent()`. All fields are value types or handles that are safe to copy (no shared mutable state except `socket`, which is safe because UDP `send()` is kernel-atomic per datagram).
 
 ### processPacket()
 
@@ -97,6 +98,8 @@ while i < clients.items.len:
 ---
 
 ## client.zig: UdpClient(Packet)
+
+This section describes the 0.5.x client. It moves to `zix.Client.Udp` and is not in 0.6.x yet.
 
 ### Comptime size assert
 
@@ -183,11 +186,11 @@ Both functions return a new value while the original is not modified.
 
 ---
 
-## config.zig: allow_args / Endianness / Configs
+## Config.zig, args.zig, endianness.zig: allow_args / Endianness / Configs
 
 ### allow_args gate
 
-Both configs carry `allow_args: bool = false`. `init(config, args)` reads `--ip` / `--port` (server) or `--bind-ip` / `--bind-port` / `--server-port` (client) from `args` only when the flag is set, through `applyServerArgs` / `applyClientArgs`. A missing or unrecognized flag keeps the config value. The arg parse is compiled only when `args` is a real `std.process.Args`, so passing `.{}` (no CLI) skips it at comptime. The port guard runs regardless: a zero resolved port yields `error.ZixPortNotConfigured`.
+Both configs carry `allow_args: bool = false`. `init(config, args)` reads `--ip` / `--port` (server) or `--bind-ip` / `--bind-port` / `--server-port` (client) from `args` only when the flag is set, through `applyServerArgs` / `applyClientArgs`. A missing or unrecognized flag keeps the config value. The arg parse is compiled only when `args` is a real `std.process.Args`, so passing `.{}` (no CLI) skips it at comptime. The port guard runs regardless: a zero resolved port yields `PortNotConfigured`.
 
 ### Enum backing values
 
@@ -203,12 +206,29 @@ Stability matters because this enum may appear in serialized configs or be compa
 
 ## Raw-bytes path (ADR-049)
 
-The raw-bytes datagram server (`zix.Udp.Raw`) is separate from the typed engine above and mirrors the `zix.Http1` layout (`core.zig` + `dispatch/` + a thin `run()` switch). See ADR-049 for the design.
+The raw-bytes datagram server (`zix.Udp.Raw`) is separate from the typed engine above. See ADR-049 for the design.
 
-- `datagram.zig`: the raw-fd primitives. `open` uses raw `std.os.linux` syscalls (`socket` / `bind`, since `std.posix` no longer wraps them after the std.Io migration) plus the `std.posix.setsockopt` safe wrapper for SO_REUSEADDR / SO_REUSEPORT. `RecvBatch` carves one backing buffer into `recv_batch` MTU slots wired into the `mmsghdr` / `iovec` / name arrays for `recvmmsg`, called with `MSG_WAITFORONE` so it returns on the first datagram instead of blocking for the whole batch. `SendBatch.queue` copies each reply into its own backing buffer (so a reply that points into the receive buffer stays valid), and `flush` drains the queue with `sendmmsg`, handling partial sends. `errno` is read from the raw syscall return via `std.posix.errno`.
-- `core.zig`: `HandlerFn` and `Sink`. `Sink.reply` reuses the kernel-filled sender `sockaddr.in` with no conversion, `Sink.replyTo` converts a `std.Io.net.IpAddress`. A full batch flushes mid-handler then re-queues.
-- `dispatch/common.zig`: `workerLoop` (recvmmsg in, handler per datagram, sendmmsg out), `runSingle` (one worker on the calling thread, ASYNC), and `runFallback` (non-Linux, the portable single `std.Io.net` loop that `runSingle` delegates to). `dispatch/async.zig` delegates to `runSingle`. `dispatch/epoll.zig` and `dispatch/uring.zig` own their own per-core loops (`workerLoopEpoll`, and `workerLoopUring` a real io_uring ring with epoll fallback).
+- `datagram/socket.zig`: `open` binds one dual-stack socket with raw `std.os.linux` syscalls, and sets SO_REUSEADDR / SO_REUSEPORT when asked. `datagram/address.zig` converts between `std.Io.net.IpAddress` and `sockaddr.in6`.
+- `datagram/RecvBatch.zig`: carves one backing buffer into `recv_batch` slots of `max_recv_buf` bytes for `recvmmsg`. `recv` uses `MSG_WAITFORONE`, so it returns on the first datagram instead of waiting for the whole batch. `recvNow` never blocks.
+- `datagram/SendBatch.zig`: `queue` copies each reply into its own buffer, so a reply that points into the receive buffer stays valid. `flush` drains the queue with `sendmmsg` and handles partial sends, or sends GSO groups (`datagram/gso.zig`) when the kernel supports them.
+- `handler.zig` and `Sink.zig`: `HandlerFn` and `Sink`. `Sink.reply` reuses the sender address with no conversion, `Sink.replyTo` converts a `std.Io.net.IpAddress`. A full batch flushes mid-handler, then the reply is queued again.
+- `serve.zig`: `serveDatagram`, one datagram through the handler.
+- `dispatch/async.zig`: one worker on the calling thread. `runBatched` is the Linux loop, `runPortable` the `std.Io.net` loop everywhere else.
+- `dispatch/epoll.zig` and `dispatch/uring.zig`: one SO_REUSEPORT worker per CPU (`serveWorker`). Every socket binds before any worker starts. A `.URING` worker without io_uring runs the epoll worker.
 - `raw.zig`: `Raw(comptime handler)` with `init` / `deinit` and a `run()` that switches on `config.dispatch_model`.
+
+### Error mapping
+
+A condition keeps its name from the module that found it up to `ZixUdp_Raw_<Condition>`.
+
+| Found in | Conditions | Path |
+| :- | :- | :- |
+| `datagram/socket.zig` | `ParseFailed`, `SocketFailed`, `ReusePortFailed`, `BindFailed` | through `Async`, `Epoll`, or `Uring` |
+| `datagram/RecvBatch.zig` | `OutOfMemory`, `RecvFailed` | through `Async` |
+| `datagram/SendBatch.zig` | `OutOfMemory`, `SendFailed` | through `Async` |
+| `dispatch/epoll.zig`, `dispatch/uring.zig` | `DispatchModelUnsupported`, `OutOfMemory`, `SpawnFailed`, `SetupFailed` | direct |
+
+A batch that cannot be allocated inside an `.EPOLL` or `.URING` worker surfaces as `SetupFailed`: the worker flags the group instead of returning an error.
 
 ---
 
