@@ -1,6 +1,8 @@
 # HLD: zix.Udp
 
-UDP server and client built on Zig 0.16.x `std.Io`. No relation to the TCP/HTTP layer.
+UDP server built on Zig 0.17.x `std.Io`. No relation to the TCP/HTTP layer.
+
+The client sections below describe the 0.5.x client. It moves to `zix.Client.Udp` and is not in 0.6.x yet.
 
 ---
 
@@ -10,7 +12,7 @@ UDP server and client built on Zig 0.16.x `std.Io`. No relation to the TCP/HTTP 
 - Cross-language interoperability: client can be Go, C++, Rust, or any language that speaks the same extern struct layout.
 - No hardcoded packet type: user defines their own `extern struct`, zix is parameterized over it at comptime.
 - Configurable endianness applied transparently on send and receive.
-- Separation of concern: `src/udp/` has no import from `src/tcp/`.
+- Separation of concern: `src/zix/udp/` has no import from `src/zix/tcp/`.
 
 ---
 
@@ -20,9 +22,9 @@ UDP server and client built on Zig 0.16.x `std.Io`. No relation to the TCP/HTTP 
 
 ```mermaid
 flowchart TD
-    A["UdpServer(Packet).run()"] --> B["IpAddress.bind(io, .dgram .udp)"]
+    A["Server(Packet).run()"] --> B["IpAddress.bind(io, .dgram .udp)"]
     B --> C["receive loop"]
-    C --> D["socket.receiveTimeout(io, buf, poll_timeout)"]
+    C --> D["wait readable (poll_timeout_ms), then socket.receive(io, buf)"]
     D -->|Timeout| E["checkDisconnections(clients, now)"]
     E --> C
     D -->|datagram| F{"size == @sizeOf(Packet)?"}
@@ -77,16 +79,16 @@ flowchart TD
 
 ```mermaid
 graph TD
-    zix["src/lib.zig"] --> Udp["udp/Udp.zig\nzix.Udp"]
+    zix["src/zix/lib.zig"] --> Udp["udp/Udp.zig\nzix.Udp"]
 
-    Udp --> config["config.zig\nEndianness, DispatchModel\nUdpServerConfig, UdpClientConfig"]
-    Udp --> packet["packet.zig\nFeedbackResult\ntoEndian, fromEndian"]
-    Udp --> server["server.zig\nUdpServer(Packet) (typed)"]
-    Udp --> client["client.zig\nUdpClient(Packet)"]
-    Udp --> core["core.zig\nHandlerFn, Sink (raw)"]
-    Udp --> datagram["datagram.zig\nraw-fd socket\nrecvmmsg / sendmmsg"]
-    Udp --> raw["raw.zig\nRaw(handler) facade\nrun() switch"]
-    raw --> dispatch["dispatch/\ncommon + async / pool /\nmixed / epoll / uring"]
+    Udp --> config["Config.zig, endianness.zig\nargs.zig"]
+    Udp --> packet["packet.zig, feedback.zig\ntoEndian, fromEndian\nFeedbackResult"]
+    Udp --> server["server.zig, ClientRecord.zig\nServer(Packet) (typed)"]
+    Udp --> raw["raw.zig\nRaw(handler)\nrun() switch"]
+    Udp --> handler["handler.zig, Sink.zig\nHandlerFn, Sink (raw)"]
+    raw --> dispatch["dispatch/\nasync / epoll / uring\nWorkerCtx"]
+    dispatch --> serve["serve.zig\nserveDatagram"]
+    dispatch --> datagram["datagram/\nsocket, address, gso\nRecvBatch, SendBatch"]
 ```
 
 ---
@@ -97,7 +99,7 @@ Access via `const zix = @import("zix");`
 
 | Symbol | Type | Description |
 | :- | :- | :- |
-| `zix.Udp.Server(Packet)` | generic fn | Returns `UdpServer(Packet)` type (typed messaging) |
+| `zix.Udp.Server(Packet)` | generic fn | Returns `Server(Packet)` type (typed messaging) |
 | `zix.Udp.Client(Packet)` | generic fn | Returns `UdpClient(Packet)` type |
 | `zix.Udp.Raw(handler)` | generic fn | Returns the raw-bytes datagram server type (ADR-049) |
 | `zix.Udp.Sink` | struct | Reply queue handed to a raw handler (`reply`, `replyTo`) |
@@ -110,12 +112,12 @@ Access via `const zix = @import("zix");`
 | `zix.Udp.toEndian(Packet, pkt, end)` | fn | Apply endianness before wire send |
 | `zix.Udp.fromEndian(Packet, pkt, end)` | fn | Apply endianness after wire receive |
 
-### UdpServer(Packet) methods
+### Server(Packet) methods
 
 | Method | Description |
 | :- | :- |
 | `init(config, args)` | Port must be non-zero. When `config.allow_args` is set, reads `--ip` / `--port` from `args`, otherwise pass `.{}` and args are ignored |
-| `run()` | Bind socket (io from config.io), enter receive loop. Blocks until error. |
+| `run()` | Bind socket (io from config.io), enter receive loop. Blocks until config.io cancels the loop, or a setup error. |
 | `deinit()` | Release resources. |
 
 ### UdpClient(Packet) methods
@@ -129,10 +131,10 @@ Access via `const zix = @import("zix");`
 
 ---
 
-## UdpServerConfig
+## ServerConfig
 
 ```zig
-pub const UdpServerConfig = struct {
+pub const ServerConfig = struct {
     io:                    std.Io,                     // caller-owned, must outlive the server
     allocator:             std.mem.Allocator,          // caller-owned (client list + broadcast snapshots, raw batches)
     ip:                    []const u8,                 // bind address
@@ -140,7 +142,7 @@ pub const UdpServerConfig = struct {
     allow_args:            bool       = false,          // when true, init reads --ip / --port from args
     endianness:            Endianness = .LITTLE,
     conn_timeout_ms:       u32        = 5000, // silence before client considered disconnected
-    poll_timeout_ms:       i64        = 2000, // receiveTimeout interval for disconnect checks
+    poll_timeout_ms:       i64        = 2000, // readiness wait per loop, the disconnect check period
     auto_ack:              bool       = false, // send 0x06 ACK to sender on receipt
     error_report:          bool       = false, // send 0x15 NACK on malformed/oversized datagram
     auto_echo:             bool       = false, // send received packet back to sender only
@@ -220,7 +222,7 @@ A single `init(config, args)` takes the process args. The `allow_args` flag deci
 | `false` (default) | Args are ignored. Port comes from the config struct. Pass `.{}` for `args`. | none |
 | `true` | Recognized flags override the config. A missing or unknown flag keeps the config value. | `--ip` / `--port` (server), `--bind-ip` / `--bind-port` / `--server-port` (client) |
 
-The port guard is independent of `allow_args`: `init()` fails with `error.ZixPortNotConfigured` when the resolved port is zero. Validation happens at `init()`, not at `run()`.
+The port guard is independent of `allow_args`: `init()` fails with `error.ZixUdp_Server_PortNotConfigured` (typed) or `error.ZixUdp_Raw_PortNotConfigured` (raw) when the resolved port is zero. Validation happens at `init()`, not at `run()`.
 
 ---
 
@@ -252,7 +254,7 @@ flowchart TD
     B --> C{"poll_timeout_ms\nelapsed since last check?"}
     C -->|yes| D["checkDisconnections()"]
     C -->|no| E["skip check"]
-    F["receiveTimeout (Timeout error)"] --> D
+    F["poll wait (no datagram in poll_timeout_ms)"] --> D
     D --> G["for each client:\nelapsed = now - last_seen"]
     G --> H{"elapsed >= conn_timeout_ms?"}
     H -->|yes| I["swapRemove from clients list\nlog disconnect"]
@@ -313,9 +315,30 @@ Use `std.heap.smp_allocator` (or any general-purpose allocator) so that `free()`
 
 ---
 
+## Error Handling
+
+| Error | Source | Meaning |
+| :- | :- | :- |
+| `ZixUdp_Server_PortNotConfigured` | `Server(Packet).init()` | the resolved port is 0 |
+| `ZixUdp_Server_ResolveFailed` | `Server(Packet).run()` | `config.ip` is not an IP address |
+| `ZixUdp_Server_BindFailed` | `Server(Packet).run()` | the bind failed |
+| `ZixUdp_Raw_PortNotConfigured` | `Raw(handler).init()` | the resolved port is 0 |
+| `ZixUdp_Raw_DispatchModelUnsupported` | `Raw(handler).run()` | `.IOCP`, `.KQUEUE`, or `.EPOLL` / `.URING` off Linux |
+| `ZixUdp_Raw_ParseFailed` | `Raw(handler).run()` | `config.ip` is not an IP address |
+| `ZixUdp_Raw_SocketFailed` | `Raw(handler).run()` | the socket could not be created |
+| `ZixUdp_Raw_ReusePortFailed` | `Raw(handler).run()` | the kernel refused SO_REUSEPORT |
+| `ZixUdp_Raw_BindFailed` | `Raw(handler).run()` | the bind failed |
+| `ZixUdp_Raw_OutOfMemory` | `Raw(handler).run()` | a batch or worker table could not be allocated |
+| `ZixUdp_Raw_SpawnFailed` | `Raw(handler).run()` | a worker thread could not start |
+| `ZixUdp_Raw_SetupFailed` | `Raw(handler).run()` | a worker could not set up or run its loop |
+
+The raw set also names `ZixUdp_Raw_RecvFailed` and `ZixUdp_Raw_SendFailed`. `run()` does not return them today: a failed receive or send is logged at most and the loop keeps serving.
+
+---
+
 ## RFC Notes
 
-- **RFC 768 (UDP)**: Port 0 is reserved. `init()` rejects it with `error.ZixPortNotConfigured`. Max payload is 65,507 bytes, enforced at comptime via `@compileError`.
+- **RFC 768 (UDP)**: Port 0 is reserved. `init()` rejects it with `error.ZixUdp_Server_PortNotConfigured` (typed) or `error.ZixUdp_Raw_PortNotConfigured` (raw). Max payload is 65,507 bytes, enforced at comptime via `@compileError`.
 - **RFC 791 / network convention**: `Endianness.BIG` corresponds to network byte order (big-endian).
 - Timeout-based disconnect detection has no RFC (application-level behavior since UDP is connectionless).
 - ACK (0x06) and NACK (0x15) byte values are ASCII control codes, not defined by any UDP RFC.
@@ -324,7 +347,7 @@ Use `std.heap.smp_allocator` (or any general-purpose allocator) so that `free()`
 
 ## Logger Integration
 
-`UdpServerConfig.logger: ?*Logger = null`. When non-null:
+`ServerConfig.logger: ?*Logger = null`. When non-null:
 - `system(.INFO, "udp", ...)` on bind and shutdown.
 - `packet(.RECV, peer, size, err)` inside `processPacket` after each received datagram. `peer` is the sender address. `size` is `@sizeOf(Packet)`.
 
@@ -354,7 +377,7 @@ Alongside the typed `Server(Packet)`, `zix.Udp.Raw(handler)` serves variable-len
 
 - Handler: `fn(datagram: []const u8, peer: *const std.Io.net.IpAddress, sink: *Sink) void`. It gets the bytes as received (up to `max_recv_buf`), the peer, and a `Sink`. `sink.reply(bytes)` answers the sender with no address conversion, `sink.replyTo(peer, bytes)` answers an explicit peer.
 - Batched I/O (Linux): receive in `recvmmsg` batches (`recv_batch`), send in `sendmmsg` batches (`send_batch`). Replies coalesce into one `sendmmsg` per received batch. Non-Linux falls back to a single `std.Io.net` receive loop.
-- Dispatch (`dispatch_model`, the same enum as the TCP engines, partitioned per ADR-043 into `src/udp/dispatch/`): `.ASYNC` runs a single worker. `.EPOLL` / `.URING` run one SO_REUSEPORT worker per CPU (per-core shared-nothing) and are Linux-only, rejected off Linux with `error.ZixDispatchModelUnsupported`. `.EPOLL` is an epoll readiness loop, `.URING` a real io_uring completion loop (epoll fallback when io_uring is unavailable).
+- Dispatch (`dispatch_model`, the same enum as the TCP engines, partitioned per ADR-043 into `src/zix/udp/dispatch/`): `.ASYNC` runs a single worker. `.EPOLL` / `.URING` run one SO_REUSEPORT worker per CPU (per-core shared-nothing) and are Linux-only, rejected off Linux with `error.ZixUdp_Raw_DispatchModelUnsupported`. `.EPOLL` is an epoll readiness loop, `.URING` a real io_uring completion loop (epoll fallback when io_uring is unavailable).
 
 ```zig
 fn handler(dg: []const u8, peer: *const std.Io.net.IpAddress, sink: *zix.Udp.Sink) void {
