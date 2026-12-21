@@ -140,7 +140,19 @@ __**Update:**__
       sudah diterima tetapi belum diterapkan.
     - `max_entries` dan `max_value_bytes` diganti dengan `cache_max_entries` dan
       `cache_max_value_bytes`.
-    - `.ASYNC` menyalin setiap field `Config` ke setiap koneksi.
+    - `.ASYNC` melayani di grup tetap `workers` thread (0 = cpu_count, dulu diabaikan) dan
+      memarkir koneksi keep-alive idle di `epoll` atau `kqueue`, tanpa memegang thread:
+        - Perbaikan: memori bocor di setiap koneksi yang diterima, dan koneksi idle bisa
+          membuat koneksi baru menunggu begitu semua thread pool terpakai.
+        - Perbaikan: error accept apa pun menghentikan server. Sekarang dicatat di WARN, dan
+          accept berikutnya menunggu 10 ms saat descriptor atau memori habis.
+        - Perbaikan: meng-cancel `run()` membiarkan koneksi terbuka tetap jalan dan
+          melaporkan kegagalan. Sekarang koneksi diakhiri dan `run()` kembali tanpa error.
+        - Breaking: `async_limit` milik io tidak lagi membatasinya. Pakai `workers` atau
+          `concurrent_limit`.
+        - Breaking: `ZixHttp1_Server_AcceptFailed` dihapus, dan
+          `ZixHttp1_Server_AsyncSetupFailed` baru.
+        - Koneksi SSE atau WebSocket memegang satu worker sampai selesai.
     - `.EPOLL` dan `.URING` memasang `send_date_header`, `max_response_headers`,
       `handler_timeout_ms`, `max_request_body`, dan `large_body_recv_buf` per worker.
       Buffer per koneksi mengikuti `max_recv_buf` (sebelumnya tetap 16 KiB).
@@ -148,9 +160,8 @@ __**Update:**__
     - `response_cache` aktif di `.ASYNC`, `.EPOLL`, dan `.URING`:
         - `.EPOLL` dan `.URING` membuat satu cache per worker dan membebaskannya
           saat worker selesai.
-        - `.ASYNC` membuat satu cache per thread io pool (`utils/cache/async.zig`).
-          Cache dibebaskan saat accept loop berhenti, dan cache yang masih dipakai
-          koneksi yang terbuka baru dibebaskan saat koneksi itu selesai.
+        - `.ASYNC` membuat satu cache per worker (`utils/cache/async.zig`), dibebaskan saat
+          server berakhir.
         - `cache_max_total_bytes` bukan bagian dari `Config` `zix.Http1`.
     - `.IOCP` dan `.KQUEUE` mengembalikan `error.ZixHttp1_Server_DispatchModel_NotSupported`
       dari `run()`. `run()` mencantumkan setiap dispatch model, jadi model baru tidak
@@ -179,9 +190,7 @@ __**Update:**__
       di-porting.
     - `http1_manual_concurrent`, `http1_sse`, `http1_cache`, dan `http1_compression`
       di-porting.
-    - `http1_manual_concurrent` membatasi io dengan `async_limit`, bukan `concurrent_limit`.
-      `.ASYNC` mendispatch lewat `io.async()`, dan `concurrent_limit` hanya membatasi
-      `io.concurrent()`, jadi batas yang lama tidak berefek.
+    - `http1_manual_concurrent` membatasi worker `.ASYNC` dengan `concurrent_limit` milik io.
     - `http1_sse` menyematkan halaman HTML-nya, jadi bisa dijalankan dari direktori mana pun.
     - `http1_cache` memakai `res.sendFromCache` dan `res.sendCached`.
     - `http1_compression` memakai `res.sendNegotiated` dan `zix.utils.compression.encode`.
