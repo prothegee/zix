@@ -53,6 +53,8 @@ tls_port: u16 = 0,
 // TODO: tls_redirect: bool = false,
 logger: ?*Logger = null,
 dispatch_model: DispatchModel,
+/// Worker threads. 0 means one per CPU. Under .ASYNC an idle connection holds no
+/// worker, but each open SSE or WebSocket connection holds one until it ends.
 workers: usize = 0,
 /// Worker thread stack in bytes for .EPOLL and .URING. Demand-paged, so RSS only
 /// grows with the depth a handler uses. Not applied yet: workers still spawn with
