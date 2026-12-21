@@ -4,54 +4,41 @@ Internal implementation details. For design rationale see [`docs/hld-uds.md`](hl
 
 ---
 
-## server.zig
+## Server.zig, serve.zig, handler.zig
 
-### Server namespace and factory type
+### Server record
 
 ```zig
-// Namespace with a comptime constructor (ADR-039), mirroring zix.Tcp.
-pub const UdsServer = struct {
-    pub fn init(comptime handler: HandlerFn, config: UdsServerConfig) !UdsServerImpl(handler)
-};
+// Server.zig, exported as zix.Uds.Server
+config: Config,
+handler: *const HandlerFn,
 
-// Per-connection factory: handler baked into the type, io from config.io.
-fn UdsServerImpl(comptime handler: HandlerFn) type {
-    // config: UdsServerConfig
-    // pub fn init(config) !Self          -> error.ZixPathEmpty if config.path is empty
-    // pub fn deinit(self) void           -> no-op: resources released inside run()
-    // pub fn run(self) !void             -> reads config.io, runs the accept loop
-}
+pub fn init(comptime handler: HandlerFn, config: Config) Error!Self   // PathEmpty, Unsupported
+pub fn deinit(self: *Self) void                                       // no-op, run() releases everything
+pub fn run(self: *const Self) Error!void                              // MaxRecvBufZero, PathInvalid, ListenFailed
 ```
 
 The built-in echo default is the public `zix.Uds.echoHandler`, passed explicitly to `init`.
 
 ### run()
 
+`Server.run()` checks `max_recv_buf`, ignores SIGPIPE, then calls `serve.run`:
+
 ```
 1. unlink config.path (ignore error, stale socket cleanup)
-2. UnixAddress.init(config.path)
-3. ua.listen(io, .{ .kernel_backlog = config.kernel_backlog }) -> net_server
-4. defer: net_server.deinit(io) + unlink config.path
-5. accept loop:
-       stream = net_server.accept(io) catch |err| { log warn; continue }   // blocks until connection
+2. UnixAddress.init(config.path)                         <- PathInvalid
+3. address.listen(io, .{ .kernel_backlog })              <- ListenFailed
+4. defer: server.deinit(io) + unlink config.path
+5. connections: std.Io.Group, connections.cancel(io) when run() returns
+6. accept loop:
+       stream = server.accept(io)
+           Canceled, SocketNotListening -> return
+           any other error              -> log WARN, accept again
        applyConnTimeout(stream.socket.handle, config.recv_timeout_ms, config.send_timeout_ms)
-       task = ConnTask{ stream, io, logger: config.logger }
-       io.concurrent(dispatch, .{task}) catch dispatch(task)
+       connections.concurrent(io, dispatchConn, args), or inline when no concurrency is left
 ```
 
-Accept is single-threaded (`.ASYNC`-style pattern). Each connection has `SO_RCVTIMEO` / `SO_SNDTIMEO` applied (`applyConnTimeout`, a no-op when both are 0), then is dispatched via `io.concurrent()` so the accept loop is not blocked by slow handlers. `dispatch` is a local closure logging "connection accepted" (when a logger is set) before calling the comptime-baked `handler`.
-
-### ConnTask
-
-Private struct passed by value to `io.concurrent()`:
-
-```zig
-const ConnTask = struct {
-    stream: std.Io.net.Stream,
-    io: std.Io,
-    logger: ?*Logger,
-};
-```
+One thread accepts. `applyConnTimeout` sets `SO_RCVTIMEO` / `SO_SNDTIMEO` per connection (a no-op when both are 0). `dispatchConn` logs "connection accepted" when a logger is set, then calls the handler. A group task frees its resources when it returns.
 
 ### echoHandler()
 
@@ -71,6 +58,8 @@ Stack buffers only (no heap allocation inside `echoHandler`).
 ---
 
 ## client.zig
+
+This section describes the 0.5.x client. It moves to `zix.Client.Uds` and is not in 0.6.x yet.
 
 ### UdsClient
 
@@ -113,10 +102,10 @@ Stack read buffer (4096 bytes). Returns a slice into the caller's `buf`.
 
 ---
 
-## config.zig
+## Config.zig
 
 ```zig
-pub const UdsServerConfig = struct {
+pub const ServerConfig = struct {
     io:              std.Io,
     allocator:       std.mem.Allocator,  // unused in current impl: reserved for future extensions
     path:            []const u8,
@@ -134,7 +123,7 @@ pub const UdsClientConfig = struct {
 };
 ```
 
-`allocator` is present in `UdsServerConfig` for API consistency with `UdpServerConfig` and to allow future extensions (e.g. connection pool, per-connection allocations). The current implementation does not heap-allocate: all buffers are stack-local inside the handler.
+`allocator` is present in `ServerConfig` for API consistency with `zix.Udp.ServerConfig` and to allow future extensions (e.g. connection pool, per-connection allocations). The current implementation does not heap-allocate: all buffers are stack-local inside the handler.
 
 `recv_timeout_ms` / `send_timeout_ms` set `SO_RCVTIMEO` / `SO_SNDTIMEO` on the server (`applyConnTimeout`, one call per accepted connection). On the client both are enforced via `pollReady` instead (see [client.zig](#clientzig)), not `setsockopt`.
 
