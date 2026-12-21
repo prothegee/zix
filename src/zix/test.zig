@@ -46,6 +46,7 @@ test {
     _ = @import("logger/Timestamp.zig");
     _ = @import("logger/format.zig");
     _ = @import("logger/windows_file.zig");
+    _ = @import("multiplexers/ConnPark.zig");
     _ = @import("multiplexers/cpu_affinity.zig");
     _ = @import("multiplexers/reuseport.zig");
     _ = @import("multiplexers/slab.zig");
@@ -307,6 +308,7 @@ test {
     _ = @import("tcp/http1/reader.zig");
     _ = @import("tcp/http1/router.zig");
     _ = @import("tcp/http1/serve.zig");
+    _ = @import("tcp/http1/served.zig");
     _ = @import("tcp/http1/static.zig");
     _ = @import("tcp/http1/writer.zig");
     _ = @import("tcp/http1/websocket.zig");
