@@ -81,11 +81,26 @@ const Self = @This();
 
 const IS_LINUX = builtin.target.os.tag == .linux;
 
+/// What the private functions return, translated by innerError.
+const Inner = Error || std.mem.Allocator.Error || gso_mod.Error;
+
+/// Map a private error onto the same condition of this module.
+fn innerError(err: Inner) Error {
+    @branchHint(.cold);
+
+    return switch (err) {
+        error.OutOfMemory => Error.ZixUdp_SendBatch_OutOfMemory,
+        error.ZixUdp_Gso_SendFailed => Error.ZixUdp_SendBatch_SendFailed,
+        error.ZixUdp_SendBatch_OutOfMemory => Error.ZixUdp_SendBatch_OutOfMemory,
+        error.ZixUdp_SendBatch_SendFailed => Error.ZixUdp_SendBatch_SendFailed,
+    };
+}
+
 fn allocate(
     allocator: std.mem.Allocator,
     count: usize,
     buf_bytes: usize,
-) std.mem.Allocator.Error!Self {
+) Inner!Self {
     const data = try allocator.alloc(u8, buf_bytes);
     errdefer allocator.free(data);
 
@@ -135,7 +150,7 @@ fn groupSegment(self: *const Self, index: usize, len: usize) u16 {
 }
 
 /// Send the queued replies past ring_sent, one sendmsg per GSO group.
-fn flushGso(self: *Self, fd: std.posix.socket_t) gso_mod.Error!void {
+fn flushGso(self: *Self, fd: std.posix.socket_t) Inner!void {
     var index = self.ring_sent;
     while (index < self.count) {
         const len = gso_mod.groupLen(self.iovs[0..self.count], self.names[0..self.count], index);
@@ -240,9 +255,7 @@ pub const Error = error {
 /// - Self
 /// - Error.ZixUdp_SendBatch_OutOfMemory when an allocation fails
 pub fn init(allocator: std.mem.Allocator, count: usize, buf_bytes: usize) Error!Self {
-    return allocate(allocator, count, buf_bytes) catch |err| switch (err) {
-        error.OutOfMemory => Error.ZixUdp_SendBatch_OutOfMemory,
-    };
+    return allocate(allocator, count, buf_bytes) catch |err| innerError(err);
 }
 
 /// Free every slice of the batch.
@@ -351,9 +364,7 @@ pub fn flush(self: *Self, fd: std.posix.socket_t) Error!void {
     if (comptime !IS_LINUX) return Error.ZixUdp_SendBatch_SendFailed;
 
     if (self.gso) {
-        self.flushGso(fd) catch |err| switch (err) {
-            error.ZixUdp_Gso_SendFailed => return Error.ZixUdp_SendBatch_SendFailed,
-        };
+        self.flushGso(fd) catch |err| return innerError(err);
     } else {
         try self.flushBatch(fd);
     }
@@ -460,6 +471,25 @@ fn testReceive(socket: std.Io.net.Socket, out: []u8) ![]u8 {
 
 fn testDest(socket: std.Io.net.Socket) std.posix.sockaddr.in6 {
     return address.ipToSockaddr6(socket.address);
+}
+
+test "zix udp datagram: SendBatch, innerError keeps the condition name" {
+    try std.testing.expectEqual(
+        Error.ZixUdp_SendBatch_OutOfMemory,
+        innerError(error.OutOfMemory),
+    );
+    try std.testing.expectEqual(
+        Error.ZixUdp_SendBatch_SendFailed,
+        innerError(error.ZixUdp_Gso_SendFailed),
+    );
+    try std.testing.expectEqual(
+        Error.ZixUdp_SendBatch_OutOfMemory,
+        innerError(error.ZixUdp_SendBatch_OutOfMemory),
+    );
+    try std.testing.expectEqual(
+        Error.ZixUdp_SendBatch_SendFailed,
+        innerError(error.ZixUdp_SendBatch_SendFailed),
+    );
 }
 
 test "zix udp datagram: SendBatch, queue copies replies in order" {
