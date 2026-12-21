@@ -13,11 +13,10 @@
 //! ### note:
 //!
 //! main does not take std.process.Init, because the io is created here by hand.
-//! .ASYNC runs each accepted connection through io.async(), so the cap is the io
-//! async_limit (concurrent_limit only caps io.concurrent()). When the pool is
-//! full, io.async() runs the connection inline on the accept loop, so up to
-//! CONCURRENT_LIMIT + 1 connections run at once. .EPOLL and .URING ignore this
-//! io limit: their worker count comes from WORKERS.
+//! .ASYNC starts its workers with io.concurrent, so the io concurrent_limit caps
+//! them: at most CONCURRENT_LIMIT requests run at once, while idle keep-alive
+//! connections wait without a worker. .EPOLL and .URING ignore this io limit:
+//! their worker count comes from WORKERS.
 //!
 //! ---------------------------------------------------------
 //!
@@ -50,7 +49,7 @@ const DISPATCH_MODEL:zix.Http1.DispatchModel =
 const MAX_RECV_BUF:usize = 16 * 1024;
 const COMPRESSION_MAX_OUT:usize = 256 * 1024;
 
-/// Thread pool cap for io.async() (0 means unlimited).
+/// Cap for io.concurrent (0 means unlimited).
 const CONCURRENT_LIMIT:usize = 4;
 
 // --------------------------------------------------------- //
@@ -93,7 +92,7 @@ pub fn main() !void {
         std.Io.Limit.limited(CONCURRENT_LIMIT);
 
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{
-        .async_limit = limit,
+        .concurrent_limit = limit,
     });
     defer threaded.deinit();
 
