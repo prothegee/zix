@@ -4,11 +4,11 @@ Detail implementasi internal untuk lapisan UDP. Untuk dasar keputusan desain lih
 
 ---
 
-## server.zig: UdpServer(Packet)
+## server.zig: Server(Packet)
 
 ### Assert ukuran comptime
 
-Di bagian atas `UdpServer(Packet)`:
+Di bagian atas `Server(Packet)`:
 ```zig
 // RFC 768: max UDP payload = 65,535 - 8 (UDP header) - 20 (min IPv4 header) = 65,507 bytes.
 if (@sizeOf(Packet) > 65_507) @compileError("Packet size exceeds maximum UDP payload of 65,507 bytes (RFC 768)");
@@ -32,14 +32,16 @@ Identitas client adalah alamat remote. Index bersifat informatif, tidak stabil l
 
 ```
 1. Bind: IpAddress.parse(ip, port) -> addr.bind(io, .dgram .udp) -> Socket
-2. poll_timeout = Io.Timeout { .duration = fromMilliseconds(poll_timeout_ms) }
+2. tasks: std.Io.Group, tasks.cancel(io) when run() returns
 3. Loop:
-      msg = socket.receiveTimeout(io, buf, poll_timeout)
-      if Timeout:
+      io.checkCancel() -> return when canceled
+      ready = waitReady(socket, READABLE, poll_timeout_ms)
+      if not ready:
         now = Timestamp.now(io, .awake)
         checkDisconnections(clients, now, conn_timeout_ms)
         last_check = now
         continue
+      msg = socket.receive(io, buf)
       if msg.flags.trunc or msg.data.len != @sizeOf(Packet):
         if error_report: socket.send(io, &msg.from, &[_]u8{0x15})
         continue
@@ -47,7 +49,7 @@ Identitas client adalah alamat remote. Index bersifat informatif, tidak stabil l
       upsert ClientRecord for msg.from
       rate-limited checkDisconnections (if elapsed >= poll_timeout_ms since last_check)
       if broadcast: heap-alloc peer snapshot []IpAddress from clients
-      io.concurrent(processPacket, Task{ ... })
+      tasks.concurrent(io, processPacket, Task{ ... })
 ```
 
 ### Task
@@ -57,14 +59,13 @@ const Task = struct {
     buf:          [@sizeOf(Packet)]u8,  // salinan byte datagram yang diterima
     from:         std.Io.net.IpAddress, // alamat pengirim
     socket:       std.Io.net.Socket,    // shared: UDP send bersifat kernel-atomic per datagram
-    io:           std.Io,
-    config:       UdpServerConfig,
+    config:       Config,
     peers:        []std.Io.net.IpAddress, // snapshot heap-allocated, dibebaskan di processPacket
     sender_index: usize,
 };
 ```
 
-`Task` diteruskan sebagai nilai ke `io.concurrent()`. Semua field adalah tipe nilai atau handle yang aman untuk disalin (tidak ada shared mutable state kecuali `socket`, yang aman karena UDP `send()` bersifat kernel-atomic per datagram).
+`Task` diteruskan sebagai nilai ke `tasks.concurrent()`. Semua field adalah tipe nilai atau handle yang aman untuk disalin (tidak ada shared mutable state kecuali `socket`, yang aman karena UDP `send()` bersifat kernel-atomic per datagram).
 
 ### processPacket()
 
@@ -97,6 +98,8 @@ while i < clients.items.len:
 ---
 
 ## client.zig: UdpClient(Packet)
+
+Bagian ini menjelaskan client 0.5.x. Client itu pindah ke `zix.Client.Udp` dan belum ada di 0.6.x.
 
 ### Assert ukuran comptime
 
@@ -183,11 +186,11 @@ Kedua fungsi mengembalikan nilai baru sementara nilai aslinya tidak dimodifikasi
 
 ---
 
-## config.zig: allow_args / Endianness / Config
+## Config.zig, args.zig, endianness.zig: allow_args / Endianness / Config
 
 ### Gate allow_args
 
-Kedua config membawa `allow_args: bool = false`. `init(config, args)` membaca `--ip` / `--port` (server) atau `--bind-ip` / `--bind-port` / `--server-port` (client) dari `args` hanya saat flag diset, lewat `applyServerArgs` / `applyClientArgs`. Flag yang hilang atau tidak dikenali mempertahankan nilai konfigurasi. Parse args hanya di-compile saat `args` berupa `std.process.Args` nyata, jadi memberikan `.{}` (tanpa CLI) melewatinya saat comptime. Guard port tetap jalan: port hasil bernilai nol menghasilkan `error.ZixPortNotConfigured`.
+Kedua config membawa `allow_args: bool = false`. `init(config, args)` membaca `--ip` / `--port` (server) atau `--bind-ip` / `--bind-port` / `--server-port` (client) dari `args` hanya saat flag diset, lewat `applyServerArgs` / `applyClientArgs`. Flag yang hilang atau tidak dikenali mempertahankan nilai konfigurasi. Parse args hanya di-compile saat `args` berupa `std.process.Args` nyata, jadi memberikan `.{}` (tanpa CLI) melewatinya saat comptime. Guard port tetap jalan: port hasil bernilai nol menghasilkan `PortNotConfigured`.
 
 ### Nilai backing enum
 
@@ -203,12 +206,29 @@ Stabilitas penting karena enum ini dapat muncul dalam config yang diserialisasi 
 
 ## Jalur raw-bytes (ADR-049)
 
-Server datagram raw-bytes (`zix.Udp.Raw`) terpisah dari engine typed di atas dan mengikuti layout `zix.Http1` (`core.zig` + `dispatch/` + `run()` switch tipis). Lihat ADR-049 untuk desainnya.
+Server datagram raw-bytes (`zix.Udp.Raw`) terpisah dari engine typed di atas. Lihat ADR-049 untuk desainnya.
 
-- `datagram.zig`: primitive raw-fd. `open` memakai syscall `std.os.linux` mentah (`socket` / `bind`, karena `std.posix` tidak lagi membungkusnya setelah migrasi std.Io) plus safe wrapper `std.posix.setsockopt` untuk SO_REUSEADDR / SO_REUSEPORT. `RecvBatch` membagi satu backing buffer jadi `recv_batch` slot MTU yang disambungkan ke array `mmsghdr` / `iovec` / name untuk `recvmmsg`, dipanggil dengan `MSG_WAITFORONE` agar kembali pada datagram pertama ketimbang menunggu seluruh batch. `SendBatch.queue` menyalin tiap balasan ke backing buffer-nya sendiri (jadi balasan yang menunjuk ke receive buffer tetap valid), dan `flush` menguras antrian dengan `sendmmsg`, menangani partial send. `errno` dibaca dari return syscall mentah via `std.posix.errno`.
-- `core.zig`: `HandlerFn` dan `Sink`. `Sink.reply` memakai ulang `sockaddr.in` pengirim yang diisi kernel tanpa konversi, `Sink.replyTo` mengonversi `std.Io.net.IpAddress`. Batch yang penuh di-flush di tengah handler lalu di-queue ulang.
-- `dispatch/common.zig`: `workerLoop` (recvmmsg masuk, handler per datagram, sendmmsg keluar), `runSingle` (satu worker di thread pemanggil, ASYNC), dan `runFallback` (non-Linux, loop `std.Io.net` portabel yang didelegasikan `runSingle`). `dispatch/async.zig` mendelegasikan ke `runSingle`. `dispatch/epoll.zig` dan `dispatch/uring.zig` memiliki loop per-core sendiri (`workerLoopEpoll`, dan `workerLoopUring` ring io_uring nyata dengan fallback epoll).
+- `datagram/socket.zig`: `open` mem-bind satu socket dual-stack dengan syscall `std.os.linux` mentah, dan memasang SO_REUSEADDR / SO_REUSEPORT bila diminta. `datagram/address.zig` mengonversi antara `std.Io.net.IpAddress` dan `sockaddr.in6`.
+- `datagram/RecvBatch.zig`: membagi satu backing buffer jadi `recv_batch` slot berukuran `max_recv_buf` byte untuk `recvmmsg`. `recv` memakai `MSG_WAITFORONE`, jadi kembali pada datagram pertama ketimbang menunggu seluruh batch. `recvNow` tidak pernah memblokir.
+- `datagram/SendBatch.zig`: `queue` menyalin tiap balasan ke buffer-nya sendiri, jadi balasan yang menunjuk ke receive buffer tetap valid. `flush` menguras antrian dengan `sendmmsg` dan menangani partial send, atau mengirim group GSO (`datagram/gso.zig`) saat kernel mendukungnya.
+- `handler.zig` dan `Sink.zig`: `HandlerFn` dan `Sink`. `Sink.reply` memakai ulang alamat pengirim tanpa konversi, `Sink.replyTo` mengonversi `std.Io.net.IpAddress`. Batch yang penuh di-flush di tengah handler, lalu balasan di-queue ulang.
+- `serve.zig`: `serveDatagram`, satu datagram melewati handler.
+- `dispatch/async.zig`: satu worker di thread pemanggil. `runBatched` adalah loop Linux, `runPortable` loop `std.Io.net` di target lain.
+- `dispatch/epoll.zig` dan `dispatch/uring.zig`: satu worker SO_REUSEPORT per CPU (`serveWorker`). Semua socket di-bind sebelum worker mana pun mulai. Worker `.URING` tanpa io_uring menjalankan worker epoll.
 - `raw.zig`: `Raw(comptime handler)` dengan `init` / `deinit` dan `run()` yang switch atas `config.dispatch_model`.
+
+### Pemetaan error
+
+Sebuah kondisi mempertahankan namanya dari modul yang menemukannya sampai `ZixUdp_Raw_<Condition>`.
+
+| Ditemukan di | Kondisi | Jalur |
+| :- | :- | :- |
+| `datagram/socket.zig` | `ParseFailed`, `SocketFailed`, `ReusePortFailed`, `BindFailed` | lewat `Async`, `Epoll`, atau `Uring` |
+| `datagram/RecvBatch.zig` | `OutOfMemory`, `RecvFailed` | lewat `Async` |
+| `datagram/SendBatch.zig` | `OutOfMemory`, `SendFailed` | lewat `Async` |
+| `dispatch/epoll.zig`, `dispatch/uring.zig` | `DispatchModelUnsupported`, `OutOfMemory`, `SpawnFailed`, `SetupFailed` | langsung |
+
+Batch yang tidak bisa dialokasikan di dalam worker `.EPOLL` atau `.URING` muncul sebagai `SetupFailed`: worker menandai group, bukan mengembalikan error.
 
 ---
 
