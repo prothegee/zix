@@ -334,6 +334,25 @@ __**Update:**__
 
     ---
 
+- **`zix.Udp`** (server):
+    - Ported to `src/zix/udp/` for Zig 0.17: the typed `zix.Udp.Server(Packet)`, and
+      `zix.Udp.Raw(handler)` under `.ASYNC`, `.EPOLL`, and `.URING`.
+    - Breaking: errors follow `ZixUdp_Server_<Condition>` (typed) and `ZixUdp_Raw_<Condition>`
+      (raw). `error.ZixPortNotConfigured` is now `PortNotConfigured` under both prefixes. On
+      the raw path `error.ZixDispatchModelUnsupported` is now
+      `ZixUdp_Raw_DispatchModelUnsupported`, and `error.ZixUdpWorkerSetupFailed` is now
+      `ZixUdp_Raw_SetupFailed`.
+    - Breaking: `Raw.run()` names the bind step that failed, the same on every model.
+      `error.ZixUdpListenFailed` is now one of `ZixUdp_Raw_ParseFailed` (`config.ip` is not an
+      IP address), `ZixUdp_Raw_SocketFailed`, `ZixUdp_Raw_ReusePortFailed`, or
+      `ZixUdp_Raw_BindFailed`.
+    - Breaking: `zix.Udp.Client` and `zix.Udp.ClientConfig` are removed, the client moves to
+      `zix.Client.Udp` (not ported yet).
+    - Examples: `examples/udp_server.zig`, `examples/udp_server_raw.zig`, and
+      `examples/udp_server_tickrate.zig`, built with `zig build zix-example-udp`.
+
+    ---
+
 - **`zix.Http3`** (server):
     - Ported to `src/zix/udp/http3/` for Zig 0.17, under `.ASYNC`, `.EPOLL`, and `.URING`, split
       into `quic/`, `h3/`, `serve/`, and `dispatch/`. `dispatch/common.zig` is gone: one datagram
