@@ -4,54 +4,41 @@ Detail implementasi internal. Untuk alasan desain lihat [`docs/hld-uds-id.md`](h
 
 ---
 
-## server.zig
+## Server.zig, serve.zig, handler.zig
 
-### Namespace Server dan factory type
+### Record server
 
 ```zig
-// Namespace dengan constructor comptime (ADR-039), mengikuti zix.Tcp.
-pub const UdsServer = struct {
-    pub fn init(comptime handler: HandlerFn, config: UdsServerConfig) !UdsServerImpl(handler)
-};
+// Server.zig, diekspor sebagai zix.Uds.Server
+config: Config,
+handler: *const HandlerFn,
 
-// Factory per-connection: handler dibakukan ke tipe, io dari config.io.
-fn UdsServerImpl(comptime handler: HandlerFn) type {
-    // config: UdsServerConfig
-    // pub fn init(config) !Self          -> error.ZixPathEmpty jika config.path kosong
-    // pub fn deinit(self) void           -> no-op: resource dibebaskan di dalam run()
-    // pub fn run(self) !void             -> membaca config.io, menjalankan accept loop
-}
+pub fn init(comptime handler: HandlerFn, config: Config) Error!Self   // PathEmpty, Unsupported
+pub fn deinit(self: *Self) void                                       // no-op, run() membebaskan semuanya
+pub fn run(self: *const Self) Error!void                              // MaxRecvBufZero, PathInvalid, ListenFailed
 ```
 
 Default echo bawaan adalah `zix.Uds.echoHandler` publik, dilewatkan secara eksplisit ke `init`.
 
 ### run()
 
+`Server.run()` memeriksa `max_recv_buf`, mengabaikan SIGPIPE, lalu memanggil `serve.run`:
+
 ```
-1. unlink config.path (abaikan error, bersihkan socket yang kedaluwarsa)
-2. UnixAddress.init(config.path)
-3. ua.listen(io, .{ .kernel_backlog = config.kernel_backlog }) -> net_server
-4. defer: net_server.deinit(io) + unlink config.path
-5. loop accept:
-       stream = net_server.accept(io) catch |err| { log warn; continue }   // blokir sampai ada koneksi
+1. unlink config.path (abaikan error, bersihkan socket stale)
+2. UnixAddress.init(config.path)                         <- PathInvalid
+3. address.listen(io, .{ .kernel_backlog })              <- ListenFailed
+4. defer: server.deinit(io) + unlink config.path
+5. connections: std.Io.Group, connections.cancel(io) saat run() kembali
+6. loop accept:
+       stream = server.accept(io)
+           Canceled, SocketNotListening -> return
+           error lain                   -> log WARN, accept lagi
        applyConnTimeout(stream.socket.handle, config.recv_timeout_ms, config.send_timeout_ms)
-       task = ConnTask{ stream, io, logger: config.logger }
-       io.concurrent(dispatch, .{task}) catch dispatch(task)
+       connections.concurrent(io, dispatchConn, args), atau inline saat concurrency habis
 ```
 
-Accept berjalan single-threaded (pola mirip `.ASYNC`). Tiap koneksi diberi `SO_RCVTIMEO` / `SO_SNDTIMEO` (`applyConnTimeout`, no-op saat keduanya 0), lalu di-dispatch melalui `io.concurrent()` agar loop accept tidak diblokir oleh handler yang lambat. `dispatch` adalah closure lokal yang mencatat "connection accepted" (saat logger diset) sebelum memanggil `handler` yang dibakukan comptime.
-
-### ConnTask
-
-Struct privat yang diteruskan by value ke `io.concurrent()`:
-
-```zig
-const ConnTask = struct {
-    stream: std.Io.net.Stream,
-    io: std.Io,
-    logger: ?*Logger,
-};
-```
+Satu thread melakukan accept. `applyConnTimeout` memasang `SO_RCVTIMEO` / `SO_SNDTIMEO` per koneksi (no-op saat keduanya 0). `dispatchConn` mencatat "connection accepted" saat logger diset, lalu memanggil handler. Task di dalam group membebaskan resource-nya saat selesai.
 
 ### echoHandler()
 
@@ -71,6 +58,8 @@ Hanya menggunakan stack buffer (tidak ada alokasi heap di dalam `echoHandler`).
 ---
 
 ## client.zig
+
+Bagian ini menjelaskan client 0.5.x. Client itu pindah ke `zix.Client.Uds` dan belum ada di 0.6.x.
 
 ### UdsClient
 
@@ -113,10 +102,10 @@ Stack read buffer (4096 byte). Mengembalikan slice ke dalam `buf` milik pemanggi
 
 ---
 
-## config.zig
+## Config.zig
 
 ```zig
-pub const UdsServerConfig = struct {
+pub const ServerConfig = struct {
     io:              std.Io,
     allocator:       std.mem.Allocator,  // unused in current impl: reserved for future extensions
     path:            []const u8,
@@ -134,7 +123,7 @@ pub const UdsClientConfig = struct {
 };
 ```
 
-`allocator` ada di `UdsServerConfig` untuk konsistensi API dengan `UdpServerConfig` dan untuk mengakomodasi ekstensi di masa depan (misalnya connection pool, alokasi per-koneksi). Implementasi saat ini tidak melakukan alokasi heap: semua buffer bersifat stack-local di dalam handler.
+`allocator` ada di `ServerConfig` untuk konsistensi API dengan `zix.Udp.ServerConfig` dan untuk mengakomodasi ekstensi di masa depan (misalnya connection pool, alokasi per-koneksi). Implementasi saat ini tidak melakukan alokasi heap: semua buffer bersifat stack-local di dalam handler.
 
 `recv_timeout_ms` / `send_timeout_ms` menyetel `SO_RCVTIMEO` / `SO_SNDTIMEO` pada server (`applyConnTimeout`, satu call per koneksi yang diterima). Pada client keduanya ditegakkan lewat `pollReady` (lihat [client.zig](#clientzig)), bukan `setsockopt`.
 
