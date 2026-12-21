@@ -331,7 +331,7 @@ Every engine ships its matching client: the gRPC client, and raw `zix.Tcp`, `zix
 
 __*3. Three selectable dispatch models:*__
 
-- ASYNC (single accept thread, io.async() per conn): lowest latency at moderate load, and the only model available on every platform.
+- ASYNC (single accept thread, io.async() per conn, on `zix.Http1` a worker group with parked idle connections): lowest latency at moderate load, and the only model available on every platform.
 - EPOLL (shared-nothing: each worker owns a SO_REUSEPORT listener + epoll instance, level-triggered, no shared queue): Linux-only, best for high connection counts.
 - URING (shared-nothing io_uring: same thread-per-core topology as EPOLL, but completion-based so most syscall transitions are batched away): Linux-only.
 
@@ -730,12 +730,12 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-Manual I/O (explicit concurrency limit via `async_limit`, `.ASYNC` dispatch):
+Manual I/O (explicit concurrency limit via `concurrent_limit`, `.ASYNC` dispatch):
 ```zig
 pub fn main() !void {
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{
-        .async_limit = std.Io.Limit.limited(4), // pin the io.async() pool to 4 threads
-        // .async_limit = .unlimited             // let runtime decide
+        .concurrent_limit = std.Io.Limit.limited(4), // at most 4 workers
+        // .concurrent_limit = .unlimited             // the workers field decides
     });
     defer threaded.deinit();
 
@@ -766,7 +766,7 @@ pub fn main() !void {
 - [examples/http1_compression.zig](examples/http1_compression.zig) - `res.sendNegotiated` plus forced gzip, deflate, and br routes
 - [examples/http1_manual_concurrent.zig](examples/http1_manual_concurrent.zig) - explicit concurrency control via `Io.Threaded`
 
-**When to use:** start here for any plain HTTP service. Auto I/O (default) is the simplest path and lets the runtime size its own thread pool. Switch to manual I/O with `async_limit` only when concurrency must be capped explicitly: constrained memory, a fixed worker budget, or deterministic load tests. `.ASYNC` dispatches through `io.async()`, so `async_limit` is the cap (`concurrent_limit` only caps `io.concurrent()`). When the pool is full, `io.async()` runs the connection inline on the accept loop, so up to `async_limit + 1` connections run at once. `.EPOLL` and `.URING` do not read this limit, they use `workers`.
+**When to use:** start here for any plain HTTP service. Auto I/O (default) is the simplest path and lets the runtime size its own thread pool. Switch to manual I/O with `concurrent_limit` only when concurrency must be capped explicitly: constrained memory, a fixed worker budget, or deterministic load tests. `.ASYNC` starts its workers with `io.concurrent`, so `concurrent_limit` caps them. Idle keep-alive connections do not count, they hold no worker. `.EPOLL` and `.URING` do not read this limit, they use `workers`.
 
 <br>
 
@@ -893,9 +893,9 @@ Three dispatch models, selected via `config.dispatch_model` (`DispatchModel` enu
 const DISPATCH_MODEL: zix.Http1.DispatchModel = if (builtin.os.tag == .linux) .URING else .ASYNC;
 ```
 
-**`.ASYNC` (single accept, `io.async()` dispatch):**
+**`.ASYNC` (worker group, idle connections parked):**
 
-One accept thread dispatches each connection via `io.async()`. `workers` is ignored. Preferred for SSE and WebSocket (a long-lived connection costs a task, not a worker slot). Also suitable for an explicit `async_limit`. This is the only model available on every platform.
+`workers` threads serve requests, and an idle keep-alive connection holds none of them. An SSE or WebSocket connection holds one worker until it ends, so set `workers` above the number expected at once. This is the model for every non-Linux target.
 
 ```zig
 pub fn main(init: std.process.Init) !void {
@@ -904,7 +904,7 @@ pub fn main(init: std.process.Init) !void {
     }).dispatch, .{
         .io = init.io,
         .dispatch_model = .ASYNC, // required: .ASYNC, .EPOLL, or .URING
-        // workers = 0 -> cpu_count workers for .EPOLL / .URING, ignored by .ASYNC
+        // workers = 0 -> cpu_count workers
     });
 ```
 
@@ -1180,7 +1180,7 @@ pub fn eventsHandler(req: *zix.Http1.Request, res: *zix.Http1.Response, ctx: *zi
 | `writeNamedEvent(event, data)` | `event: <event>\ndata: <data>\n\n` |
 | `comment(text)` | `: <text>\n` (keepalive) |
 
-**Dispatch model:** use `.ASYNC`. SSE connections are long-lived, and `.ASYNC` dispatches each one via `io.async()`, so an open stream costs a task rather than an event-loop worker slot.
+**Dispatch model:** use `.ASYNC`, and set `workers` above the number of streams expected at once: an open stream holds one worker, idle keep-alive connections hold none.
 
 ```zig
 var server = zix.Http1.Server.init(zix.Http1.Router(&[_]zix.Http1.Route{
