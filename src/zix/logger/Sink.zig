@@ -239,3 +239,21 @@ test "zix logger: Sink, pendingBytes empties when the write is done" {
     try std.testing.expect(sink.isIdle());
 }
 
+test "zix logger: Sink, tryAppend accepts a record that exactly fills the buffer" {
+    var sink = Self{};
+    try sink.alloc(std.testing.allocator, 11);
+    defer sink.free(std.testing.allocator);
+
+    try std.testing.expect(sink.tryAppend("0123456789"));
+    try std.testing.expectEqual(sink.capacity(), sink.fill);
+}
+
+test "zix logger: Sink, tryAppend refuses one byte past the cap" {
+    var sink = Self{};
+    try sink.alloc(std.testing.allocator, 11);
+    defer sink.free(std.testing.allocator);
+
+    try std.testing.expect(!sink.tryAppend("0123456789A"));
+    try std.testing.expectEqual(@as(usize, 0), sink.fill);
+}
+
