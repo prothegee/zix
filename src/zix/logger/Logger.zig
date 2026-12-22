@@ -38,6 +38,9 @@ const Flusher = @import("Flusher.zig");
 const FileSink = @import("FileSink.zig");
 const Timestamp = @import("Timestamp.zig");
 const format = @import("format.zig");
+const config_mod = @import("Config.zig");
+const console_mode_mod = @import("console_mode.zig");
+const dir_mod = @import("dir.zig");
 
 // --------------------------------------------------------- //
 // Fields:
@@ -337,36 +340,11 @@ pub const Error = error{
 
 pub const Level = format.Level;
 
-pub const ConsoleMode = enum(u8) {
-    OFF = 0,
-    DEBUG_ONLY = 1,
-    ALWAYS = 2,
-};
+pub const ConsoleMode = console_mode_mod.ConsoleMode;
 
-/// Transfer direction for packet() and frame() log calls.
-pub const Dir = enum(u8) {
-    RECV = 0,
-    SEND = 1,
-};
+pub const Dir = dir_mod.Dir;
 
-pub const Config = struct {
-    /// Console output mode.
-    console: ConsoleMode = .OFF,
-    /// Minimum level for console output.
-    console_min_level: Level = .INFO,
-    /// Console descriptor. null means stderr.
-    console_fd: ?std.posix.fd_t = null,
-    /// Root directory for log files. Must already exist.
-    save_path: []const u8 = "",
-    /// Base name for log files.
-    save_file: []const u8 = "log",
-    /// Minimum level for file output.
-    save_min_level: Level = .INFO,
-    /// Lines per file before rotating.
-    max_lines: u64 = 1_000_000,
-    /// Bytes per write buffer, raised to fit one whole record.
-    write_buf_size: usize = 64 * 1024,
-};
+pub const Config = config_mod;
 
 /// Build a logger and open its day file immediately.
 ///
@@ -734,17 +712,78 @@ fn readDayFile(root: std.Io.Dir, allocator: std.mem.Allocator, name: []const u8)
     return error.ZixNoLogFile;
 }
 
-test "zix logger: Logger, config applies defaults" {
-    const config = Config{};
+const RACE_THREADS = 8;
 
-    try std.testing.expectEqual(ConsoleMode.OFF, config.console);
-    try std.testing.expectEqual(Level.INFO, config.console_min_level);
-    try std.testing.expectEqual(@as(?std.posix.fd_t, null), config.console_fd);
-    try std.testing.expectEqualStrings("", config.save_path);
-    try std.testing.expectEqualStrings("log", config.save_file);
-    try std.testing.expectEqual(Level.INFO, config.save_min_level);
-    try std.testing.expectEqual(@as(u64, 1_000_000), config.max_lines);
-    try std.testing.expectEqual(@as(usize, 64 * 1024), config.write_buf_size);
+const CAPTURE_NAME = "console-capture.log";
+
+fn fileLogger(root: []const u8) !Self {
+    return Self.init(std.testing.allocator, .{
+        .console = .OFF,
+        .save_path = root,
+        .save_min_level = .DEBUG,
+    });
+}
+
+fn expectFileLine(logger: *Self, root: std.Io.Dir, needle: []const u8) !void {
+    logger.flush();
+
+    const content = try readDayFile(root, std.testing.allocator, "log-000000.log");
+    defer std.testing.allocator.free(content);
+
+    try std.testing.expect(std.mem.indexOf(u8, content, needle) != null);
+}
+
+fn readCapture(root: std.Io.Dir) ![]u8 {
+    return root.readFileAlloc(
+        std.testing.io,
+        CAPTURE_NAME,
+        std.testing.allocator,
+        .limited(64 * 1024),
+    );
+}
+
+fn raceToFile(root: std.Io.Dir, root_path: []const u8) ![]u8 {
+    var logger = try fileLogger(root_path);
+    defer logger.deinit();
+
+    var threads: [RACE_THREADS]std.Thread = undefined;
+    for (&threads, 0..) |*thread, id| {
+        thread.* = try std.Thread.spawn(
+            .{},
+            Racer.run,
+            .{Racer{
+                .logger = &logger,
+                .id = id,
+            }},
+        );
+    }
+    for (&threads) |*thread| thread.join();
+
+    logger.flush();
+
+    return readDayFile(root, std.testing.allocator, "log-000000.log");
+}
+
+fn lastSequenceLogger(capture: std.posix.fd_t, root: []const u8) !Self {
+    return Self.init(std.testing.allocator, .{
+        .console = .OFF,
+        .console_fd = capture,
+        .save_path = root,
+        .save_min_level = .DEBUG,
+        .max_lines = 1,
+    });
+}
+
+fn exhaustSequence(logger: *Self) void {
+    logger.file.file_seq = MAX_FILE_SEQ;
+    logger.system(.INFO, "seq", "fills the last file", .{});
+    logger.system(.INFO, "seq", "asks for one more file", .{});
+}
+
+test "zix logger: Logger, Config is the Config file type" {
+    try std.testing.expect(Config == config_mod);
+    try std.testing.expect(ConsoleMode == console_mode_mod.ConsoleMode);
+    try std.testing.expect(Dir == dir_mod.Dir);
 }
 
 test "zix logger: Logger, no destination writes nothing" {
@@ -1086,47 +1125,38 @@ test "zix logger: Logger, records reach the file in order" {
     try std.testing.expectEqual(@as(usize, 200), expected);
 }
 
-test "zix logger: Logger, four threads lose no record" {
+test "zix logger: Logger, eight threads lose no record" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
     var root_buf: [64]u8 = undefined;
     const root = try rootPath(&root_buf, &tmp.sub_path);
 
-    var logger = try Self.init(std.testing.allocator, .{
-        .console = .OFF,
-        .save_path = root,
-        .save_min_level = .DEBUG,
-    });
-    defer logger.deinit();
-
-    const THREADS = 4;
-    var threads: [THREADS]std.Thread = undefined;
-    for (&threads, 0..) |*thread, id| {
-        thread.* = try std.Thread.spawn(
-            .{},
-            Racer.run,
-            .{Racer{
-                .logger = &logger,
-                .id = id,
-            }},
-        );
-    }
-    for (&threads) |*thread| thread.join();
-
-    logger.flush();
-
-    const content = try readDayFile(
-        tmp.dir,
-        std.testing.allocator,
-        "log-000000.log",
-    );
+    const content = try raceToFile(tmp.dir, root);
     defer std.testing.allocator.free(content);
 
     try std.testing.expectEqual(
-        @as(usize, THREADS * 100),
+        @as(usize, RACE_THREADS * 100),
         std.mem.count(u8, content, "\n"),
     );
+}
+
+test "zix logger: Logger, eight threads write no torn line" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var root_buf: [64]u8 = undefined;
+    const root = try rootPath(&root_buf, &tmp.sub_path);
+
+    const content = try raceToFile(tmp.dir, root);
+    defer std.testing.allocator.free(content);
+
+    var lines = std.mem.tokenizeScalar(u8, content, '\n');
+    while (lines.next()) |line| {
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, line, "[race]"));
+        try std.testing.expect(std.mem.indexOf(u8, line, " INFO   [race] thread=") != null);
+        try std.testing.expectEqual(@as(u8, '-'), line[4]);
+    }
 }
 
 test "zix logger: Logger, the write buffer batches records" {
@@ -1184,5 +1214,336 @@ test "zix logger: Logger, a narrow write buffer is widened" {
     defer std.testing.allocator.free(content);
 
     try std.testing.expect(std.mem.indexOf(u8, content, "record 1") != null);
+}
+
+test "zix logger: Logger, conn renders peer, duration, and a dash" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var root_buf: [64]u8 = undefined;
+    const root = try rootPath(&root_buf, &tmp.sub_path);
+
+    var logger = try fileLogger(root);
+    defer logger.deinit();
+
+    logger.conn("203.0.113.7:5000", 12, null);
+
+    try expectFileLine(&logger, tmp.dir, " INFO   [tcp:conn] 203.0.113.7:5000 dur=12ms -\n");
+}
+
+test "zix logger: Logger, conn with an error logs WARN" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var root_buf: [64]u8 = undefined;
+    const root = try rootPath(&root_buf, &tmp.sub_path);
+
+    var logger = try fileLogger(root);
+    defer logger.deinit();
+
+    logger.conn("203.0.113.7:5000", 7, "ECONNRESET");
+
+    try expectFileLine(
+        &logger,
+        tmp.dir,
+        " WARN   [tcp:conn] 203.0.113.7:5000 dur=7ms ECONNRESET\n",
+    );
+}
+
+test "zix logger: Logger, packet renders direction, peer, and size" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var root_buf: [64]u8 = undefined;
+    const root = try rootPath(&root_buf, &tmp.sub_path);
+
+    var logger = try fileLogger(root);
+    defer logger.deinit();
+
+    logger.packet(.RECV, "198.51.100.2:53", 512, null);
+
+    try expectFileLine(
+        &logger,
+        tmp.dir,
+        " INFO   [udp:pkt] recv 198.51.100.2:53 size=512 -\n",
+    );
+}
+
+test "zix logger: Logger, frame with an error logs WARN" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var root_buf: [64]u8 = undefined;
+    const root = try rootPath(&root_buf, &tmp.sub_path);
+
+    var logger = try fileLogger(root);
+    defer logger.deinit();
+
+    logger.frame(.SEND, "/run/zix.sock", 64, "EPIPE");
+
+    try expectFileLine(
+        &logger,
+        tmp.dir,
+        " WARN   [uds:frame] send /run/zix.sock size=64 EPIPE\n",
+    );
+}
+
+test "zix logger: Logger, session renders the FIX fields" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var root_buf: [64]u8 = undefined;
+    const root = try rootPath(&root_buf, &tmp.sub_path);
+
+    var logger = try fileLogger(root);
+    defer logger.deinit();
+
+    logger.session("A", "SENDER", "TARGET", 1, "logon");
+
+    try expectFileLine(
+        &logger,
+        tmp.dir,
+        " INFO   [fix:sess] 35=A sender=SENDER target=TARGET seq=1 logon\n",
+    );
+}
+
+test "zix logger: Logger, rpc renders status, bytes, and duration" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var root_buf: [64]u8 = undefined;
+    const root = try rootPath(&root_buf, &tmp.sub_path);
+
+    var logger = try fileLogger(root);
+    defer logger.deinit();
+
+    logger.rpc("203.0.113.7:6000", "/pkg.Svc/Call", 0, 10, 20, 3);
+
+    try expectFileLine(
+        &logger,
+        tmp.dir,
+        " INFO   [grpc:rpc] 203.0.113.7:6000 /pkg.Svc/Call status=0 recv=10 " ++
+            "sent=20 dur=3ms\n",
+    );
+}
+
+test "zix logger: Logger, rpc with a non-zero status logs WARN" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var root_buf: [64]u8 = undefined;
+    const root = try rootPath(&root_buf, &tmp.sub_path);
+
+    var logger = try fileLogger(root);
+    defer logger.deinit();
+
+    logger.rpc("203.0.113.7:6000", "/pkg.Svc/Call", 14, 10, 0, 3);
+
+    try expectFileLine(
+        &logger,
+        tmp.dir,
+        " WARN   [grpc:rpc] 203.0.113.7:6000 /pkg.Svc/Call status=14",
+    );
+}
+
+test "zix logger: Logger, console OFF writes nothing to the descriptor" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var capture = try tmp.dir.createFile(std.testing.io, CAPTURE_NAME, .{});
+    defer capture.close(std.testing.io);
+
+    var logger = try Self.init(std.testing.allocator, .{
+        .console = .OFF,
+        .console_min_level = .DEBUG,
+        .console_fd = capture.handle,
+    });
+    defer logger.deinit();
+
+    logger.system(.ERROR, "gate", "hidden-record", .{});
+    logger.flush();
+
+    const content = try readCapture(tmp.dir);
+    defer std.testing.allocator.free(content);
+
+    try std.testing.expectEqual(@as(usize, 0), content.len);
+}
+
+test "zix logger: Logger, console ALWAYS drops records below console_min_level" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var capture = try tmp.dir.createFile(std.testing.io, CAPTURE_NAME, .{});
+    defer capture.close(std.testing.io);
+
+    var logger = try Self.init(std.testing.allocator, .{
+        .console = .ALWAYS,
+        .console_min_level = .WARN,
+        .console_fd = capture.handle,
+    });
+    defer logger.deinit();
+
+    logger.system(.INFO, "gate", "quiet-record", .{});
+    logger.flush();
+
+    const content = try readCapture(tmp.dir);
+    defer std.testing.allocator.free(content);
+
+    try std.testing.expect(std.mem.indexOf(u8, content, "quiet-record") == null);
+}
+
+test "zix logger: Logger, console ALWAYS keeps records at console_min_level" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var capture = try tmp.dir.createFile(std.testing.io, CAPTURE_NAME, .{});
+    defer capture.close(std.testing.io);
+
+    var logger = try Self.init(std.testing.allocator, .{
+        .console = .ALWAYS,
+        .console_min_level = .WARN,
+        .console_fd = capture.handle,
+    });
+    defer logger.deinit();
+
+    logger.system(.WARN, "gate", "loud-record", .{});
+    logger.flush();
+
+    const content = try readCapture(tmp.dir);
+    defer std.testing.allocator.free(content);
+
+    try std.testing.expect(std.mem.indexOf(u8, content, " WARN   [gate] loud-record\n") != null);
+}
+
+test "zix logger: Logger, console DEBUG_ONLY follows the build mode" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var capture = try tmp.dir.createFile(std.testing.io, CAPTURE_NAME, .{});
+    defer capture.close(std.testing.io);
+
+    var logger = try Self.init(std.testing.allocator, .{
+        .console = .DEBUG_ONLY,
+        .console_min_level = .DEBUG,
+        .console_fd = capture.handle,
+    });
+    defer logger.deinit();
+
+    logger.system(.INFO, "gate", "debug-build-record", .{});
+    logger.flush();
+
+    const content = try readCapture(tmp.dir);
+    defer std.testing.allocator.free(content);
+
+    const found = std.mem.indexOf(u8, content, "debug-build-record") != null;
+
+    try std.testing.expectEqual(builtin.mode == .debug, found);
+}
+
+test "zix logger: Logger, console_fd defaults to stderr" {
+    var logger = try Self.init(std.testing.allocator, .{
+        .console = .ALWAYS,
+    });
+    defer logger.deinit();
+
+    try std.testing.expectEqual(FileSink.stderrFd(), logger.console_fd);
+}
+
+test "zix logger: Logger, file sequence 999999 suspends file logging" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var capture = try tmp.dir.createFile(std.testing.io, CAPTURE_NAME, .{});
+    defer capture.close(std.testing.io);
+
+    var root_buf: [64]u8 = undefined;
+    const root = try rootPath(&root_buf, &tmp.sub_path);
+
+    var logger = try lastSequenceLogger(capture.handle, root);
+    defer logger.deinit();
+
+    exhaustSequence(&logger);
+
+    try std.testing.expect(logger.file.isSuspended());
+    try std.testing.expect(!logger.enabled(.ERROR));
+}
+
+test "zix logger: Logger, file sequence 999999 reports once" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var capture = try tmp.dir.createFile(std.testing.io, CAPTURE_NAME, .{});
+    defer capture.close(std.testing.io);
+
+    var root_buf: [64]u8 = undefined;
+    const root = try rootPath(&root_buf, &tmp.sub_path);
+
+    var logger = try lastSequenceLogger(capture.handle, root);
+    defer logger.deinit();
+
+    exhaustSequence(&logger);
+    logger.system(.ERROR, "seq", "after the cap", .{});
+    logger.flush();
+
+    const content = try readCapture(tmp.dir);
+    defer std.testing.allocator.free(content);
+
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, content, "\n"));
+    try std.testing.expect(std.mem.indexOf(u8, content, "999999") != null);
+}
+
+test "zix logger: Logger, a flusher that cannot spawn drains inline" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var root_buf: [64]u8 = undefined;
+    const root = try rootPath(&root_buf, &tmp.sub_path);
+
+    var logger = try Self.init(std.testing.allocator, .{
+        .console = .OFF,
+        .save_path = root,
+        .save_min_level = .DEBUG,
+        .write_buf_size = 64,
+    });
+    defer logger.deinit();
+
+    logger.flusher_unavailable = true;
+
+    const records = 500;
+    for (0..records) |seq| {
+        logger.system(.INFO, "inline", "record {d} of the fallback run", .{seq});
+    }
+
+    try std.testing.expect(!logger.flusher.running());
+    try std.testing.expect(logger.fileBatchCounts().writes > 0);
+}
+
+test "zix logger: Logger, an inline drain loses no record" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var root_buf: [64]u8 = undefined;
+    const root = try rootPath(&root_buf, &tmp.sub_path);
+
+    var logger = try Self.init(std.testing.allocator, .{
+        .console = .OFF,
+        .save_path = root,
+        .save_min_level = .DEBUG,
+        .write_buf_size = 64,
+    });
+    defer logger.deinit();
+
+    logger.flusher_unavailable = true;
+
+    const records = 500;
+    for (0..records) |seq| {
+        logger.system(.INFO, "inline", "record {d} of the fallback run", .{seq});
+    }
+    logger.flush();
+
+    const content = try readDayFile(tmp.dir, std.testing.allocator, "log-000000.log");
+    defer std.testing.allocator.free(content);
+
+    try std.testing.expectEqual(@as(usize, records), std.mem.count(u8, content, "\n"));
 }
 
