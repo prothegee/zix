@@ -65,6 +65,44 @@ const DIR_PATH_BUF_SIZE: usize = 512;
 /// Stack buffer for the full log file path.
 const FILE_PATH_BUF_SIZE: usize = 600;
 
+/// Write every byte of data, retrying short and interrupted writes.
+///
+/// Note:
+/// - write_fn is comptime, so the real path calls the syscall directly and a
+///   test can pass a fake with the shape of `std.posix.system.write`.
+///
+/// Param:
+/// write_fn - fn (comptime, same signature as std.posix.system.write)
+/// fd - std.posix.fd_t (destination descriptor)
+/// data - []const u8 (bytes to write)
+///
+/// Return:
+/// - null when the whole slice went out
+/// - the errno that stopped it otherwise, `.IO` for a zero-byte write
+fn writeAllWith(
+    comptime write_fn: anytype,
+    fd: std.posix.fd_t,
+    data: []const u8,
+) ?std.posix.E {
+    var remaining = data;
+
+    while (remaining.len > 0) {
+        const rc = write_fn(fd, remaining.ptr, remaining.len);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {
+                const written: usize = @intCast(rc);
+                if (written == 0) return .IO;
+
+                remaining = remaining[written..];
+            },
+            .INTR, .AGAIN => continue,
+            else => |errno| return errno,
+        }
+    }
+
+    return null;
+}
+
 fn openPosix(self: *Self, date: *const [10]u8) void {
     var dir_buf: [DIR_PATH_BUF_SIZE:0]u8 = undefined;
     const dir_z = std.fmt.bufPrintSentinel(
@@ -234,22 +272,7 @@ pub fn writeAll(fd: std.posix.fd_t, data: []const u8) ?std.posix.E {
         return null;
     }
 
-    var remaining = data;
-    while (remaining.len > 0) {
-        const rc = std.posix.system.write(fd, remaining.ptr, remaining.len);
-        switch (std.posix.errno(rc)) {
-            .SUCCESS => {
-                const n: usize = @intCast(rc);
-                if (n == 0) return .IO;
-
-                remaining = remaining[n..];
-            },
-            .INTR, .AGAIN => continue,
-            else => |errno| return errno,
-        }
-    }
-
-    return null;
+    return writeAllWith(std.posix.system.write, fd, data);
 }
 
 /// Build a file sink. No file is opened until `open`.
@@ -335,6 +358,127 @@ pub fn suspendFile(self: *Self, cause: []const u8, subject: []const u8) void {
 // --------------------------------------------------------- //
 // --------------------------------------------------------- //
 // Test:
+
+const FAKE_INPUT = "hello world\n";
+
+var fake_out: [64]u8 = undefined;
+var fake_len: usize = 0;
+var fake_calls: usize = 0;
+
+fn resetFake() void {
+    fake_len = 0;
+    fake_calls = 0;
+}
+
+/// Return type of the real write: usize for raw Linux, isize through libc.
+const WriteRc = @TypeOf(std.posix.system.write(0, undefined, 0));
+
+/// A failed write the way the active `std.posix.errno` reads it back.
+fn errnoRc(errno: std.posix.E) WriteRc {
+    if (comptime builtin.link_libc) {
+        std.c._errno().* = @intCast(@backingInt(errno));
+
+        return -1;
+    }
+
+    return @bitCast(-@as(isize, @backingInt(errno)));
+}
+
+fn recordFakeBytes(buf: [*]const u8, count: usize) WriteRc {
+    @memcpy(fake_out[fake_len..][0..count], buf[0..count]);
+    fake_len += count;
+
+    return @intCast(count);
+}
+
+fn fakeShortWrite(fd: std.posix.fd_t, buf: [*]const u8, count: usize) WriteRc {
+    _ = fd;
+    fake_calls += 1;
+
+    return recordFakeBytes(buf, @min(count, 3));
+}
+
+fn fakeInterruptOnce(fd: std.posix.fd_t, buf: [*]const u8, count: usize) WriteRc {
+    _ = fd;
+    fake_calls += 1;
+    if (fake_calls == 1) return errnoRc(.INTR);
+
+    return recordFakeBytes(buf, count);
+}
+
+fn fakeZeroWrite(fd: std.posix.fd_t, buf: [*]const u8, count: usize) WriteRc {
+    _ = fd;
+    _ = buf;
+    _ = count;
+    fake_calls += 1;
+
+    return 0;
+}
+
+fn fakeNoSpace(fd: std.posix.fd_t, buf: [*]const u8, count: usize) WriteRc {
+    _ = fd;
+    _ = buf;
+    _ = count;
+    fake_calls += 1;
+
+    return errnoRc(.NOSPC);
+}
+
+test "zix logger: FileSink, writeAll retries a partial write" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+
+    resetFake();
+
+    const result = writeAllWith(fakeShortWrite, 0, FAKE_INPUT);
+
+    try std.testing.expectEqual(@as(?std.posix.E, null), result);
+    try std.testing.expectEqualStrings(FAKE_INPUT, fake_out[0..fake_len]);
+    try std.testing.expectEqual(@as(usize, 4), fake_calls);
+}
+
+test "zix logger: FileSink, writeAll retries after EINTR" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+
+    resetFake();
+
+    const result = writeAllWith(fakeInterruptOnce, 0, FAKE_INPUT);
+
+    try std.testing.expectEqual(@as(?std.posix.E, null), result);
+    try std.testing.expectEqualStrings(FAKE_INPUT, fake_out[0..fake_len]);
+    try std.testing.expectEqual(@as(usize, 2), fake_calls);
+}
+
+test "zix logger: FileSink, writeAll stops on a zero-byte write" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+
+    resetFake();
+
+    const result = writeAllWith(fakeZeroWrite, 0, FAKE_INPUT);
+
+    try std.testing.expectEqual(@as(?std.posix.E, .IO), result);
+    try std.testing.expectEqual(@as(usize, 1), fake_calls);
+}
+
+test "zix logger: FileSink, writeAll returns the errno that stopped it" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+
+    resetFake();
+
+    const result = writeAllWith(fakeNoSpace, 0, FAKE_INPUT);
+
+    try std.testing.expectEqual(@as(?std.posix.E, .NOSPC), result);
+}
+
+test "zix logger: FileSink, writeAll with empty data makes no call" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+
+    resetFake();
+
+    const result = writeAllWith(fakeNoSpace, 0, "");
+
+    try std.testing.expectEqual(@as(?std.posix.E, null), result);
+    try std.testing.expectEqual(@as(usize, 0), fake_calls);
+}
 
 test "zix logger: FileSink, open creates the day file" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
