@@ -39,11 +39,14 @@ const builtin = @import("builtin");
 test {
     _ = @import("lib.zig");
     _ = @import("channel/Channel.zig");
+    _ = @import("logger/Config.zig");
     _ = @import("logger/FileSink.zig");
     _ = @import("logger/Flusher.zig");
     _ = @import("logger/Logger.zig");
     _ = @import("logger/Sink.zig");
     _ = @import("logger/Timestamp.zig");
+    _ = @import("logger/console_mode.zig");
+    _ = @import("logger/dir.zig");
     _ = @import("logger/format.zig");
     _ = @import("logger/windows_file.zig");
     _ = @import("multiplexers/ConnPark.zig");
