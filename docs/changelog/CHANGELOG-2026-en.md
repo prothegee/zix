@@ -248,6 +248,20 @@ __**Update:**__
 
     ---
 
+- **`zix.Logger`**:
+    - Ported to `src/zix/logger/` in the current style, one file per concern:
+      `Logger`, `Config`, `Sink`, `Flusher`, `FileSink`, `Timestamp`, `format`,
+      `console_mode`, `dir`, and `windows_file`.
+    - `zix.Logger.Config`, `zix.Logger.ConsoleMode`, and `zix.Logger.Dir` work as
+      before. The public API is unchanged.
+    - Fixed: the file-suspended check read a shared flag without the lock. It is
+      atomic now.
+    - Unit and edge tests cover every record format, the console gates, rotation,
+      the `999999` sequence cap, the inline drain when the flush thread cannot
+      start, eight producer threads, and partial / EINTR / zero file writes.
+
+    ---
+
 - **`zix.Http2` and `zix.Grpc`** (servers):
     - Ported to `src/zix/tcp/http2/` and `src/zix/tcp/http2/grpc/` for Zig 0.17, under
       `.ASYNC`, `.EPOLL`, and `.URING`.

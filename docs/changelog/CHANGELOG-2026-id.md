@@ -252,6 +252,20 @@ __**Update:**__
 
     ---
 
+- **`zix.Logger`**:
+    - Di-port ke `src/zix/logger/` dengan gaya saat ini, satu file untuk satu concern:
+      `Logger`, `Config`, `Sink`, `Flusher`, `FileSink`, `Timestamp`, `format`,
+      `console_mode`, `dir`, dan `windows_file`.
+    - `zix.Logger.Config`, `zix.Logger.ConsoleMode`, dan `zix.Logger.Dir` tetap
+      berjalan seperti sebelumnya. API publik tidak berubah.
+    - Perbaikan: pengecekan file-suspended membaca flag bersama tanpa lock.
+      Sekarang atomic.
+    - Unit dan edge test mencakup setiap format record, gate console, rotasi,
+      batas sequence `999999`, drain inline saat flush thread tidak bisa dimulai,
+      delapan producer thread, serta penulisan file partial / EINTR / zero.
+
+    ---
+
 - **`zix.Http2` dan `zix.Grpc`** (server):
     - Di-port ke `src/zix/tcp/http2/` dan `src/zix/tcp/http2/grpc/` untuk Zig 0.17, di
       `.ASYNC`, `.EPOLL`, dan `.URING`.
