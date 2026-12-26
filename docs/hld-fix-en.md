@@ -429,7 +429,7 @@ A Reject is never sent on top of a message the handler already sent: to a counte
 
 ## Framing
 
-FIX uses delimiter framing (SOH = 0x01), not a length prefix. `serveConn` reads into one 16 KiB buffer (`MAX_MSG_SIZE * 2`) with one buffered fill per read and runs `findMessageEnd` over the buffered bytes. Each whole message is answered, then dropped from the front of the buffer, so pipelined messages and a partial next message are kept.
+FIX uses delimiter framing (SOH = 0x01), not a length prefix. `serveConn` reads into one 16 KiB buffer (`MAX_MSG_SIZE * 2`) with one buffered fill per read and runs `findMessageEnd` over the buffered bytes. Each whole message is answered, then dropped from the front of the buffer, so pipelined messages and a partial next message are kept. `TCP_NODELAY` is set on every session, so the replies of a pipelined batch are not held until the client acknowledges the first.
 
 ```
 read buffer:  [complete message][next messages or a partial one][free]
