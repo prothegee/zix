@@ -42,11 +42,81 @@ const AesKeys = @import("AesKeys.zig");
 
 const X25519 = std.crypto.dh.X25519;
 
+/// A CRYPTO frame header: the type, the offset 0, and the length.
+const CRYPTO_HEADER_MAX: usize = 1 + 1 + 2;
+
 // --------------------------------------------------------- //
 // Public:
 
+/// Room for the CRYPTO frame of any ServerHello.
+pub const SERVER_HELLO_MAX: usize = 640;
+
+/// The CRYPTO frame of a ServerHello and its handshake state.
+pub const ServerHello = @import("ServerHello.zig");
+
 /// The built server Initial packet and its handshake state.
 pub const ServerInitial = @import("ServerInitial.zig");
+
+/// Build the CRYPTO frame of a ServerHello (RFC 9001 4, RFC 8446 4.1.3) and the
+/// Handshake keys that follow from it.
+///
+/// Note:
+/// - X25519 only. Without an X25519 share, or when negotiation does not give a
+///   ServerHello (HelloRetryRequest, alert), the result is null.
+///
+/// Param:
+/// out - []u8 (receives the CRYPTO frame)
+/// hello - *const tlz.handshake.ClientHello (the parsed ClientHello)
+/// client_hello_bytes - []const u8 (the raw ClientHello, fed to the transcript)
+/// server_random - [32]u8 (fresh per connection)
+/// ephemeral_secret - [32]u8 (our fresh X25519 private scalar)
+///
+/// Return:
+/// - ?ServerHello (the frame plus the handshake state, null when not applicable)
+pub fn buildServerHello(
+    out: []u8,
+    hello: *const tlz.handshake.ClientHello,
+    client_hello_bytes: []const u8,
+    server_random: [32]u8,
+    ephemeral_secret: [32]u8,
+) ?ServerHello {
+    const client_share = hello.x25519_share orelse return null;
+    if (client_share.len != 32) return null;
+
+    const server_public = X25519.recoverPublicKey(ephemeral_secret);
+    const client_public = client_share[0..32].*;
+    const shared = X25519.scalarmult(ephemeral_secret, client_public) catch |err| switch (err) {
+        error.IdentityElement => return null,
+    };
+
+    const params = switch (tlz.handshake.negotiate(hello, &server_public, &.{.X25519})) {
+        .server_hello => |picked| picked,
+        .hello_retry_request, .legacy_version, .alert => return null,
+    };
+
+    var sh_buf: [512]u8 = undefined;
+    const server_hello = tlz.handshake.serializeServerHello(&sh_buf, &server_random, "", params);
+
+    if (out.len < CRYPTO_HEADER_MAX + server_hello.len) return null;
+
+    out[0] = 0x06;
+    var pos: usize = 1;
+    pos += varint.write(out[pos..], 0);
+    pos += varint.write(out[pos..], server_hello.len);
+    @memcpy(out[pos..][0..server_hello.len], server_hello);
+    pos += server_hello.len;
+
+    var transcript = tlz.key_schedule.Transcript.init();
+    transcript.update(client_hello_bytes);
+    transcript.update(server_hello);
+
+    return .{
+        .frames = out[0..pos],
+        .shared = shared,
+        .keys = keyschedule.handshakeKeys(shared, transcript.current()),
+        .transcript = transcript,
+    };
+}
 
 /// Build the server Initial packet carrying a ServerHello (RFC 9001 4, RFC 8446 4.1.3).
 ///
@@ -76,34 +146,16 @@ pub fn buildServerHelloInitial(
     server_random: [32]u8,
     ephemeral_secret: [32]u8,
 ) ?ServerInitial {
-    const client_share = hello.x25519_share orelse return null;
-    if (client_share.len != 32) return null;
+    var frame_buf: [SERVER_HELLO_MAX]u8 = undefined;
+    const built = buildServerHello(
+        &frame_buf,
+        hello,
+        client_hello_bytes,
+        server_random,
+        ephemeral_secret,
+    ) orelse return null;
 
-    const server_public = X25519.recoverPublicKey(ephemeral_secret);
-    const client_public = client_share[0..32].*;
-    const shared = X25519.scalarmult(ephemeral_secret, client_public) catch |err| switch (err) {
-        error.IdentityElement => return null,
-    };
-
-    const params = switch (tlz.handshake.negotiate(hello, &server_public, &.{.X25519})) {
-        .server_hello => |picked| picked,
-        .hello_retry_request, .legacy_version, .alert => return null,
-    };
-
-    var sh_buf: [512]u8 = undefined;
-    const server_hello = tlz.handshake.serializeServerHello(&sh_buf, &server_random, "", params);
-
-    var crypto_frame: [640]u8 = undefined;
-    var pos: usize = 0;
-    crypto_frame[pos] = 0x06;
-    pos += 1;
-    pos += varint.write(crypto_frame[pos..], 0);
-    pos += varint.write(crypto_frame[pos..], server_hello.len);
-    @memcpy(crypto_frame[pos..][0..server_hello.len], server_hello);
-    pos += server_hello.len;
-
-    const frames = crypto_frame[0..pos];
-    const sealed = protection.sealInitial(out, server_keys, dcid, scid, 0, frames);
+    const sealed = protection.sealInitial(out, server_keys, dcid, scid, 0, built.frames);
     const packet = sealed catch |err| switch (err) {
         error.ZixHttp3_Protection_Truncated,
         error.ZixHttp3_Protection_WrongHeaderForm,
@@ -117,15 +169,11 @@ pub fn buildServerHelloInitial(
         => return null,
     };
 
-    var transcript = tlz.key_schedule.Transcript.init();
-    transcript.update(client_hello_bytes);
-    transcript.update(server_hello);
-
     return .{
         .packet = packet,
-        .shared = shared,
-        .keys = keyschedule.handshakeKeys(shared, transcript.current()),
-        .transcript = transcript,
+        .shared = built.shared,
+        .keys = built.keys,
+        .transcript = built.transcript,
     };
 }
 
@@ -275,5 +323,32 @@ test "zix http3 quic: serverhello, a small output buffer is null" {
     var hello_buf: [256]u8 = undefined;
 
     try std.testing.expect((try testInitial(&out, &hello_buf, @splat(0x44))) == null);
+}
+
+test "zix http3 quic: serverhello, buildServerHello gives the frame the Initial carries" {
+    var out: [1500]u8 = undefined;
+    var hello_buf: [256]u8 = undefined;
+    const initial = (try testInitial(&out, &hello_buf, @splat(0x44))).?;
+    const keys = AesKeys.fromSecret(crypto.initialSecrets("abcdefgh").server);
+    var plain: [1500]u8 = undefined;
+    const opened = try protection.openInitial(initial.packet, keys, &plain);
+
+    const hello = try testParsedHello(&hello_buf, @splat(0x44));
+    const bytes = testClientHello(&hello_buf, X25519.recoverPublicKey(@splat(0x44)));
+    var frame_buf: [SERVER_HELLO_MAX]u8 = undefined;
+    const built = buildServerHello(&frame_buf, &hello, bytes, @splat(0x22), @splat(0x33)).?;
+
+    try std.testing.expectEqualSlices(u8, opened.payload, built.frames);
+    try std.testing.expectEqualSlices(u8, &initial.shared, &built.shared);
+}
+
+test "zix http3 quic: serverhello, buildServerHello into a small buffer is null" {
+    var hello_buf: [256]u8 = undefined;
+    const hello = try testParsedHello(&hello_buf, @splat(0x44));
+    var frame_buf: [40]u8 = undefined;
+
+    try std.testing.expect(
+        buildServerHello(&frame_buf, &hello, "", @splat(0x22), @splat(0x33)) == null,
+    );
 }
 
