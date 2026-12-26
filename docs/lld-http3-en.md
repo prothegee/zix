@@ -85,9 +85,11 @@ src/zix/udp/http3
 |   |___endpoint.zig
 |   |___flight.zig
 |   |___flow.zig
+|   |___FlightPacket.zig
 |   |___FlowLimit.zig
 |   |___frame.zig
 |   |___frame_kind.zig
+|   |___HandshakeFlight.zig
 |   |___HandshakeKeys.zig
 |   |___InitialKeys.zig
 |   |___InitialSecrets.zig
@@ -114,6 +116,7 @@ src/zix/udp/http3
 |   |___SentRange.zig
 |   |___SentRangeInfo.zig
 |   |___serverhello.zig
+|   |___ServerHello.zig
 |   |___ServerInitial.zig
 |   |___ShortHeader.zig
 |   |___space.zig
@@ -326,6 +329,7 @@ QUIC variable-length integers (RFC 9000 section 16). The top two bits of the fir
 Long / short header parsing and packet numbers (RFC 9000 section 17).
 
 - `parseLongHeader(data)`: validates the Header Form bit, the Fixed Bit (MUST be 1, else discard), reads the 4-byte version, DCID and SCID (each length capped at 20), and returns a `LongHeader` with `packet_type` (0 = Initial, 2 = Handshake) plus the leftover `rest`. Errors: `ZixHttp3_Packet_WrongHeaderForm`, `FixedBitZero`, `ConnectionIdTooLong`, `Truncated`.
+- `firstPacketLen(data)`: the length of the first packet of a datagram (RFC 9000 12.2), read from the Length field of a long header. A short header packet, and one that does not parse, takes the whole rest.
 - `decodePacketNumber(largest_pn, truncated_pn, pn_nbits)`: RFC 9000 Appendix A.3 packet number reconstruction. Computes `expected = largest_pn + 1`, a half-window around it, and the candidate `(expected & ~mask) | truncated_pn`, then adjusts by one window if the candidate falls outside the half-window. The window comparison is done in signed `i128`, not `u64`, so a small packet number does not underflow.
 - `packetNumberLength`, `ShortHeader`, and `parseShortHeader` are the full-RFC reference (implemented and tested). The live path parses the short header inside `protection.openShort`.
 
@@ -395,11 +399,12 @@ The join between the TLS 1.3 handshake and QUIC (RFC 9001 section 4): the handsh
 
 ---
 
-## quic/serverhello.zig and ServerInitial.zig
+## quic/serverhello.zig, ServerHello.zig, ServerInitial.zig
 
 ServerHello generation, the start of the server send path.
 
-- `buildServerHelloInitial(...)`: from the parsed ClientHello, run the server side of X25519 ECDHE, `tlz.handshake.negotiate` + `serializeServerHello`, wrap the ServerHello in a CRYPTO frame at offset 0, and `protection.sealInitial` it. Updates the transcript with ClientHello + ServerHello and derives Handshake keys via `keyschedule.handshakeKeys`. Returns a `ServerInitial`: the packet bytes, the ECDHE shared secret, the Handshake keys, and the transcript. Handles the common X25519 path.
+- `buildServerHello(...)`: from the parsed ClientHello, run the server side of X25519 ECDHE, `tlz.handshake.negotiate` + `serializeServerHello`, and wrap the ServerHello in a CRYPTO frame at offset 0. Updates the transcript with ClientHello + ServerHello and derives Handshake keys via `keyschedule.handshakeKeys`. Returns a `ServerHello`: the frame, the ECDHE shared secret, the Handshake keys, and the transcript. Handles the common X25519 path. The engine uses this one, because a packet sent again needs the frame, not the sealed bytes.
+- `buildServerHelloInitial(...)`: `buildServerHello`, then `protection.sealInitial` under packet number 0. Returns a `ServerInitial`: the packet bytes and the same handshake state.
 
 ---
 
@@ -462,7 +467,7 @@ A QUIC connection is keyed by its Destination Connection ID, not by a socket.
 
 ## quic/Connection.zig and its records
 
-`Connection` ties the layers together: the Initial keys, the CRYPTO reassembly stream, the RTT estimator and congestion controller, the anti-amplification budget and close state, and the HTTP/3 control stream. It is fixed-size (no per-packet heap), stored inside the CID table slot. Records: `SendStream`, `SentRange`, `SentRangeInfo`, `ReplyPool`, `AckTracker`, `Maintenance`.
+`Connection` ties the layers together: the Initial keys, the CRYPTO reassembly stream, the RTT estimator and congestion controller, the anti-amplification budget and close state, and the HTTP/3 control stream. It is fixed-size (no per-packet heap), stored inside the CID table slot. Records: `SendStream`, `SentRange`, `SentRangeInfo`, `ReplyPool`, `HandshakeFlight`, `AckTracker`, `Maintenance`.
 
 Handshake phase is tracked by flags set on the send path (in `serve/handshake.zig`) rather than a single enum: `server_hello_sent`, `handshake_ready` (Handshake keys derived), `app_ready` (1-RTT keys derived), then `close_state`.
 
@@ -473,7 +478,9 @@ Key fields and methods:
 - `SendStream` (up to `MAX_SEND_STREAMS` = 128 per connection): a response body streamed across packets (`stream_id`, `status`, `body`, `content_encoding`, `content_len`, `sent`, `high_water`, `stream_limit`, `unacked`, `static_slot`). The prefix is rebuilt per packet, so `content_encoding` is stored to keep the `content-encoding` header consistent across a resumed body. `static_slot` is the static cache pin backing `body` when the response came from `public_dir`.
 - `releaseStaticPin(stream)` / `releaseAllStaticPins()`: hand a retired stream's cache pin back so the entry can expire. The first is idempotent by clearing the slot, since a stream can retire down more than one path. Both are called only where the stream is provably finished with: `onAckFrame` when a stream completes, the idle sweep when a connection goes away, and `WorkerState.close` when a worker stops.
 - `SentRange` ring (`MAX_SENT_RANGES` = 128 entries): the loss-detection log. An entry is a stream range (`SentRangeInfo`), or a coalesced packet with its copy in `ReplyPool` (`reply_slot`). `hasRangeRoom` moves the cursor to a free slot, and the pump stops when there is none: an overwritten range could never be resent. `recordSentRange` still drops an entry it has to overwrite from `bytes_in_flight` and the owning stream's `unacked`.
-- `ReplyPool` (`DEFAULT_SLOTS` = 1024 per worker, `COALESCE_PAYLOAD_MAX` bytes each): copies of the coalesced packets not acknowledged yet, and of Handshake packets waiting for send budget. A small body may sit in a handler scratch the next request overwrites, so the payload is copied. The slab is touched only when used. With no free slot the packet still goes out, a loss of it is then not repaired.
+- `ReplyPool` (`DEFAULT_SLOTS` = 1024 per worker, `COALESCE_PAYLOAD_MAX` bytes each): copies of the coalesced packets and of the handshake packets not acknowledged yet. A small body may sit in a handler scratch the next request overwrites, so the payload is copied. The slab is touched only when used. With no free slot the packet still goes out, a loss of it is then not repaired.
+- `HandshakeFlight` (`MAX_PACKETS` = 13 `FlightPacket` records): the ServerHello and the Handshake packets the client does not have yet. A packet is `waiting` until it is sent, and again once it is lost. `onAck` drops what arrived and gives an RTT sample, `onTimer` marks packets overtaken by an ACK, or all of them after a Probe Timeout with backoff, and `onRepeatedHello` marks all of them when the client repeats its ClientHello (RFC 9002 6.2.3). A packet sent again takes a new packet number.
+- `onHandshakeAck`, `flightDue`, `endFlight`: the connection side of it. The first 1-RTT packet that opens ends the flight, its keys need the whole of it.
 - `sendStreams()`: the part of `send_streams` that may hold an active stream (`send_streams_end`), so a connection with small responses only walks none.
 - `replenishBidiStreams(highest_bidi_id, window, assembling)`: the rolling MAX_STREAMS credit. `window` is `serve.streamWindow(config)`: `max_streams` capped at `MAX_SEND_STREAMS`. A stream still being answered (an active `SendStream`) or assembled (`assembling`) holds its credit, so the grant is the finished streams plus `window`. It returns the new cumulative value once at least half a window can be granted (else `null`). `bidiCreditLow` is the cheap check in front of it.
 - `replenishMaxData(bytes_received, window)`: the rolling MAX_DATA credit, the byte twin of the stream-count credit above. Accumulates the STREAM-frame payload bytes each packet carried and, once consumption crosses half the current window, raises the cumulative grant to `consumed + window` and returns the new value (else `null`). Retransmitted bytes may be counted twice, which only grants credit early.
@@ -579,17 +586,21 @@ processDatagram:
         other unknown DCID               -> dropped
         Initial   -> openInitial, insert CRYPTO frames into the CryptoStream
                      (a frame past 4096 stops the walk)
-        Handshake -> openHandshake
+        Handshake -> openHandshake, the ServerHello has arrived
+        both      -> ACK retires flight packets, CONNECTION_CLOSE drains,
+                     the activity time is refreshed
     short header:
         find by DCID, openShort, copy the payload into the connection (capped)
     -> Event: ignored, demuxed, decrypt_failed, initial_opened (packet number),
        client_hello (length), parse_alert, handshake_opened, request_opened
 
 serveDatagram:
-    event = processDatagram(...)
-    client_hello    -> handshake.sendServerHello
-    request_opened  -> respond.sendResponse
-    log the event
+    for each packet of the datagram (packet.firstPacketLen):
+        event = processDatagram(...)
+        client_hello    -> handshake.sendServerHello
+        request_opened  -> respond.sendResponse
+        log the event
+    long header datagram -> handshake.resumeFlight
 ```
 
 `sendSlotSize` uses `std.math.cast` and caps the size at `pump.MAX_SEND_DATAGRAM_SIZE`, so a large `max_datagram_size` cannot panic a 32-bit target.
@@ -600,6 +611,7 @@ serveDatagram:
 
 ```zig
 pub fn sendServerHello(table, replies, data, tx, fd, peer, config) void
+pub fn sendWaiting(conn, tx, fd, peer) void
 pub fn resumeFlight(table, data, tx, fd, peer) void
 ```
 
@@ -608,15 +620,16 @@ once per connection (a retransmitted Initial refreshes the peer and the activity
     SCID, server random, ephemeral key <- std.Io.randomSecure
         no entropy -> WARN "ServerHello skipped: no secure random", return
     our_scid aliased onto the connection in the table
-    serverhello.buildServerHelloInitial -> queue now (a full batch is flushed first)
+    serverhello.buildServerHello -> tracked in HandshakeFlight
     Handshake keys on the connection
-    flight.buildHandshakeFlight         -> split into CRYPTO frames, one Handshake packet each
-        within the 3x budget -> queue now
-        past it              -> held in ReplyPool until resumeFlight
+    flight.buildHandshakeFlight  -> split into CRYPTO frames, one Handshake packet each, tracked
     1-RTT keys from keyschedule.applicationKeys
+    sendWaiting
+        within the 3x budget -> sealed under the next packet number, queue now
+        past it              -> keeps waiting
 ```
 
-Without `config.tls` only the ServerHello goes out. `HANDSHAKE_DATAGRAM_BYTES` (1500) bounds each handshake datagram. `resumeFlight` runs on every long header datagram and sends what the budget allows by then. A Handshake packet that opens validates the address and lifts the budget.
+Without `config.tls` only the ServerHello goes out. `HANDSHAKE_DATAGRAM_BYTES` (1500) bounds each handshake datagram. `sendWaiting` sends every flight packet that waits: never sent, lost, or timed out. It runs from `resumeFlight` at the end of every long header datagram, after its ACKs are applied, and from `sweepMaintenance`. A Handshake packet that opens validates the address and lifts the budget. With no free `ReplyPool` slot a packet is sent once and not tracked.
 
 ---
 
@@ -684,7 +697,7 @@ pub fn sweepMaintenance(table, tx, fd, config, now_us) void
 
 - `applyAcks`: walks the payload for ACK frames and applies each through `Connection.onAckFrame`. A CONNECTION_CLOSE moves the connection to draining. A malformed frame stops the walk.
 - `applyStreamCredit`: raises the client's MAX_DATA and MAX_STREAM_DATA limits, never lowers one. `sendResponse` pumps every active send stream after it, so a raised limit is used at once.
-- `sweepMaintenance`: runs `onMaintenance` per connection, resends the lost coalesced packets and resumes the rewound streams after a PTO, and removes an idle or closed connection after `releaseAllStaticPins` and `releaseAllReplies`. The dispatch loops call it every `MAINTENANCE_INTERVAL_US`.
+- `sweepMaintenance`: runs `onMaintenance` per connection, resends the lost coalesced packets and resumes the rewound streams after a PTO, sends a due handshake packet again (`flightDue`), and removes an idle or closed connection after `releaseAllStaticPins` and `releaseAllReplies`. The dispatch loops call it every `MAINTENANCE_INTERVAL_US`.
 
 ---
 
