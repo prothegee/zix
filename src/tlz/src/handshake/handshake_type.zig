@@ -38,6 +38,8 @@ const std = @import("std");
 pub const HandshakeType = enum(u8) {
     CLIENT_HELLO = 1,
     SERVER_HELLO = 2,
+    /// TLS 1.3 post-handshake (RFC 8446 4.6.1).
+    NEW_SESSION_TICKET = 4,
     ENCRYPTED_EXTENSIONS = 8,
     CERTIFICATE = 11,
     /// TLS 1.2 only (RFC 5246 7.4.3).
@@ -93,8 +95,13 @@ test "tlz handshake: handshake_type, TLS 1.2 key exchange values follow RFC 5246
 }
 
 test "tlz handshake: handshake_type, unknown value round trips" {
-    const unknown: HandshakeType = @enumFromInt(0x18);
+    const unknown: HandshakeType = @enumFromInt(0x63);
 
-    try std.testing.expectEqual(@as(u8, 0x18), @intFromEnum(unknown));
+    try std.testing.expectEqual(@as(u8, 0x63), @intFromEnum(unknown));
+}
+
+test "tlz handshake: handshake_type, post-handshake values follow RFC 8446" {
+    try std.testing.expectEqual(@as(u8, 4), @intFromEnum(HandshakeType.NEW_SESSION_TICKET));
+    try std.testing.expectEqual(@as(u8, 24), @intFromEnum(HandshakeType.KEY_UPDATE));
 }
 
