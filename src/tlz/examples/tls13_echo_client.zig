@@ -109,10 +109,6 @@ const CONTENT_TYPE_HANDSHAKE: u8 = 22;
 /// The record version a TLS 1.3 ClientHello travels under (RFC 8446 5.1).
 const LEGACY_RECORD_VERSION: u16 = 0x0303;
 
-/// How many records the server flight spans: ServerHello, ChangeCipherSpec, and the
-/// encrypted rest of the flight.
-const SERVER_FLIGHT_RECORDS = 3;
-
 /// 32 fresh random bytes, for the hello random or the ephemeral secret.
 fn randomBytes(io: std.Io) [32]u8 {
     var bytes: [32]u8 = undefined;
@@ -165,18 +161,22 @@ pub fn main(init: std.process.Init) !void {
 
     try sendAll(writer, handshakeRecord(started.client_hello, &hello_record_buf));
 
-    // Flight 2: the server records, back to back
+    // Flight 2: how many records the server sends differs, so read until it is whole
     var flight_buf: [3 * MAX_RECORD]u8 = undefined;
     var flight_len: usize = 0;
-
-    for (0..SERVER_FLIGHT_RECORDS) |_| {
-        flight_len += (try readRecord(reader, flight_buf[flight_len..])).len;
-    }
-
-    // Flight 3: check the server, then send the client Finished
     var finished_buf: [256]u8 = undefined;
-    var client = try tlz.Client.finish(&state, flight_buf[0..flight_len], &finished_buf);
 
+    var client = while (true) {
+        flight_len += (try readRecord(reader, flight_buf[flight_len..])).len;
+
+        const flight = flight_buf[0..flight_len];
+        break tlz.Client.finish(&state, flight, &finished_buf) catch |err| switch (err) {
+            error.Tlz_Client_Truncated => continue,
+            else => return err,
+        };
+    };
+
+    // Flight 3: trust the server, then send the client Finished
     try client.verifyServerCert(anchor_der, HOST, now_sec);
     try sendAll(writer, client.client_finished);
 
@@ -189,10 +189,12 @@ pub fn main(init: std.process.Init) !void {
     for (MESSAGES) |message| {
         try sendAll(writer, client.connection.writeAppData(message, &sealed_buf));
 
-        const reply = try client.connection.readAppData(
-            try readRecord(reader, &record_buf),
-            &plain_buf,
-        );
+        // A session ticket reads as empty, the reply is in the next record
+        var reply: []const u8 = &.{};
+        while (reply.len == 0) {
+            const rec = try readRecord(reader, &record_buf);
+            reply = try client.connection.readAppData(rec, &plain_buf);
+        }
 
         std.debug.print("sent: {s}, got back: {s}\n", .{ message, reply });
     }
