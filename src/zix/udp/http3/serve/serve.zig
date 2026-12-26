@@ -40,7 +40,10 @@ const Datagram = @import("../../datagram/Datagram.zig");
 const Event = @import("event.zig").Event;
 const ReplyPool = @import("../quic/ReplyPool.zig");
 const SendBatch = @import("../../datagram/SendBatch.zig");
+const Space = @import("../quic/space.zig").Space;
+const close = @import("../quic/close.zig");
 const demux = @import("../quic/demux.zig");
+const flow = @import("../quic/flow.zig");
 const frame = @import("../quic/frame.zig");
 const handler_mod = @import("../handler.zig");
 const handshake = @import("handshake.zig");
@@ -49,6 +52,7 @@ const packet = @import("../quic/packet.zig");
 const protection = @import("../quic/protection.zig");
 const pump = @import("pump.zig");
 const reassembly = @import("../h3/reassembly/reassembly.zig");
+const recovery = @import("../quic/recovery.zig");
 const respond = @import("respond.zig");
 
 const HandlerFn = handler_mod.HandlerFn;
@@ -69,7 +73,7 @@ fn openClientInitial(conn: *Connection, data: []const u8) Event {
             else => return .decrypt_failed,
         };
 
-    feedInitialFrames(conn, opened.payload);
+    applyHandshakeFrames(conn, .initial, opened.payload);
 
     const handshake_bytes = conn.crypto_initial.readable();
     if (handshake_bytes.len < 4 or handshake_bytes[0] != 0x01) {
@@ -98,31 +102,125 @@ fn openClientInitial(conn: *Connection, data: []const u8) Event {
     };
 }
 
-/// Insert every CRYPTO frame of an Initial payload into the connection's
-/// Initial CRYPTO stream. A malformed frame or one past the buffer stops.
-fn feedInitialFrames(conn: *Connection, payload: []const u8) void {
+/// Apply the frames of an Initial or Handshake payload: CRYPTO feeds the Initial
+/// stream, ACK retires flight packets, CONNECTION_CLOSE ends the connection. A
+/// malformed frame or one past the buffer stops.
+///
+/// Note:
+/// - Only an opened packet counts as activity. A ClientHello may span datagrams, and
+///   without it the idle sweep drops the connection between them.
+fn applyHandshakeFrames(conn: *Connection, space: Space, payload: []const u8) void {
+    conn.last_activity_us = recovery.nowUs();
+
     var pos: usize = 0;
     while (pos < payload.len) {
-        const parsed = frame.parseFrame(payload[pos..]) catch |err| switch (err) {
-            // A malformed frame ends the walk.
-            else => break,
-        };
-        switch (parsed.frame) {
-            .crypto => |crypto| {
-                const inserted = conn.crypto_initial.insert(crypto.offset, crypto.data);
-                inserted catch |err| switch (err) {
-                    // A frame past the buffer ends the walk, the handshake stalls.
-                    error.ZixHttp3_CryptoStream_CryptoBufferExceeded => break,
+        switch (payload[pos]) {
+            0x02, 0x03 => {
+                // The Initial and Handshake spaces always use exponent 3.
+                const ack = flow.parseAck(payload[pos..], 3) catch |err| switch (err) {
+                    // A malformed ACK ends the walk.
+                    else => return,
                 };
+                conn.onHandshakeAck(space, ack, recovery.nowUs());
+                pos += ack.consumed;
+                continue;
+            },
+            0x1c => {
+                const next = close.closeTransition(conn.close_state, .recv_close);
+                conn.close_state = next orelse conn.close_state;
+
+                return;
             },
             else => {},
         }
 
-        if (parsed.len == 0) break;
+        const parsed = frame.parseFrame(payload[pos..]) catch |err| switch (err) {
+            // A malformed frame ends the walk.
+            else => return,
+        };
+        if (parsed.frame == .crypto and space == .initial) {
+            const crypto = parsed.frame.crypto;
+            conn.crypto_initial.insert(crypto.offset, crypto.data) catch |err| switch (err) {
+                // A frame past the buffer ends the walk, the handshake stalls.
+                error.ZixHttp3_CryptoStream_CryptoBufferExceeded => return,
+            };
+            if (conn.server_hello_sent) conn.flight.onRepeatedHello(recovery.nowUs());
+        }
+
+        if (parsed.len == 0) return;
         pos += parsed.len;
     }
 }
 
+/// Run one packet of a datagram through the engine.
+fn servePacket(
+    handler: HandlerFn,
+    table: *ConnTable,
+    pool: *reassembly.Pool,
+    replies: *ReplyPool,
+    dg: Datagram,
+    tx: *SendBatch,
+    fd: std.posix.socket_t,
+    config: Config,
+) void {
+    const event = processDatagram(
+        table,
+        dg.data,
+        config.cid_len,
+        config.max_datagram_size,
+        config.initial_window_packets,
+    );
+    switch (event) {
+        .client_hello => |len| {
+            log.logSystem(
+                config,
+                .INFO,
+                "decrypted client Initial, parsed ClientHello ({d} bytes)",
+                .{len},
+            );
+            handshake.sendServerHello(table, replies, dg.data, tx, fd, dg.from, config);
+        },
+        .initial_opened => |pn| log.logSystem(
+            config,
+            .INFO,
+            "decrypted client Initial, packet number {d} (ClientHello incomplete)",
+            .{pn},
+        ),
+        .parse_alert => log.logSystem(
+            config,
+            .INFO,
+            "decrypted client Initial but ClientHello parse raised an alert",
+            .{},
+        ),
+        .decrypt_failed => log.logSystem(
+            config,
+            .INFO,
+            "long-header Initial failed to decrypt under the Initial keys",
+            .{},
+        ),
+        .handshake_opened => log.logSystem(
+            config,
+            .INFO,
+            "decrypted client Handshake packet",
+            .{},
+        ),
+        .request_opened => {
+            log.logSystem(config, .INFO, "decrypted client 1-RTT request", .{});
+            respond.sendResponse(
+                handler,
+                table,
+                pool,
+                replies,
+                dg.data,
+                tx,
+                fd,
+                dg.from,
+                config,
+            );
+        },
+        .ignored, .demuxed => {},
+    }
+}
 // --------------------------------------------------------- //
 // Public:
 
@@ -214,7 +312,7 @@ pub fn streamWindow(config: Config) u32 {
     return @min(config.max_streams, Connection.MAX_SEND_STREAMS);
 }
 
-/// Demux one datagram to its connection and open it with the keys of its level.
+/// Demux one packet to its connection and open it with the keys of its level.
 ///
 /// Note:
 /// - An unknown DCID on a client Initial opens a connection, any other unknown
@@ -223,7 +321,7 @@ pub fn streamWindow(config: Config) u32 {
 ///
 /// Param:
 /// table - *ConnTable (the worker's connections)
-/// data - []const u8 (the datagram)
+/// data - []const u8 (one packet, a datagram may hold several)
 /// cid_len - usize (our Connection ID length, for short headers)
 /// max_datagram_size - u64 (the path MTU estimate)
 /// initial_window_packets - usize (the initial congestion window)
@@ -260,9 +358,12 @@ pub fn processDatagram(
         if (hdr.packet_type == 2 and conn.handshake_ready) {
             var hbuf: [OPEN_BUF_BYTES]u8 = undefined;
             const opened = protection.openHandshake(data, conn.hs_keys.client, &hbuf);
-            if (opened) |_| {
+            if (opened) |handshake_packet| {
                 // Only the real peer holds these keys: its address is valid (RFC 9000 8.1).
                 conn.anti_amplification.validated = true;
+                // It read the ServerHello to get them (RFC 9001 4.9.1).
+                if (conn.replies) |pool| conn.flight.releaseSpace(pool, .initial);
+                applyHandshakeFrames(conn, .handshake, handshake_packet.payload);
 
                 return .handshake_opened;
             } else |err| switch (err) {
@@ -294,6 +395,8 @@ pub fn processDatagram(
         else => return .demuxed,
     };
     conn.ack.record(opened.packet_number);
+    // The 1-RTT keys need the whole flight, so the client has it.
+    conn.endFlight();
 
     const copied = @min(opened.payload.len, conn.app_payload_buf.len);
     @memcpy(conn.app_payload_buf[0..copied], opened.payload[0..copied]);
@@ -304,6 +407,9 @@ pub fn processDatagram(
 
 /// Run one datagram through the engine: demux and open it, answer a ClientHello
 /// with the handshake, and answer a 1-RTT request with its responses.
+///
+/// Note:
+/// - A datagram may hold several packets (RFC 9000 12.2), each is served in order.
 ///
 /// Param:
 /// handler - HandlerFn (the application handler)
@@ -327,65 +433,20 @@ pub fn serveDatagram(
     fd: std.posix.socket_t,
     config: Config,
 ) void {
-    const event = processDatagram(
-        table,
-        dg.data,
-        config.cid_len,
-        config.max_datagram_size,
-        config.initial_window_packets,
-    );
-    switch (event) {
-        .client_hello => |len| {
-            log.logSystem(
-                config,
-                .INFO,
-                "decrypted client Initial, parsed ClientHello ({d} bytes)",
-                .{len},
-            );
-            handshake.sendServerHello(table, replies, dg.data, tx, fd, dg.from, config);
-        },
-        .initial_opened => |pn| log.logSystem(
-            config,
-            .INFO,
-            "decrypted client Initial, packet number {d} (ClientHello incomplete)",
-            .{pn},
-        ),
-        .parse_alert => log.logSystem(
-            config,
-            .INFO,
-            "decrypted client Initial but ClientHello parse raised an alert",
-            .{},
-        ),
-        .decrypt_failed => log.logSystem(
-            config,
-            .INFO,
-            "long-header Initial failed to decrypt under the Initial keys",
-            .{},
-        ),
-        .handshake_opened => log.logSystem(
-            config,
-            .INFO,
-            "decrypted client Handshake packet",
-            .{},
-        ),
-        .request_opened => {
-            log.logSystem(config, .INFO, "decrypted client 1-RTT request", .{});
-            respond.sendResponse(
-                handler,
-                table,
-                pool,
-                replies,
-                dg.data,
-                tx,
-                fd,
-                dg.from,
-                config,
-            );
-        },
-        .ignored, .demuxed => {},
+    var rest = dg.data;
+    while (rest.len > 0) {
+        const len = packet.firstPacketLen(rest);
+        const one: Datagram = .{
+            .data = rest[0..len],
+            .from = dg.from,
+        };
+        servePacket(handler, table, pool, replies, one, tx, fd, config);
+
+        rest = rest[len..];
     }
 
-    // Any long header datagram may raise the send budget a held flight waits for.
+    // A long header datagram may raise the send budget or show a lost flight packet.
+    // Last, so an ACK later in it is applied first.
     if (dg.data.len > 0 and dg.data[0] & 0x80 != 0) {
         handshake.resumeFlight(table, dg.data, tx, fd, dg.from);
     }
@@ -490,6 +551,32 @@ fn testTable() !*ConnTable {
 fn testHello(req: *const Request, res: *Response, ctx: *Context) anyerror!void {
     _ = ctx;
     res.send(req.path);
+}
+
+/// A connection that sent a ServerHello and one Handshake packet, both tracked.
+fn testHandshakeConn(table: *ConnTable, replies: *ReplyPool) !*Connection {
+    const fresh = Connection.init(&TEST_DCID, 1200, 10);
+    const conn = table.put(fresh.dcid, fresh) orelse return error.TestUnexpectedResult;
+    conn.replies = replies;
+    conn.server_hello_sent = true;
+    conn.handshake_ready = true;
+    conn.hs_keys = std.mem.zeroes(@TypeOf(conn.hs_keys));
+
+    for ([_]Space{ .initial, .handshake }) |space| {
+        try std.testing.expect(conn.flight.push(replies.hold("crypto").?, space));
+    }
+    for (conn.flight.pending()) |*sent| {
+        sent.markSent(conn.flight.takePacketNumber(sent.space), 1);
+    }
+
+    return conn;
+}
+
+/// A client Handshake packet with `payload`, addressed to TEST_DCID.
+fn testClientHandshake(out: []u8, conn: *const Connection, payload: []const u8) ![]const u8 {
+    const keys = conn.hs_keys.client;
+
+    return protection.sealHandshake(out, keys, &TEST_DCID, &TEST_SCID, 0, payload);
 }
 
 test "zix http3 serve: serve, processDatagram demuxes an Initial by DCID" {
@@ -645,5 +732,115 @@ test "zix http3 serve: serve, a handshake then a GET queues a response" {
     try std.testing.expect(conn.first_response_sent);
     try std.testing.expect(conn.ack.have_largest);
     try std.testing.expectEqual(ReplyPool.DEFAULT_SLOTS - 1, replies.free_count);
+}
+
+test "zix http3 serve: serve, a Handshake ACK retires the whole flight" {
+    const table = try testTable();
+    defer std.testing.allocator.destroy(table);
+    var replies = try openReplyPool(testConfig());
+    defer replies.deinit(std.testing.allocator);
+    const conn = try testHandshakeConn(table, &replies);
+
+    var out: [128]u8 = undefined;
+    const ack = try testClientHandshake(&out, conn, &.{ 0x02, 0, 0, 0, 0 });
+
+    try std.testing.expect(processDatagram(table, ack, 8, 1200, 10) == .handshake_opened);
+    try std.testing.expectEqual(@as(usize, 0), conn.flight.len);
+    try std.testing.expectEqual(ReplyPool.DEFAULT_SLOTS, replies.free_count);
+}
+
+test "zix http3 serve: serve, a Handshake packet without an ACK retires the ServerHello" {
+    const table = try testTable();
+    defer std.testing.allocator.destroy(table);
+    var replies = try openReplyPool(testConfig());
+    defer replies.deinit(std.testing.allocator);
+    const conn = try testHandshakeConn(table, &replies);
+
+    var out: [128]u8 = undefined;
+    const ping = try testClientHandshake(&out, conn, &.{ 0x01, 0, 0, 0 });
+    _ = processDatagram(table, ping, 8, 1200, 10);
+
+    try std.testing.expectEqual(@as(usize, 1), conn.flight.len);
+    try std.testing.expectEqual(Space.handshake, conn.flight.packets[0].space);
+}
+
+test "zix http3 serve: serve, a CONNECTION_CLOSE in a Handshake packet drains" {
+    const table = try testTable();
+    defer std.testing.allocator.destroy(table);
+    var replies = try openReplyPool(testConfig());
+    defer replies.deinit(std.testing.allocator);
+    const conn = try testHandshakeConn(table, &replies);
+
+    var out: [128]u8 = undefined;
+    const closing = try testClientHandshake(&out, conn, &.{ 0x1c, 0x41, 0x2a, 0, 0 });
+    _ = processDatagram(table, closing, 8, 1200, 10);
+
+    try std.testing.expect(conn.close_state == .draining);
+}
+
+test "zix http3 serve: serve, a repeated ClientHello sends the flight again" {
+    const table = try testTable();
+    defer std.testing.allocator.destroy(table);
+    var pool = try openReassemblyPool(testConfig());
+    defer pool.deinit(std.testing.allocator);
+    var replies = try openReplyPool(testConfig());
+    defer replies.deinit(std.testing.allocator);
+    var tx = try SendBatch.init(std.testing.allocator, 16, 16 * 1500);
+    defer tx.deinit();
+    const conn = try testHandshakeConn(table, &replies);
+
+    var hello_buf: [256]u8 = undefined;
+    var initial_buf: [1400]u8 = undefined;
+    const initial = try testInitial(&initial_buf, testClientHello(&hello_buf));
+    serveDatagram(testHello, table, &pool, &replies, .{
+        .data = initial,
+        .from = TEST_PEER,
+    }, &tx, TEST_FD, testConfig());
+
+    try std.testing.expectEqual(@as(usize, 2), tx.count);
+    try std.testing.expectEqual(@as(u32, 1), conn.flight.packets[0].packet_number);
+}
+
+test "zix http3 serve: serve, every packet of a datagram is served" {
+    const table = try testTable();
+    defer std.testing.allocator.destroy(table);
+    var pool = try openReassemblyPool(testConfig());
+    defer pool.deinit(std.testing.allocator);
+    var replies = try openReplyPool(testConfig());
+    defer replies.deinit(std.testing.allocator);
+    var tx = try SendBatch.init(std.testing.allocator, 16, 16 * 1500);
+    defer tx.deinit();
+    const conn = try testHandshakeConn(table, &replies);
+
+    var datagram: [1600]u8 = undefined;
+    var hello_buf: [256]u8 = undefined;
+    const first = try testInitial(&datagram, testClientHello(&hello_buf)[0..40]);
+    const second = try testClientHandshake(
+        datagram[first.len..],
+        conn,
+        &.{ 0x02, 0, 0, 0, 0 },
+    );
+    serveDatagram(testHello, table, &pool, &replies, .{
+        .data = datagram[0 .. first.len + second.len],
+        .from = TEST_PEER,
+    }, &tx, TEST_FD, testConfig());
+
+    try std.testing.expect(conn.crypto_initial.readableLen() == 40);
+    try std.testing.expect(conn.anti_amplification.validated);
+    try std.testing.expectEqual(@as(usize, 0), conn.flight.len);
+}
+
+test "zix http3 serve: serve, a partial ClientHello counts as activity" {
+    const table = try testTable();
+    defer std.testing.allocator.destroy(table);
+    var hello_buf: [256]u8 = undefined;
+    var out: [1400]u8 = undefined;
+    const before_us = recovery.nowUs();
+
+    const partial = try testInitial(&out, testClientHello(&hello_buf)[0..40]);
+    _ = processDatagram(table, partial, 8, 1200, 10);
+
+    const conn = table.find(&ConnId.fromSlice(&TEST_DCID)).?;
+    try std.testing.expect(conn.last_activity_us >= before_us);
 }
 

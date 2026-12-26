@@ -43,6 +43,7 @@ const close = @import("close.zig");
 const keyschedule = @import("keyschedule.zig");
 const transport_params = @import("transport_params.zig");
 const ConnId = @import("ConnId.zig");
+const HandshakeFlight = @import("HandshakeFlight.zig");
 const SendStream = @import("SendStream.zig");
 const ReplyPool = @import("ReplyPool.zig");
 const SentRange = @import("SentRange.zig");
@@ -50,6 +51,7 @@ const SentRangeInfo = @import("SentRangeInfo.zig");
 const AckTracker = @import("AckTracker.zig");
 const Maintenance = @import("Maintenance.zig");
 const ControlStream = @import("../h3/ControlStream.zig");
+const Space = @import("space.zig").Space;
 const static = @import("../static.zig");
 
 // --------------------------------------------------------- //
@@ -89,12 +91,8 @@ handshake_shared: [32]u8 = undefined,
 handshake_ready: bool = false,
 /// Handshake packet keys.
 hs_keys: keyschedule.HandshakeKeys = undefined,
-/// The next Handshake packet number.
-hs_pn: u32 = 0,
-/// Handshake packets waiting for send budget (RFC 9000 8.1), slots of `replies`.
-held_flight: [MAX_HELD_FLIGHT]u16 = undefined,
-/// How many of `held_flight` are in use.
-held_flight_len: usize = 0,
+/// The ServerHello and the Handshake flight, until the client has them.
+flight: HandshakeFlight = .{},
 /// The TLS transcript through ServerHello.
 handshake_transcript: tlz.key_schedule.Transcript = undefined,
 /// True once the 1-RTT keys are set.
@@ -190,6 +188,18 @@ fn releaseReply(self: *Self, entry: *SentRange) void {
     if (self.replies) |pool| pool.release(slot);
 }
 
+/// The smoothed RTT, the RFC 9002 initial value before the first sample.
+fn smoothedRtt(self: *const Self) u64 {
+    return if (self.rtt.has_sample) self.rtt.smoothed_rtt else recovery.INITIAL_RTT_US;
+}
+
+/// The Probe Timeout before backoff (RFC 9002 6.2.1).
+fn basePto(self: *const Self) u64 {
+    const rttvar = if (self.rtt.has_sample) self.rtt.rttvar else recovery.INITIAL_RTT_US / 2;
+
+    return recovery.computePto(self.smoothedRtt(), rttvar, recovery.DEFAULT_MAX_ACK_DELAY_US);
+}
+
 // --------------------------------------------------------- //
 // Public:
 
@@ -197,9 +207,6 @@ fn releaseReply(self: *Self, entry: *SentRange) void {
 /// Embedded in every eagerly allocated connection, so each slot is paid many
 /// times over.
 pub const MAX_SEND_STREAMS = 128;
-
-/// The most Handshake packets one flight is split into.
-pub const MAX_HELD_FLIGHT = 12;
 
 /// The sent-range ring size, the ceiling of the in-flight window. Once full the
 /// pump waits for an ACK. 128 at 1200 bytes is 153.6 KiB in flight.
@@ -340,10 +347,51 @@ pub fn releaseAllStaticPins(self: *Self) void {
 pub fn releaseAllReplies(self: *Self) void {
     for (&self.sent_ranges) |*entry| self.releaseReply(entry);
 
-    if (self.replies) |pool| {
-        for (self.held_flight[0..self.held_flight_len]) |slot| pool.release(slot);
-    }
-    self.held_flight_len = 0;
+    self.endFlight();
+}
+
+/// Give the handshake flight back, once the client has all of it.
+///
+/// Return:
+/// - void
+pub fn endFlight(self: *Self) void {
+    if (self.flight.len == 0) return;
+
+    if (self.replies) |pool| self.flight.releaseAll(pool);
+}
+
+/// Apply an ACK of the Initial or Handshake space (RFC 9002 5.1).
+///
+/// Param:
+/// space - Space (initial or handshake)
+/// ack - flow.Ack (the parsed ACK frame)
+/// now_us - u64 (monotonic time)
+///
+/// Return:
+/// - void
+pub fn onHandshakeAck(self: *Self, space: Space, ack: flow.Ack, now_us: u64) void {
+    const pool = self.replies orelse return;
+    const sample = self.flight.onAck(pool, space, ack, now_us) orelse return;
+
+    // The peer does not delay these ACKs on purpose, so no ack_delay counts.
+    self.rtt.onSample(sample, 0, recovery.DEFAULT_MAX_ACK_DELAY_US, false);
+}
+
+/// Whether a handshake packet must go out again by now (RFC 9002 6.2).
+///
+/// Note:
+/// - The timeout includes the client ACK delay, or a client busy with the
+///   certificate check gets the flight twice.
+///
+/// Param:
+/// now_us - u64 (monotonic time)
+///
+/// Return:
+/// - bool
+pub fn flightDue(self: *Self, now_us: u64) bool {
+    if (self.flight.len == 0) return false;
+
+    return self.flight.onTimer(now_us, self.smoothedRtt(), self.basePto());
 }
 
 /// Move the ring cursor to a free slot, so the next record overwrites nothing
@@ -474,7 +522,7 @@ pub fn onAckFrame(self: *Self, ack: flow.Ack, now_us: u64) void {
         self.pto_backoff = 0;
     }
 
-    const smoothed = if (self.rtt.has_sample) self.rtt.smoothed_rtt else recovery.INITIAL_RTT_US;
+    const smoothed = self.smoothedRtt();
     var lost_any = false;
     for (&self.sent_ranges) |*entry| {
         if (!entry.in_flight) continue;
@@ -548,10 +596,7 @@ pub fn onMaintenance(self: *Self, now_us: u64, max_idle_us: u64) Maintenance {
 
     const oldest = oldest_send orelse return .{};
 
-    const smoothed = if (self.rtt.has_sample) self.rtt.smoothed_rtt else recovery.INITIAL_RTT_US;
-    const rttvar = if (self.rtt.has_sample) self.rtt.rttvar else recovery.INITIAL_RTT_US / 2;
-    const base = recovery.computePto(smoothed, rttvar, recovery.DEFAULT_MAX_ACK_DELAY_US);
-    const pto = recovery.ptoWithBackoff(base, self.pto_backoff);
+    const pto = recovery.ptoWithBackoff(self.basePto(), self.pto_backoff);
     if (now_us -| oldest < pto) return .{};
 
     var resend = false;
@@ -1110,5 +1155,36 @@ test "zix http3 quic: Connection, releaseAllStaticPins clears every pin" {
     conn.releaseAllStaticPins();
 
     try std.testing.expect(slot.static_slot == null);
+}
+
+test "zix http3 quic: Connection, a Handshake ACK gives an RTT sample and the slot back" {
+    var pool = try ReplyPool.init(std.testing.allocator, 4, 8);
+    defer pool.deinit(std.testing.allocator);
+    var conn = testConn();
+    conn.replies = &pool;
+    try std.testing.expect(conn.flight.push(pool.hold("flight").?, .handshake));
+    conn.flight.packets[0].markSent(conn.flight.takePacketNumber(.handshake), 1_000);
+
+    conn.onHandshakeAck(.handshake, testAck(0, 0), 21_000);
+
+    try std.testing.expectEqual(@as(u64, 20_000), conn.rtt.smoothed_rtt);
+    try std.testing.expectEqual(@as(usize, 4), pool.free_count);
+}
+
+test "zix http3 quic: Connection, flightDue waits for the Probe Timeout" {
+    var pool = try ReplyPool.init(std.testing.allocator, 4, 8);
+    defer pool.deinit(std.testing.allocator);
+    var conn = testConn();
+    conn.replies = &pool;
+    try std.testing.expect(!conn.flightDue(std.math.maxInt(u64)));
+
+    try std.testing.expect(conn.flight.push(pool.hold("flight").?, .initial));
+    conn.flight.packets[0].markSent(conn.flight.takePacketNumber(.initial), 1_000);
+
+    try std.testing.expect(!conn.flightDue(1_000_000));
+    try std.testing.expect(conn.flightDue(1_100_000));
+
+    conn.endFlight();
+    try std.testing.expectEqual(@as(usize, 4), pool.free_count);
 }
 

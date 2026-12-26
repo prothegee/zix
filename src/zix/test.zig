@@ -207,7 +207,9 @@ test {
     _ = @import("udp/http3/quic/ConnIdPool.zig");
     _ = @import("udp/http3/quic/Connection.zig");
     _ = @import("udp/http3/quic/CryptoStream.zig");
+    _ = @import("udp/http3/quic/FlightPacket.zig");
     _ = @import("udp/http3/quic/FlowLimit.zig");
+    _ = @import("udp/http3/quic/HandshakeFlight.zig");
     _ = @import("udp/http3/quic/HandshakeKeys.zig");
     _ = @import("udp/http3/quic/InitialKeys.zig");
     _ = @import("udp/http3/quic/InitialSecrets.zig");
@@ -223,6 +225,7 @@ test {
     _ = @import("udp/http3/quic/SendStream.zig");
     _ = @import("udp/http3/quic/SentRange.zig");
     _ = @import("udp/http3/quic/SentRangeInfo.zig");
+    _ = @import("udp/http3/quic/ServerHello.zig");
     _ = @import("udp/http3/quic/ServerInitial.zig");
     _ = @import("udp/http3/quic/ShortHeader.zig");
     _ = @import("udp/http3/quic/TransportParams.zig");

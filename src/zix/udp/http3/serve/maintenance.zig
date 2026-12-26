@@ -36,6 +36,7 @@ const Connection = @import("../quic/Connection.zig");
 const SendBatch = @import("../../datagram/SendBatch.zig");
 const close = @import("../quic/close.zig");
 const flow = @import("../quic/flow.zig");
+const handshake = @import("handshake.zig");
 const pump = @import("pump.zig");
 const recovery = @import("../quic/recovery.zig");
 const request = @import("../h3/request.zig");
@@ -196,8 +197,9 @@ pub fn applyStreamCredit(conn: *Connection, payload: []const u8) void {
     }
 }
 
-/// Run the time-driven maintenance of every connection: resend after a PTO,
-/// remove an idle or closed connection and hand back its static pins and copies.
+/// Run the time-driven maintenance of every connection: resend after a PTO, also a
+/// handshake packet, remove an idle or closed connection and hand back its static
+/// pins and copies.
 ///
 /// Param:
 /// table - *serve.ConnTable (the worker's connections)
@@ -226,7 +228,10 @@ pub fn sweepMaintenance(
             conn.releaseAllStaticPins();
             conn.releaseAllReplies();
             _ = table.remove(&conn.dcid);
+            continue;
         }
+
+        if (conn.flightDue(now_us)) handshake.sendWaiting(conn, tx, fd, conn.peer_addr);
     }
 }
 
@@ -328,5 +333,27 @@ test "zix http3 serve: maintenance, sweepMaintenance removes an idle connection"
 
     sweepMaintenance(table, &tx, TEST_FD, testConfig(), 31_000_000);
     try std.testing.expectEqual(@as(usize, 0), table.count);
+}
+
+test "zix http3 serve: maintenance, sweepMaintenance sends a timed out ServerHello again" {
+    const table = try std.testing.allocator.create(serve.ConnTable);
+    defer std.testing.allocator.destroy(table);
+    table.* = .{};
+    var replies = try serve.openReplyPool(testConfig());
+    defer replies.deinit(std.testing.allocator);
+    var tx = try SendBatch.init(std.testing.allocator, 4, 4 * 1500);
+    defer tx.deinit();
+    const fresh = Connection.init(&TEST_DCID, 1200, 10);
+    const conn = table.put(fresh.dcid, fresh) orelse return error.TestUnexpectedResult;
+    conn.replies = &replies;
+    conn.anti_amplification.onReceive(1200);
+    try std.testing.expect(conn.flight.push(replies.hold("crypto").?, .initial));
+    conn.flight.packets[0].markSent(conn.flight.takePacketNumber(.initial), 1_000);
+
+    sweepMaintenance(table, &tx, TEST_FD, testConfig(), 500_000);
+    try std.testing.expectEqual(@as(usize, 0), tx.count);
+
+    sweepMaintenance(table, &tx, TEST_FD, testConfig(), 1_100_000);
+    try std.testing.expectEqual(@as(usize, 1), tx.count);
 }
 

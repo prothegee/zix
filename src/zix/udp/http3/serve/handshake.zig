@@ -37,6 +37,7 @@ const ConnId = @import("../quic/ConnId.zig");
 const Connection = @import("../quic/Connection.zig");
 const ReplyPool = @import("../quic/ReplyPool.zig");
 const SendBatch = @import("../../datagram/SendBatch.zig");
+const Space = @import("../quic/space.zig").Space;
 const flight = @import("../quic/flight.zig");
 const keyschedule = @import("../quic/keyschedule.zig");
 const log = @import("../log.zig");
@@ -52,13 +53,13 @@ const varint = @import("../quic/varint.zig");
 // --------------------------------------------------------- //
 // Private:
 
-/// Bytes of one handshake datagram: the ServerHello Initial or the Handshake
-/// flight.
+/// Bytes of one handshake datagram: the ServerHello Initial or a Handshake packet.
 const HANDSHAKE_DATAGRAM_BYTES: usize = 1500;
 
-/// What sealing adds to a Handshake payload at most: the long header with two
-/// 20-byte connection IDs, a 4 byte packet number, and the tag.
-const HANDSHAKE_SEAL_OVERHEAD: usize = 1 + 4 + 1 + 20 + 1 + 20 + 4 + 4 + 16;
+/// What sealing adds to a payload at most: the long header with two 20-byte
+/// connection IDs, the empty Token of an Initial, a 4 byte packet number, and the
+/// tag.
+const SEAL_OVERHEAD: usize = 1 + 4 + 1 + 20 + 1 + 20 + 1 + 4 + 4 + 16;
 
 /// A CRYPTO frame header: the type, the offset, and the length.
 const CRYPTO_HEADER_MAX: usize = 1 + 4 + 4;
@@ -66,45 +67,68 @@ const CRYPTO_HEADER_MAX: usize = 1 + 4 + 4;
 /// Flight bytes per Handshake packet, so its payload fits one held slot.
 const FLIGHT_CHUNK: usize = pump.COALESCE_PAYLOAD_MAX - CRYPTO_HEADER_MAX;
 
-/// Seal one CRYPTO payload as a Handshake packet and send it, when the 3x budget
-/// of an unvalidated address allows it (RFC 9000 8.1).
+/// Seal one payload as an Initial or Handshake packet and send it, when the 3x
+/// budget of an unvalidated address allows it (RFC 9000 8.1).
 ///
 /// Return:
-/// - bool (false when it must wait)
-fn sendFlightPacket(
+/// - ?u32 (the packet number it took, null when it must wait)
+fn sendPacket(
     conn: *Connection,
     tx: *SendBatch,
     fd: std.posix.socket_t,
     peer: std.posix.sockaddr.in6,
+    space: Space,
     payload: []const u8,
-) bool {
-    if (!conn.maySend(payload.len + HANDSHAKE_SEAL_OVERHEAD)) return false;
+) ?u32 {
+    if (!conn.maySend(payload.len + SEAL_OVERHEAD)) return null;
+
+    const packet_number = conn.flight.takePacketNumber(space);
+    const dcid = conn.peer_scid.slice();
+    const scid = conn.our_scid.slice();
 
     var out: [HANDSHAKE_DATAGRAM_BYTES]u8 = undefined;
-    const sealed = protection.sealHandshake(
-        &out,
-        conn.hs_keys.server,
-        conn.peer_scid.slice(),
-        conn.our_scid.slice(),
-        conn.hs_pn,
-        payload,
-    ) catch |err| switch (err) {
-        // The payload is bounded by FLIGHT_CHUNK, so it always fits.
-        else => return false,
+    const attempt = if (space == .initial)
+        protection.sealInitial(&out, conn.initial_server, dcid, scid, packet_number, payload)
+    else
+        protection.sealHandshake(&out, conn.hs_keys.server, dcid, scid, packet_number, payload);
+    const sealed = attempt catch |err| switch (err) {
+        // The payload is bounded by one held slot, so it always fits.
+        else => return null,
     };
-    conn.hs_pn += 1;
     conn.anti_amplification.onSend(sealed.len);
     queueNow(tx, fd, peer, sealed);
 
-    return true;
+    return packet_number;
 }
 
-/// Split the flight into CRYPTO frames, one Handshake packet each. What the budget
-/// does not allow yet is held until the client sends more.
+/// Track one payload until the client acknowledges it. Without room to hold it the
+/// packet goes out at once and is never sent again.
+///
+/// Return:
+/// - bool (false when it could neither be held nor sent)
+fn trackPacket(
+    conn: *Connection,
+    replies: *ReplyPool,
+    tx: *SendBatch,
+    fd: std.posix.socket_t,
+    peer: std.posix.sockaddr.in6,
+    space: Space,
+    payload: []const u8,
+) bool {
+    if (replies.hold(payload)) |slot| {
+        if (conn.flight.push(slot, space)) return true;
+
+        replies.release(slot);
+    }
+
+    return sendPacket(conn, tx, fd, peer, space, payload) != null;
+}
+
+/// Split the flight into CRYPTO frames, one Handshake packet each, and track them.
 ///
 /// Return:
 /// - bool (false when a packet could neither go out nor be held)
-fn sendFlight(
+fn trackFlight(
     conn: *Connection,
     replies: *ReplyPool,
     tx: *SendBatch,
@@ -125,13 +149,7 @@ fn sendFlight(
         pos += chunk.len;
         offset += chunk.len;
 
-        const waiting = conn.held_flight_len > 0;
-        if (!waiting and sendFlightPacket(conn, tx, fd, peer, payload[0..pos])) continue;
-        if (conn.held_flight_len == conn.held_flight.len) return false;
-
-        const slot = replies.hold(payload[0..pos]) orelse return false;
-        conn.held_flight[conn.held_flight_len] = slot;
-        conn.held_flight_len += 1;
+        if (!trackPacket(conn, replies, tx, fd, peer, .handshake, payload[0..pos])) return false;
     }
 
     return true;
@@ -195,6 +213,8 @@ fn completeClientHello(handshake_bytes: []const u8) ?[]const u8 {
 ///
 /// Note:
 /// - The flight is split over as many packets as the certificate chain needs.
+/// - Every packet is held until the client acknowledges it, sendWaiting sends a
+///   lost one again.
 /// - Runs once per connection. A retransmitted Initial refreshes the peer
 ///   address and the activity time only.
 /// - Without config.tls only the ServerHello goes out.
@@ -203,7 +223,7 @@ fn completeClientHello(handshake_bytes: []const u8) ?[]const u8 {
 ///
 /// Param:
 /// table - *serve.ConnTable (the worker's connections)
-/// replies - *ReplyPool (holds the packets past the send budget)
+/// replies - *ReplyPool (holds the packets until they are acknowledged)
 /// data - []const u8 (the client Initial datagram)
 /// tx - *SendBatch (the worker's send batch)
 /// fd - std.posix.socket_t (the bound UDP socket)
@@ -262,14 +282,11 @@ pub fn sendServerHello(
     conn.our_scid = ConnId.fromSlice(scid_bytes[0..cid_len]);
     table.addAlias(conn.our_scid, conn);
 
-    var out: [HANDSHAKE_DATAGRAM_BYTES]u8 = undefined;
-    const built = serverhello.buildServerHelloInitial(
-        &out,
+    var frame_buf: [serverhello.SERVER_HELLO_MAX]u8 = undefined;
+    const built = serverhello.buildServerHello(
+        &frame_buf,
         &hello,
         client_hello,
-        conn.initial_server,
-        hdr.scid,
-        conn.our_scid.slice(),
         server_random,
         ephemeral,
     ) orelse {
@@ -291,13 +308,15 @@ pub fn sendServerHello(
 
     conn.replies = replies;
     conn.peer_scid = ConnId.fromSlice(hdr.scid);
-    conn.anti_amplification.onSend(built.packet.len);
-    queueNow(tx, fd, peer, built.packet);
+    if (!trackPacket(conn, replies, tx, fd, peer, .initial, built.frames)) {
+        log.logSystem(config, .WARN, "ServerHello dropped: no room to hold it", .{});
+    }
+    defer sendWaiting(conn, tx, fd, peer);
     log.logSystem(
         config,
         .INFO,
-        "sent ServerHello Initial ({d} bytes), Handshake keys derived",
-        .{built.packet.len},
+        "ServerHello ready ({d} bytes), Handshake keys derived",
+        .{built.frames.len},
     );
 
     const tls_ctx = config.tls orelse return;
@@ -321,17 +340,14 @@ pub fn sendServerHello(
         return;
     };
 
-    if (!sendFlight(conn, replies, tx, fd, peer, messages)) {
+    if (!trackFlight(conn, replies, tx, fd, peer, messages)) {
         log.logSystem(config, .WARN, "Handshake flight cut: no room to hold it", .{});
     }
     log.logSystem(
         config,
         .INFO,
-        "Handshake flight ({d} bytes): EE + Cert + CertVerify + Finished, {d} packets held",
-        .{
-            messages.len,
-            conn.held_flight_len,
-        },
+        "Handshake flight ({d} bytes): EE + Cert + CertVerify + Finished",
+        .{messages.len},
     );
 
     conn.app_keys = keyschedule.applicationKeys(
@@ -341,11 +357,40 @@ pub fn sendServerHello(
     conn.app_ready = true;
 }
 
-/// Send the held Handshake packets the budget allows by now.
+/// Send the flight packets that wait: never sent, lost, or timed out. What the
+/// budget of an unvalidated address does not allow keeps waiting.
+///
+/// Param:
+/// conn - *Connection (the connection)
+/// tx - *SendBatch (the worker's send batch)
+/// fd - std.posix.socket_t (the bound UDP socket)
+/// peer - std.posix.sockaddr.in6 (the client address)
+///
+/// Return:
+/// - void
+pub fn sendWaiting(
+    conn: *Connection,
+    tx: *SendBatch,
+    fd: std.posix.socket_t,
+    peer: std.posix.sockaddr.in6,
+) void {
+    const pool = conn.replies orelse return;
+
+    for (conn.flight.pending()) |*waiting| {
+        if (!waiting.waiting) continue;
+
+        const payload = pool.get(waiting.slot);
+        const number = sendPacket(conn, tx, fd, peer, waiting.space, payload) orelse return;
+        waiting.markSent(number, recovery.nowUs());
+    }
+}
+
+/// Send what waits on the connection a long header packet belongs to: the packet
+/// may have raised the budget or shown a loss.
 ///
 /// Param:
 /// table - *serve.ConnTable (the worker's connections)
-/// data - []const u8 (a long header datagram from the client)
+/// data - []const u8 (a long header packet from the client)
 /// tx - *SendBatch (the worker's send batch)
 /// fd - std.posix.socket_t (the bound UDP socket)
 /// peer - std.posix.sockaddr.in6 (the client address)
@@ -364,20 +409,8 @@ pub fn resumeFlight(
         else => return,
     };
     const conn = table.find(&ConnId.fromSlice(hdr.dcid)) orelse return;
-    const pool = conn.replies orelse return;
 
-    var sent: usize = 0;
-    for (conn.held_flight[0..conn.held_flight_len]) |slot| {
-        if (!sendFlightPacket(conn, tx, fd, peer, pool.get(slot))) break;
-
-        pool.release(slot);
-        sent += 1;
-    }
-    if (sent == 0) return;
-
-    const left = conn.held_flight_len - sent;
-    std.mem.copyForwards(u16, conn.held_flight[0..left], conn.held_flight[sent..][0..left]);
-    conn.held_flight_len = left;
+    sendWaiting(conn, tx, fd, peer);
 }
 
 // --------------------------------------------------------- //
@@ -450,6 +483,7 @@ fn testTable(crypto_bytes: []const u8) !*serve.ConnTable {
     const conn = Connection.init(&TEST_DCID, 1200, 10);
     const slot = table.put(conn.dcid, conn) orelse return error.TestUnexpectedResult;
     try slot.crypto_initial.insert(0, crypto_bytes);
+    slot.anti_amplification.onReceive(1200);
 
     return table;
 }
@@ -464,6 +498,15 @@ fn testInitial(out: []u8) ![]const u8 {
 
 fn testReplies() !ReplyPool {
     return ReplyPool.init(std.testing.allocator, 16, pump.COALESCE_PAYLOAD_MAX);
+}
+
+/// The TEST_DCID connection, ready to seal Handshake packets.
+fn testFlightConn(table: *serve.ConnTable, replies: *ReplyPool) *Connection {
+    const conn = table.find(&ConnId.fromSlice(&TEST_DCID)).?;
+    conn.replies = replies;
+    conn.hs_keys = std.mem.zeroes(@TypeOf(conn.hs_keys));
+
+    return conn;
 }
 
 test "zix http3 serve: handshake, completeClientHello waits for the declared length" {
@@ -516,14 +559,13 @@ test "zix http3 serve: handshake, a TLS context sends the flight and sets 1-RTT 
 
     var replies = try testReplies();
     defer replies.deinit(std.testing.allocator);
-    const conn = table.find(&ConnId.fromSlice(&TEST_DCID)).?;
-    conn.anti_amplification.onReceive(1200);
-
     const initial = try testInitial(&dgram_buf);
     sendServerHello(table, &replies, initial, &tx, TEST_FD, TEST_PEER, config);
 
+    const conn = table.find(&ConnId.fromSlice(&TEST_DCID)).?;
     try std.testing.expect(conn.app_ready);
     try std.testing.expectEqual(@as(usize, 2), tx.count);
+    try std.testing.expectEqual(@as(usize, 2), conn.flight.len);
     try std.testing.expectEqualSlices(u8, &TEST_SCID, conn.peer_scid.slice());
 }
 
@@ -577,7 +619,7 @@ test "zix http3 serve: handshake, a short header datagram is ignored" {
     try std.testing.expectEqual(@as(usize, 0), tx.count);
 }
 
-test "zix http3 serve: handshake, a flight past the 3x budget is held then resumed" {
+test "zix http3 serve: handshake, a flight past the 3x budget waits then resumes" {
     var hello_buf: [256]u8 = undefined;
     const table = try testTable(testClientHello(&hello_buf));
     defer std.testing.allocator.destroy(table);
@@ -585,15 +627,12 @@ test "zix http3 serve: handshake, a flight past the 3x budget is held then resum
     defer tx.deinit();
     var replies = try testReplies();
     defer replies.deinit(std.testing.allocator);
-    const conn = table.find(&ConnId.fromSlice(&TEST_DCID)).?;
-    conn.replies = &replies;
-    conn.hs_keys = std.mem.zeroes(@TypeOf(conn.hs_keys));
-    conn.anti_amplification.onReceive(1200);
+    const conn = testFlightConn(table, &replies);
     const messages: [5000]u8 = @splat(0xab);
 
-    try std.testing.expect(sendFlight(conn, &replies, &tx, TEST_FD, TEST_PEER, &messages));
+    try std.testing.expect(trackFlight(conn, &replies, &tx, TEST_FD, TEST_PEER, &messages));
+    sendWaiting(conn, &tx, TEST_FD, TEST_PEER);
     try std.testing.expectEqual(@as(usize, 3), tx.count);
-    try std.testing.expectEqual(@as(usize, 2), conn.held_flight_len);
     try std.testing.expect(conn.anti_amplification.sent <= 3600);
 
     var dgram_buf: [256]u8 = undefined;
@@ -604,22 +643,56 @@ test "zix http3 serve: handshake, a flight past the 3x budget is held then resum
     conn.anti_amplification.validated = true;
     resumeFlight(table, datagram, &tx, TEST_FD, TEST_PEER);
     try std.testing.expectEqual(@as(usize, 5), tx.count);
-    try std.testing.expectEqual(@as(usize, 0), conn.held_flight_len);
-    try std.testing.expectEqual(@as(usize, 16), replies.free_count);
+    try std.testing.expectEqual(@as(usize, 5), conn.flight.len);
 }
 
-test "zix http3 serve: handshake, dropping a connection gives a held flight back" {
+test "zix http3 serve: handshake, a lost packet goes out again under a new number" {
     const table = try testTable("");
     defer std.testing.allocator.destroy(table);
     var tx = try SendBatch.init(std.testing.allocator, 16, 16 * 1500);
     defer tx.deinit();
     var replies = try testReplies();
     defer replies.deinit(std.testing.allocator);
-    const conn = table.find(&ConnId.fromSlice(&TEST_DCID)).?;
-    conn.replies = &replies;
+    const conn = testFlightConn(table, &replies);
+    const messages: [100]u8 = @splat(0xab);
+    try std.testing.expect(trackFlight(conn, &replies, &tx, TEST_FD, TEST_PEER, &messages));
+    sendWaiting(conn, &tx, TEST_FD, TEST_PEER);
+
+    conn.flight.packets[0].waiting = true;
+    sendWaiting(conn, &tx, TEST_FD, TEST_PEER);
+
+    try std.testing.expectEqual(@as(usize, 2), tx.count);
+    try std.testing.expectEqual(@as(u32, 1), conn.flight.packets[0].packet_number);
+    try std.testing.expect(!conn.flight.packets[0].waiting);
+}
+
+test "zix http3 serve: handshake, a full pool sends the flight untracked" {
+    const table = try testTable("");
+    defer std.testing.allocator.destroy(table);
+    var tx = try SendBatch.init(std.testing.allocator, 16, 16 * 1500);
+    defer tx.deinit();
+    var replies = try ReplyPool.init(std.testing.allocator, 1, pump.COALESCE_PAYLOAD_MAX);
+    defer replies.deinit(std.testing.allocator);
+    const conn = testFlightConn(table, &replies);
     const messages: [2000]u8 = @splat(0xab);
 
-    try std.testing.expect(sendFlight(conn, &replies, &tx, TEST_FD, TEST_PEER, &messages));
+    try std.testing.expect(trackFlight(conn, &replies, &tx, TEST_FD, TEST_PEER, &messages));
+
+    try std.testing.expectEqual(@as(usize, 1), tx.count);
+    try std.testing.expectEqual(@as(usize, 1), conn.flight.len);
+}
+
+test "zix http3 serve: handshake, dropping a connection gives its flight back" {
+    const table = try testTable("");
+    defer std.testing.allocator.destroy(table);
+    var tx = try SendBatch.init(std.testing.allocator, 16, 16 * 1500);
+    defer tx.deinit();
+    var replies = try testReplies();
+    defer replies.deinit(std.testing.allocator);
+    const conn = testFlightConn(table, &replies);
+    const messages: [2000]u8 = @splat(0xab);
+
+    try std.testing.expect(trackFlight(conn, &replies, &tx, TEST_FD, TEST_PEER, &messages));
     try std.testing.expectEqual(@as(usize, 14), replies.free_count);
 
     conn.releaseAllReplies();
