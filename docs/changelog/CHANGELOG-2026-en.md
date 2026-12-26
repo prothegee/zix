@@ -131,9 +131,9 @@ __**Update:**__
     - `max_request_body` defaults to 2 MiB (was 8 MiB).
     - `large_body_rcvbuf` is renamed to `large_body_recv_buf`.
     - `worker_stack_compress_bytes` is renamed to `compress_worker_stack_size_bytes`.
-      It is accepted but not applied yet.
-    - `worker_stack_size_bytes` defaults to 1 MiB (was 512 KiB). It is accepted but
-      not applied yet.
+      With `compress` on it is the floor of the worker stack.
+    - `worker_stack_size_bytes` defaults to 1 MiB (was 512 KiB), applied to the `.EPOLL` and
+      `.URING` workers, with and without TLS. A handler with locals past it must raise it.
     - `max_entries` and `max_value_bytes` are replaced by `cache_max_entries` and
       `cache_max_value_bytes`.
     - `.ASYNC` serves on a fixed group of `workers` threads (0 = cpu_count, was ignored) and
@@ -597,8 +597,19 @@ __**Fix:**__
     - `CryptoStream.insert` wrote peer CRYPTO offsets into its 4096-byte buffer with no bounds
       check: one crafted client Initial panicked the worker (Debug, ReleaseSafe) or corrupted
       memory (ReleaseFast). A frame ending past the buffer now writes nothing (RFC 9000 7.5).
+    - A response past one packet could stall for good when packets were lost, or with many
+      large responses at once: the sent-range ring overwrote ranges not acknowledged yet, and
+      an overwritten range is never resent. The pump now waits for a free slot.
+    - A lost packet with small responses, SETTINGS, or stream credit was never resent. It is
+      kept in a per-worker pool (1024 packets, 1.1 MiB, touched only when used) until it is
+      acknowledged.
+    - More than 64 large responses at once were answered 500 while 128 streams were granted.
+      There are 128 send slots now, `max_streams` past that is capped, and a stream still being
+      answered keeps its credit.
+    - A certificate chain is sent. The Handshake flight is split over several packets, and what
+      the 3x budget of an unvalidated address does not allow waits for the client.
     - `flight.buildHandshakeFlight` wrote past its 2048-byte buffer for a certificate DER past
-      2035 bytes. It now returns null before any write.
+      2035 bytes. A flight past its buffer now returns null before any write.
     - `demux.Table` looped forever when every index bucket was live (a second `addAlias` on a full
       table). The probe now stops after one lap.
     - `qpack.decodePrefixedInt` overflowed its shift after 10 continuation bytes, a panic from one
@@ -659,6 +670,19 @@ __**Fix:**__
   `FieldNumberTooLarge`.
 
 - `grpc-timeout` panicked on a value past the range (`99999999H`). It is now `Overflow`.
+
+- `zix.Fix` under `.ASYNC` and `.EPOLL` did not set `TCP_NODELAY`: the replies of a pipelined
+  batch waited about 40 ms for the client's ACK.
+
+- The `zix.Udp` packet tests compared struct padding and failed in ReleaseSafe. The byte order
+  conversion itself is unchanged.
+
+- `tlz` server certificates:
+    - `cert_path` accepts a chain (`fullchain.pem`), it failed with `Tlz_Context_InvalidPem`.
+      The intermediates are sent on TLS 1.3, TLS 1.2, and HTTP/3, at most 8 KiB of DER in
+      total. New error member: `Tlz_Context_CertificateChainTooLarge`.
+    - A client KeyUpdate closed the connection with `unexpected_message`. It is accepted now,
+      and answered before the next record when the client asks for it (RFC 8446 4.6.3).
 
 - `zix.Fix` Logon: a SenderCompID longer than 64 bytes was written past the session
   buffer. The Logon is now refused and the connection closes.
