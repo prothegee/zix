@@ -60,6 +60,7 @@ Setiap direktori di bawah berisi record (satu file PascalCase per record) dari f
 | `openssl/` | Backend OpenSSL opsional: `Context` (SSL_CTX), `Connection` (SSL di atas sepasang memory BIO), `client.zig`, pembaca error queue, dan `c.zig` (satu-satunya yang meng-import C) |
 | `crypto/certificate.zig`, `crypto/certificate/` | Builder Certificate, CertificateVerify, dan Finished, serta `SigningKey` |
 | `crypto/cert_verify.zig`, `crypto/cert_verify/` | Rantai peer (RFC 5280) dan identitas hostname atau IP (RFC 6125) |
+| `crypto/cert_list.zig` | Menelusuri intermediate yang disimpan berurutan sebagai DER |
 | `crypto/pem.zig` | PEM ke DER, ekstraksi scalar ECDSA SEC1 dan seed Ed25519 PKCS#8 |
 | `crypto/rsa.zig`, `crypto/rsa/` | Signing RSA: parse key, PKCS#1 v1.5 dan PSS, sign CRT |
 | `crypto/montgomery.zig`, `crypto/montgomery/` | Aritmetika Montgomery constant-time untuk sign CRT RSA, dengan body asm ADX di x86_64 |
