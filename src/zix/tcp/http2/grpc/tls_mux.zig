@@ -786,6 +786,52 @@ fn testContext() !tlz.Context {
     });
 }
 
+/// Send a ClientHello record on a connected fd.
+fn sendHello(fd: std.posix.fd_t, alpn: []const tlz.Alpn) !tlz.Client.State {
+    var hello_buf: [512]u8 = undefined;
+    const started = try tlz.Client.start(.{
+        .client_random = @splat(0x11),
+        .ephemeral_secret = @splat(0x42),
+        .alpn = alpn,
+    }, &hello_buf);
+
+    var hello_rec: [600]u8 = undefined;
+    hello_rec[0] = CONTENT_HANDSHAKE;
+    std.mem.writeInt(u16, hello_rec[1..3], 0x0303, .big);
+    std.mem.writeInt(u16, hello_rec[3..5], @intCast(started.client_hello.len), .big);
+    @memcpy(hello_rec[5..][0..started.client_hello.len], started.client_hello);
+    try testWriteAll(fd, hello_rec[0 .. 5 + started.client_hello.len]);
+
+    return started.state;
+}
+
+/// Read the server flight from a blocking fd and answer the client Finished.
+fn finishHandshake(fd: std.posix.fd_t, state: *tlz.Client.State) !tlz.Client.FinishResult {
+    var flight_buf: [4096]u8 = undefined;
+    var flight_len: usize = 0;
+    for (0..3) |_| {
+        const rec = try readRecordFd(fd, flight_buf[flight_len..]);
+        flight_len += rec.len;
+    }
+
+    var fin_buf: [256]u8 = undefined;
+    const finished = try tlz.Client.finish(state, flight_buf[0..flight_len], &fin_buf);
+    try testWriteAll(fd, finished.client_finished);
+
+    return finished;
+}
+
+/// Wait up to 5 seconds for the server to end a call with trailers.
+fn waitTrailers(session: *TestSession) !void {
+    for (0..500) |_| {
+        if (session.tally().trailers > 0) return;
+
+        try std.testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+
+    return error.ZixTest_NoAnswer;
+}
+
 /// Run the client handshake against a TlsConn driven through onReadable.
 fn startSession(
     self: *TestSession,
@@ -809,33 +855,11 @@ fn startSession(
         .finished = undefined,
     };
 
-    var hello_buf: [512]u8 = undefined;
-    const started = try tlz.Client.start(.{
-        .client_random = @splat(0x11),
-        .ephemeral_secret = @splat(0x42),
-        .alpn = alpn,
-    }, &hello_buf);
-    var state = started.state;
-
-    var hello_rec: [600]u8 = undefined;
-    hello_rec[0] = CONTENT_HANDSHAKE;
-    std.mem.writeInt(u16, hello_rec[1..3], 0x0303, .big);
-    std.mem.writeInt(u16, hello_rec[3..5], @intCast(started.client_hello.len), .big);
-    @memcpy(hello_rec[5..][0..started.client_hello.len], started.client_hello);
-    try testWriteAll(self.client_fd, hello_rec[0 .. 5 + started.client_hello.len]);
+    var state = try sendHello(self.client_fd, alpn);
 
     try std.testing.expect(self.readable(RouterType));
 
-    var flight_buf: [4096]u8 = undefined;
-    var flight_len: usize = 0;
-    for (0..3) |_| {
-        const rec = try readRecordFd(self.client_fd, flight_buf[flight_len..]);
-        flight_len += rec.len;
-    }
-
-    var fin_buf: [256]u8 = undefined;
-    self.finished = try tlz.Client.finish(&state, flight_buf[0..flight_len], &fin_buf);
-    try testWriteAll(self.client_fd, self.finished.client_finished);
+    self.finished = try finishHandshake(self.client_fd, &state);
 }
 
 /// Encode a call head: POST on CALL_PATH, with a content-length when given.
@@ -1052,5 +1076,70 @@ test "zix http2 grpc: tls_mux, workerCount honors an explicit count" {
 
 test "zix http2 grpc: tls_mux, workerCount zero is at least 1" {
     try std.testing.expect(workerCount(0) >= 1);
+}
+
+test "zix http2 grpc: tls_mux, a worker on the default stack serves a request" {
+    const io = std.testing.io;
+    var ctx = try testContext();
+    defer ctx.deinit();
+
+    const config: Config = .{
+        .io = io,
+        .ip = "127.0.0.1",
+        .port = 9061,
+        .dispatch_model = .EPOLL,
+    };
+    const address = try std.Io.net.IpAddress.resolve(io, config.ip, 0);
+    const listener = try address.listen(io, .{
+        .mode = .stream,
+    });
+    const bound = listener.socket.address;
+
+    var stop = std.atomic.Value(bool).init(false);
+    var failed = std.atomic.Value(bool).init(false);
+
+    // A stack that is too small ends the test process, not only this test.
+    const thread = try std.Thread.spawn(
+        .{
+            .stack_size = config.worker_stack_size_bytes,
+        },
+        WorkerEntry(ok_router).main,
+        .{WorkerCtx{
+            .io = io,
+            .opts = config.serveOpts(),
+            .ctx = &ctx,
+            .listener = listener,
+            .worker_id = 0,
+            .stop = &stop,
+            .failed = &failed,
+        }},
+    );
+    defer thread.join();
+    defer stop.store(true, .release);
+
+    const stream = try bound.connect(io, .{
+        .mode = .stream,
+    });
+    defer stream.close(io);
+
+    const fd = stream.socket.handle;
+    var state = try sendHello(fd, &.{.H2});
+    var session: TestSession = .{
+        .conn = undefined,
+        .client_fd = fd,
+        .server_fd = undefined,
+        .finished = try finishHandshake(fd, &state),
+    };
+    try std.testing.expect(setNonBlock(fd));
+
+    var block: [128]u8 = undefined;
+    const head = try encodeHead(&block, null);
+    const empty_message = [_]u8{ 0, 0, 0, 0, 0 };
+    try session.sendPreface();
+    try session.sendFrame(frame.FRAME_TYPE_HEADERS, frame.FLAG_END_HEADERS, 1, head);
+    try session.sendFrame(frame.FRAME_TYPE_DATA, frame.FLAG_END_STREAM, 1, &empty_message);
+
+    try waitTrailers(&session);
+    try std.testing.expect(!failed.load(.acquire));
 }
 

@@ -54,7 +54,9 @@ kernel_backlog: u31 = 1024,
 workers: usize = 0,
 /// Worker thread stack in bytes for .EPOLL, .URING, and the TLS handler
 /// threads. Demand-paged, so RSS only grows with the depth a handler uses.
-worker_stack_size_bytes: usize = 512 * 1024,
+/// Thread-local storage takes about 320 KiB of it, and serving TLS needs more
+/// than 512 KiB in total: a smaller stack overflows and ends the process.
+worker_stack_size_bytes: usize = 1 * 1024 * 1024,
 /// SO_BUSY_POLL spin window in microseconds (.EPOLL and .URING). 0 leaves it unset.
 busy_poll_us: u32 = 0,
 /// Steer a new connection to the listener on the CPU that received it
@@ -169,7 +171,7 @@ test "zix http2 grpc: Config, worker defaults" {
 
     try std.testing.expectEqual(@as(usize, 0), config.workers);
     try std.testing.expectEqual(@as(u31, 1024), config.kernel_backlog);
-    try std.testing.expectEqual(@as(usize, 512 * 1024), config.worker_stack_size_bytes);
+    try std.testing.expectEqual(@as(usize, 1024 * 1024), config.worker_stack_size_bytes);
     try std.testing.expectEqual(@as(u32, 0), config.busy_poll_us);
     try std.testing.expect(!config.reuseport_cbpf);
 }
