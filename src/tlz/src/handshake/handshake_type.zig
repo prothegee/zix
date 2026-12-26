@@ -49,6 +49,8 @@ pub const HandshakeType = enum(u8) {
     /// TLS 1.2 only (RFC 5246 7.4.7).
     CLIENT_KEY_EXCHANGE = 16,
     FINISHED = 20,
+    /// TLS 1.3 only (RFC 8446 4.6.3).
+    KEY_UPDATE = 24,
     _,
 };
 

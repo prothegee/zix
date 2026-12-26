@@ -58,6 +58,12 @@ server_app_key: [KEY_LENGTH]u8,
 server_app_iv: [IV_LENGTH]u8,
 client_app_key: [KEY_LENGTH]u8,
 client_app_iv: [IV_LENGTH]u8,
+/// The current application traffic secrets, the base of the next key update.
+server_app_secret: Secret = std.mem.zeroes(Secret),
+client_app_secret: Secret = std.mem.zeroes(Secret),
+/// The client asked for a KeyUpdate back. Atomic: one thread may read the
+/// connection while another writes to it.
+key_update_due: std.atomic.Value(bool) = .init(false),
 client_hs_key: [KEY_LENGTH]u8,
 client_hs_iv: [IV_LENGTH]u8,
 client_finished_key: Secret,
@@ -83,6 +89,21 @@ const CLIENT_VERIFY_RECORD_BUF: usize = 2048;
 
 /// Decrypt buffer for one coalesced client auth flight record.
 const CLIENT_AUTH_FLIGHT_BUF: usize = 4096;
+
+/// KeyUpdate message bytes: type, u24 length, request_update.
+const KEY_UPDATE_LEN: usize = 5;
+
+/// request_update: update_requested(1), the peer wants a KeyUpdate back.
+const UPDATE_REQUESTED: u8 = 1;
+
+/// The KeyUpdate this server sends, with update_not_requested(0).
+const KEY_UPDATE_REPLY = [KEY_UPDATE_LEN]u8{
+    @intFromEnum(HandshakeType.KEY_UPDATE),
+    0,
+    0,
+    1,
+    0,
+};
 
 /// Decrypt buffer for the client Finished record.
 const CLIENT_FINISHED_BUF: usize = 512;
@@ -289,6 +310,35 @@ fn verifyClientAuthFlightInner(
     return der;
 }
 
+/// Step one direction to its next traffic secret (RFC 8446 7.2), fresh key and iv.
+fn stepKeys(secret: *Secret, key: *[KEY_LENGTH]u8, iv: *[IV_LENGTH]u8, seq: *u64) void {
+    var next: Secret = undefined;
+    key_schedule.expandLabel(&next, secret.*, "traffic upd", "");
+    secret.* = next;
+
+    key_schedule.expandLabel(key, next, "key", "");
+    key_schedule.expandLabel(iv, next, "iv", "");
+    seq.* = 0;
+}
+
+/// Take a post-handshake message. Only a KeyUpdate alone in its record is valid
+/// from a client (RFC 8446 4.6.3, 5.1).
+fn onPostHandshake(self: *Self, message: []const u8) Error!void {
+    const is_key_update =
+        message.len == KEY_UPDATE_LEN and
+        std.mem.eql(u8, message[0..4], KEY_UPDATE_REPLY[0..4]) and
+        message[4] <= UPDATE_REQUESTED;
+    if (!is_key_update) return Error.Tlz_ServerConnection_UnexpectedMessage;
+
+    stepKeys(
+        &self.client_app_secret,
+        &self.client_app_key,
+        &self.client_app_iv,
+        &self.client_app_seq,
+    );
+    if (message[4] == UPDATE_REQUESTED) self.key_update_due.store(true, .release);
+}
+
 /// Seal one plaintext under the server application key and advance its sequence.
 fn sealServer(
     self: *Self,
@@ -311,6 +361,9 @@ fn sealServer(
 
 // --------------------------------------------------------- //
 // Public:
+
+/// The wire bytes of one KeyUpdate record.
+pub const KEY_UPDATE_RECORD_LEN: usize = record.sealedLen(KEY_UPDATE_LEN);
 
 pub const Error = error{
     Tlz_ServerConnection_PeerClosed,
@@ -370,15 +423,20 @@ pub fn writeAppData2(self: *Self, head: []const u8, tail: []const u8, out: []u8)
 
 /// Decrypt one client application record and classify its inner type (RFC 8446 5.1).
 ///
+/// Note:
+/// - A KeyUpdate moves the client keys and returns an empty slice. When it asks for
+///   one back, `keyUpdateDue` turns true: send `keyUpdate` before the next data.
+///
 /// Param:
 /// rec - []const u8 (one whole wire record)
 /// out - []u8 (holds at least the ciphertext length)
 ///
 /// Return:
-/// - []const u8 (the plaintext, a view into `out`) for application_data
+/// - []const u8 (the plaintext, a view into `out`) for application_data, empty for a
+///   KeyUpdate
 /// - Error.Tlz_ServerConnection_PeerClosed for an alert (close_notify or fatal)
-/// - Error.Tlz_ServerConnection_UnexpectedMessage for a post-handshake handshake
-///   message (renegotiation or KeyUpdate, neither supported)
+/// - Error.Tlz_ServerConnection_UnexpectedMessage for any other post-handshake
+///   handshake message (e.g. a renegotiation try)
 /// - Error.Tlz_ServerConnection_Decode for any other inner type
 /// - Error.Tlz_ServerConnection_BadRecordMac or RecordOverflow from the record layer
 pub fn readAppData(self: *Self, rec: []const u8, out: []u8) Error![]const u8 {
@@ -394,9 +452,45 @@ pub fn readAppData(self: *Self, rec: []const u8, out: []u8) Error![]const u8 {
     return switch (opened.inner_type) {
         .APPLICATION_DATA => opened.data,
         .ALERT => Error.Tlz_ServerConnection_PeerClosed,
-        .HANDSHAKE => Error.Tlz_ServerConnection_UnexpectedMessage,
+        .HANDSHAKE => {
+            try self.onPostHandshake(opened.data);
+
+            return opened.data[0..0];
+        },
         else => Error.Tlz_ServerConnection_Decode,
     };
+}
+
+/// Whether the client waits for a KeyUpdate from this side.
+///
+/// Return:
+/// - bool
+pub fn keyUpdateDue(self: *const Self) bool {
+    return self.key_update_due.load(.acquire);
+}
+
+/// Emit a KeyUpdate record under the current server key, then move to the next one
+/// (RFC 8446 4.6.3). Send it before any record sealed afterwards.
+///
+/// Param:
+/// out - []u8 (at least `KEY_UPDATE_RECORD_LEN` bytes)
+///
+/// Return:
+/// - []const u8 (the wire record, a view into `out`)
+/// - empty when it does not fit, the keys stay
+pub fn keyUpdate(self: *Self, out: []u8) []const u8 {
+    if (out.len < KEY_UPDATE_RECORD_LEN) return out[0..0];
+
+    self.key_update_due.store(false, .release);
+    const rec = self.sealServer(out, &KEY_UPDATE_REPLY, .HANDSHAKE);
+    stepKeys(
+        &self.server_app_secret,
+        &self.server_app_key,
+        &self.server_app_iv,
+        &self.server_app_seq,
+    );
+
+    return rec;
 }
 
 /// Emit an encrypted close_notify alert (level warning, description 0).
@@ -539,6 +633,73 @@ test "tlz connection: Connection, readAppData on a handshake record is unexpecte
         Error.Tlz_ServerConnection_UnexpectedMessage,
         conn.readAppData(rec, &out),
     );
+}
+
+test "tlz connection: Connection, a KeyUpdate moves the client keys" {
+    var server = testConnection(0xAB, 0xCD);
+    var client = testConnection(0xAB, 0xCD);
+    var rec_buf: [256]u8 = undefined;
+    var out: [256]u8 = undefined;
+    const update = [_]u8{ 24, 0, 0, 1, 0 };
+    const rec = record.protect(&rec_buf, &update, .HANDSHAKE, @splat(0xAB), @splat(0xCD), 0);
+
+    try std.testing.expectEqual(@as(usize, 0), (try server.readAppData(rec, &out)).len);
+    try std.testing.expect(!server.keyUpdateDue());
+
+    stepKeys(
+        &client.client_app_secret,
+        &client.client_app_key,
+        &client.client_app_iv,
+        &client.client_app_seq,
+    );
+    const key = client.client_app_key;
+    const iv = client.client_app_iv;
+    const data_rec = record.protect(&rec_buf, "after", .APPLICATION_DATA, key, iv, 0);
+    try std.testing.expectEqualSlices(u8, "after", try server.readAppData(data_rec, &out));
+}
+
+test "tlz connection: Connection, a requested KeyUpdate is answered once" {
+    var server = testConnection(0xAB, 0xCD);
+    var rec_buf: [256]u8 = undefined;
+    var out: [256]u8 = undefined;
+    const update = [_]u8{ 24, 0, 0, 1, 1 };
+    const rec = record.protect(&rec_buf, &update, .HANDSHAKE, @splat(0xAB), @splat(0xCD), 0);
+    _ = try server.readAppData(rec, &out);
+    try std.testing.expect(server.keyUpdateDue());
+
+    const reply = server.keyUpdate(&rec_buf);
+    const opened = try record.deprotect(&out, reply, @splat(0xAB), @splat(0xCD), 0);
+
+    try std.testing.expectEqualSlices(u8, &.{ 24, 0, 0, 1, 0 }, opened.data);
+    try std.testing.expectEqual(KEY_UPDATE_RECORD_LEN, reply.len);
+    try std.testing.expect(!server.keyUpdateDue());
+    try std.testing.expectEqual(@as(u64, 0), server.server_app_seq);
+}
+
+test "tlz connection: Connection, keyUpdate without room keeps the keys" {
+    var server = testConnection(0xAB, 0xCD);
+    var out: [KEY_UPDATE_RECORD_LEN - 1]u8 = undefined;
+
+    try std.testing.expectEqual(@as(usize, 0), server.keyUpdate(&out).len);
+    try std.testing.expectEqual(@as(u8, 0xAB), server.server_app_key[0]);
+}
+
+test "tlz connection: Connection, a malformed KeyUpdate is unexpected" {
+    for ([_][]const u8{
+        &.{ 24, 0, 0, 1, 2 },
+        &.{ 24, 0, 0, 1 },
+        &.{ 24, 0, 0, 1, 0, 24, 0, 0, 1, 0 },
+    }) |message| {
+        var server = testConnection(0xAB, 0xCD);
+        var rec_buf: [256]u8 = undefined;
+        var out: [256]u8 = undefined;
+        const rec = record.protect(&rec_buf, message, .HANDSHAKE, @splat(0xAB), @splat(0xCD), 0);
+
+        try std.testing.expectError(
+            Error.Tlz_ServerConnection_UnexpectedMessage,
+            server.readAppData(rec, &out),
+        );
+    }
 }
 
 test "tlz connection: Connection, readAppData on an alert record is peer closed" {
