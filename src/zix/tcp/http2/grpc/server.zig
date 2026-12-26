@@ -38,7 +38,6 @@ const dispatch_epoll = @import("dispatch/epoll.zig");
 const dispatch_uring = @import("dispatch/uring.zig");
 const log = @import("log.zig");
 const tls_mux = @import("tls_mux.zig");
-const tls_serve = @import("tls_serve.zig");
 const Config = @import("Config.zig");
 const DispatchModel = @import("../../../shared/dispatch.zig").Model;
 const ignoreSigpipe = @import("../../../utils/ignore_sigpipe.zig").ignoreSigpipe;
@@ -109,17 +108,6 @@ fn dispatchUringError(err: dispatch_uring.Error) Error {
     };
 }
 
-fn dispatchTlsServeError(err: tls_serve.Error) Error {
-    return switch (err) {
-        error.ZixHttp2_GrpcTlsServe_ResolveFailed
-            => Error.ZixHttp2_GrpcServer_ResolveFailed,
-        error.ZixHttp2_GrpcTlsServe_ListenFailed
-            => Error.ZixHttp2_GrpcServer_ListenFailed,
-        error.ZixHttp2_GrpcTlsServe_AcceptFailed
-            => Error.ZixHttp2_GrpcServer_AcceptFailed,
-    };
-}
-
 fn dispatchTlsMuxError(err: tls_mux.Error) Error {
     return switch (err) {
         error.ZixHttp2_GrpcTlsMux_ResolveFailed
@@ -141,7 +129,7 @@ fn TlsThread(comptime RouterType: type) type {
         /// gRPC over TLS on tls_port while the cleartext model serves port. A
         /// failure is logged, cleartext keeps serving.
         fn run(config: Config, ctx: *const tlz.Context) void {
-            tls_serve.runTls(RouterType, config, ctx) catch |err| {
+            dispatch_async.runTls(RouterType, config, ctx) catch |err| {
                 log.logSystem(
                     config,
                     .ERROR,
@@ -156,12 +144,12 @@ fn TlsThread(comptime RouterType: type) type {
 /// Serve gRPC over TLS only, on config.port.
 ///
 /// Note:
-/// - .ASYNC runs one task per connection and also serves TLS 1.2.
-/// - .EPOLL and .URING run the multiplexed TLS workers (TLS 1.3).
+/// - .ASYNC runs its fixed workers and park, the same as for cleartext.
+/// - .EPOLL and .URING run the multiplexed TLS workers.
 fn runTlsOnly(comptime RouterType: type, config: Config, ctx: *const tlz.Context) Error!void {
     return switch (config.dispatch_model) {
-        .ASYNC => tls_serve.runTls(RouterType, config, ctx) catch |err| {
-            return dispatchTlsServeError(err);
+        .ASYNC => dispatch_async.runTls(RouterType, config, ctx) catch |err| {
+            return dispatchError(err);
         },
         .EPOLL,
         .URING,
@@ -178,7 +166,7 @@ fn runTlsOnly(comptime RouterType: type, config: Config, ctx: *const tlz.Context
 /// Start the TLS side of the dual listener (config.tls_port).
 ///
 /// Note:
-/// - .ASYNC: one extra accept thread serves gRPC over TLS on tls_port.
+/// - .ASYNC: a second set of config.workers serves gRPC over TLS on tls_port.
 /// - .EPOLL and .URING host the TLS connections in the cleartext workers, so
 ///   their dispatch binds tls_port itself. Nothing starts here.
 fn startTlsSide(comptime RouterType: type, config: Config, ctx: *const tlz.Context) Error!void {
@@ -221,7 +209,7 @@ pub const Error = error {
     ZixHttp2_GrpcServer_ResolveFailed,
     /// E.Q.: error.ZixHttp2_GrpcAsync_ListenFailed
     ZixHttp2_GrpcServer_ListenFailed,
-    /// E.Q.: error.ZixHttp2_GrpcTlsServe_AcceptFailed
+    /// Not returned: a failed accept never ends the server
     ZixHttp2_GrpcServer_AcceptFailed,
     /// E.Q.: error.ZixHttp2_GrpcAsync_SetupFailed
     ZixHttp2_GrpcServer_AsyncSetupFailed,
@@ -261,7 +249,6 @@ pub fn GrpcServer(comptime RouterType: type) type {
         /// - Error.ZixHttp2_GrpcServer_DispatchModel_NotSupported when the
         ///   model cannot run
         /// - Error.ZixHttp2_GrpcServer_ResolveFailed or ListenFailed from any model
-        /// - Error.ZixHttp2_GrpcServer_AcceptFailed from the TLS accept loop
         /// - Error.ZixHttp2_GrpcServer_AsyncSetupFailed when .ASYNC cannot watch
         ///   connections
         /// - Error.ZixHttp2_GrpcServer_EpollSetupFailed or UringSetupFailed
@@ -532,20 +519,6 @@ test "zix http2 grpc: server, dispatchError maps SetupFailed" {
     try std.testing.expectEqual(
         Error.ZixHttp2_GrpcServer_AsyncSetupFailed,
         dispatchError(dispatch_async.Error.ZixHttp2_GrpcAsync_SetupFailed),
-    );
-}
-
-test "zix http2 grpc: server, dispatchTlsServeError maps AcceptFailed" {
-    try std.testing.expectEqual(
-        Error.ZixHttp2_GrpcServer_AcceptFailed,
-        dispatchTlsServeError(tls_serve.Error.ZixHttp2_GrpcTlsServe_AcceptFailed),
-    );
-}
-
-test "zix http2 grpc: server, dispatchTlsServeError maps ListenFailed" {
-    try std.testing.expectEqual(
-        Error.ZixHttp2_GrpcServer_ListenFailed,
-        dispatchTlsServeError(tls_serve.Error.ZixHttp2_GrpcTlsServe_ListenFailed),
     );
 }
 

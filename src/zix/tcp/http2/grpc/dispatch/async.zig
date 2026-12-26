@@ -8,8 +8,8 @@
 //!
 //! ### brief:
 //!
-//! Async model: a fixed group of workers serves readable gRPC h2c connections,
-//! idle ones wait in a ConnPark without a thread.
+//! Async model: a fixed group of workers serves readable gRPC connections, h2c
+//! or TLS, idle ones wait in a ConnPark without a thread.
 //!
 //! ### note:
 //!
@@ -33,6 +33,7 @@
 //!
 
 const std = @import("std");
+const tlz = @import("tlz");
 const cache = @import("../cache.zig");
 const cpu_affinity = @import("../../../../multiplexers/cpu_affinity.zig");
 const log = @import("../log.zig");
@@ -44,6 +45,9 @@ const ConnRegistry = @import("../ConnRegistry.zig");
 const MuxConn = @import("../mux/MuxConn.zig");
 const ResponseCache = @import("../../../../utils/cache/ResponseCache.zig");
 const ServeOpts = @import("../ServeOpts.zig");
+const tls_conn = @import("../../../../multiplexers/tls_conn.zig");
+const tls_mux = @import("../tls_mux.zig");
+const TlsConn = @import("../tls_mux/TlsConn.zig");
 
 // --------------------------------------------------------- //
 // Private:
@@ -53,6 +57,9 @@ const WAKE_INTERVAL_MS: u31 = 250;
 
 /// Pause before the next accept when descriptors or memory ran out.
 const ACCEPT_PAUSE_MS: u32 = 10;
+
+/// One sealed close_notify record.
+const CLOSE_NOTIFY_SIZE: usize = 64;
 
 /// Park token of the listener. A connection uses the address of its entry.
 const LISTENER_TOKEN: usize = 0;
@@ -72,6 +79,8 @@ const Shared = struct {
     config: Config,
     opts: ServeOpts,
     listener: *std.Io.net.Server,
+    /// The identity of a TLS listener, null for cleartext
+    tls: ?*const tlz.Context,
     park: ConnPark,
     registry: ConnRegistry = .{},
     stopping: std.atomic.Value(bool) = .init(false),
@@ -163,6 +172,24 @@ fn closeEntry(shared: *Shared, entry: *ConnEntry) void {
     freeEntry(entry);
 }
 
+/// The state a fresh connection is served with, null when out of memory.
+fn createConn(shared: *Shared, fd: std.posix.fd_t) ?ConnEntry.Conn {
+    const io = shared.config.io;
+
+    if (shared.tls) |ctx| {
+        const conn = TlsConn.create(io, fd, ctx, shared.opts) orelse return null;
+        conn.transport.stage_max = tls_conn.PARKED_STAGE_MAX;
+
+        return .{ .TLS = conn };
+    }
+
+    const conn = MuxConn.init(fd, shared.opts, io) catch |err| switch (err) {
+        error.ZixHttp2_GrpcMuxConn_OutOfMemory => return null,
+    };
+
+    return .{ .CLEARTEXT = conn };
+}
+
 /// Register an accepted connection and park it until its first byte.
 fn admit(shared: *Shared, stream: std.Io.net.Stream) void {
     const io = shared.config.io;
@@ -177,12 +204,10 @@ fn admit(shared: *Shared, stream: std.Io.net.Stream) void {
 
     setNoDelay(fd);
 
-    const conn = MuxConn.init(fd, shared.opts, io) catch |err| switch (err) {
-        error.ZixHttp2_GrpcMuxConn_OutOfMemory => {
-            stream.close(io);
+    const conn = createConn(shared, fd) orelse {
+        stream.close(io);
 
-            return;
-        },
+        return;
     };
 
     const entry = std.heap.smp_allocator.create(ConnEntry) catch |err| switch (err) {
@@ -235,13 +260,62 @@ fn acceptOne(shared: *Shared) void {
     };
 }
 
+/// Say goodbye to a TLS peer, then close. A handshake that never finished is
+/// logged at DEBUG, not WARN, because a scanner on a public port would flood the
+/// log.
+fn endTls(shared: *Shared, entry: *ConnEntry, conn: *TlsConn) void {
+    const transport = &conn.transport;
+
+    if (!transport.tls.established) {
+        log.logSystem(shared.config, .DEBUG, "tls handshake not finished", .{});
+    } else if (!transport.want_out) {
+        // Best effort: the peer may be gone already.
+        var close_buf: [CLOSE_NOTIFY_SIZE]u8 = undefined;
+        _ = transport.sendRaw(transport.tls.closeNotify(&close_buf));
+    }
+
+    closeEntry(shared, entry);
+}
+
+/// Park a served TLS connection: for room to write while an answer is still
+/// staged, for the next request otherwise.
+fn parkTls(shared: *Shared, entry: *ConnEntry, conn: *TlsConn) void {
+    const token = @intFromPtr(entry);
+    const parked = if (conn.transport.want_out)
+        shared.park.rearmWritable(entry.fd, token)
+    else
+        shared.park.rearm(entry.fd, token);
+
+    // Past a successful park another worker may already own the entry.
+    parked catch |err| {
+        log.logSystem(shared.config, .WARN, "connection dropped: {s}", .{@errorName(err)});
+        closeEntry(shared, entry);
+    };
+}
+
 /// The worker for one Router. A group task takes a plain function, so the
 /// comptime Router is bound here instead of passed as an argument.
 fn Worker(comptime RouterType: type) type {
     return struct {
-        /// Serve what a readable connection sent, then park or close it.
-        fn serveOne(shared: *Shared, entry: *ConnEntry) void {
-            switch (process.onReadable(RouterType, entry.conn)) {
+        /// Flush what is staged, then read and serve.
+        ///
+        /// Return:
+        /// - bool (false when the connection must close)
+        fn serveTls(conn: *TlsConn) bool {
+            const transport = &conn.transport;
+
+            if (!transport.flush()) return false;
+            if (transport.want_out) return true;
+            if (transport.wclose) return false;
+
+            if (!tls_mux.onReadable(RouterType, conn)) return false;
+
+            return transport.want_out or !transport.wclose;
+        }
+
+        /// Serve what a readable h2c connection sent, then park or close it.
+        fn serveCleartext(shared: *Shared, entry: *ConnEntry, conn: *MuxConn) void {
+            switch (process.onReadable(RouterType, conn)) {
                 .close => closeEntry(shared, entry),
                 .keep_alive => shared.park.rearm(entry.fd, @intFromPtr(entry)) catch |err| {
                     log.logSystem(
@@ -255,11 +329,26 @@ fn Worker(comptime RouterType: type) type {
             }
         }
 
+        /// Serve a ready connection, then park or close it.
+        fn serveOne(shared: *Shared, entry: *ConnEntry) void {
+            switch (entry.conn) {
+                .CLEARTEXT => |conn| serveCleartext(shared, entry, conn),
+                .TLS => |conn| {
+                    if (!serveTls(conn)) return endTls(shared, entry, conn);
+
+                    parkTls(shared, entry, conn);
+                },
+            }
+        }
+
         fn main(shared: *Shared) void {
-            // Per-worker response cache. It lives on the worker stack, so the
-            // pointer installed for this thread stays valid until it returns.
+            // Per-worker response cache, cleartext only. It lives on the worker
+            // stack, so the pointer installed for this thread stays valid until it
+            // returns.
             var resp_cache: ?ResponseCache = null;
-            cache.installWorker(&resp_cache, std.heap.smp_allocator, shared.opts);
+            if (shared.tls == null) {
+                cache.installWorker(&resp_cache, std.heap.smp_allocator, shared.opts);
+            }
             defer cache.uninstallWorker(&resp_cache);
 
             while (!shared.stopping.load(.acquire)) {
@@ -315,6 +404,66 @@ fn Worker(comptime RouterType: type) type {
     };
 }
 
+/// Bind the address and run the workers on it. ctx makes it a TLS listener.
+fn listenAndServe(
+    comptime RouterType: type,
+    config: Config,
+    ctx: ?*const tlz.Context,
+) Error!void {
+    const io = config.io;
+    const address = std.Io.net.IpAddress.resolve(
+        io,
+        config.ip,
+        config.port,
+    ) catch |err| switch (err) {
+        else => return Error.ZixHttp2_GrpcAsync_ResolveFailed,
+    };
+    var server = address.listen(io, .{
+        .mode = .stream,
+        .reuse_address = true,
+        .kernel_backlog = config.kernel_backlog,
+    }) catch |err| switch (err) {
+        else => return Error.ZixHttp2_GrpcAsync_ListenFailed,
+    };
+    defer server.deinit(io);
+
+    const park = ConnPark.init() catch |err| {
+        log.logSystem(config, .ERROR, "connections cannot be watched ({s})", .{@errorName(err)});
+
+        return Error.ZixHttp2_GrpcAsync_SetupFailed;
+    };
+
+    var shared: Shared = .{
+        .config = config,
+        .opts = config.serveOpts(),
+        .listener = &server,
+        .tls = ctx,
+        .park = park,
+    };
+    defer shared.park.deinit();
+
+    shared.park.watch(server.socket.handle, LISTENER_TOKEN) catch |err| {
+        log.logSystem(
+            config,
+            .ERROR,
+            "the listener cannot be watched ({s})",
+            .{@errorName(err)},
+        );
+
+        return Error.ZixHttp2_GrpcAsync_SetupFailed;
+    };
+
+    log.logSystem(config, .INFO, "listening on {s}:{d} ({s})", .{
+        config.ip,
+        config.port,
+        if (ctx != null) "grpc TLS, async" else "async",
+    });
+
+    Worker(RouterType).runAll(&shared);
+
+    if (shared.failed.load(.acquire)) return Error.ZixHttp2_GrpcAsync_SetupFailed;
+}
+
 // --------------------------------------------------------- //
 // Public:
 
@@ -346,58 +495,32 @@ pub const Error = error {
 /// - Error.ZixHttp2_GrpcAsync_ListenFailed when the address cannot be bound
 /// - Error.ZixHttp2_GrpcAsync_SetupFailed when connections cannot be watched
 pub fn run(comptime RouterType: type, config: Config) Error!void {
-    const io = config.io;
-    const address = std.Io.net.IpAddress.resolve(
-        io,
-        config.ip,
-        config.port,
-    ) catch |err| switch (err) {
-        else => return Error.ZixHttp2_GrpcAsync_ResolveFailed,
-    };
-    var server = address.listen(io, .{
-        .mode = .stream,
-        .reuse_address = true,
-        .kernel_backlog = config.kernel_backlog,
-    }) catch |err| switch (err) {
-        else => return Error.ZixHttp2_GrpcAsync_ListenFailed,
-    };
-    defer server.deinit(io);
+    return listenAndServe(RouterType, config, null);
+}
 
-    const park = ConnPark.init() catch |err| {
-        log.logSystem(config, .ERROR, "connections cannot be watched ({s})", .{@errorName(err)});
-
-        return Error.ZixHttp2_GrpcAsync_SetupFailed;
-    };
-
-    var shared: Shared = .{
-        .config = config,
-        .opts = config.serveOpts(),
-        .listener = &server,
-        .park = park,
-    };
-    defer shared.park.deinit();
-
-    shared.park.watch(server.socket.handle, LISTENER_TOKEN) catch |err| {
-        log.logSystem(
-            config,
-            .ERROR,
-            "the listener cannot be watched ({s})",
-            .{@errorName(err)},
-        );
-
-        return Error.ZixHttp2_GrpcAsync_SetupFailed;
-    };
-
-    log.logSystem(
-        config,
-        .INFO,
-        "listening on {s}:{d} (async)",
-        .{ config.ip, config.port },
-    );
-
-    Worker(RouterType).runAll(&shared);
-
-    if (shared.failed.load(.acquire)) return Error.ZixHttp2_GrpcAsync_SetupFailed;
+/// Listen on config.ip:config.port and serve gRPC over TLS until the io cancels
+/// runTls(). TLS 1.3, or TLS 1.2 as a fallback, ALPN h2 required.
+///
+/// Note:
+/// - A fixed group of config.workers serves readable connections. An idle
+///   connection waits in the park and holds no thread.
+/// - Every open connection is shut down before runTls() returns, also one in the
+///   middle of a call.
+/// - A failed accept is logged and never ends the server. Out of descriptors
+///   or memory, the next accept waits ACCEPT_PAUSE_MS.
+///
+/// Param:
+/// RouterType - type (a Router, carrying route_slice and dispatch)
+/// config - Config (server configuration)
+/// ctx - *const tlz.Context (borrowed, must outlive the server)
+///
+/// Return:
+/// - void when the io cancels runTls() or the listener is shut down
+/// - Error.ZixHttp2_GrpcAsync_ResolveFailed when config.ip does not resolve
+/// - Error.ZixHttp2_GrpcAsync_ListenFailed when the address cannot be bound
+/// - Error.ZixHttp2_GrpcAsync_SetupFailed when connections cannot be watched
+pub fn runTls(comptime RouterType: type, config: Config, ctx: *const tlz.Context) Error!void {
+    return listenAndServe(RouterType, config, ctx);
 }
 
 // --------------------------------------------------------- //
@@ -417,6 +540,12 @@ const HpackDecoder = @import("../../hpack/HpackDecoder.zig");
 const HpackEncoder = @import("../../hpack/HpackEncoder.zig");
 const Request = @import("../Request.zig");
 const Response = @import("../Response.zig");
+
+const CERT_PATH = "examples/certs/ecdsa_p256_cert.pem";
+const KEY_PATH = "examples/certs/ecdsa_p256_key.pem";
+
+/// How long a TLS test client waits for the server, in milliseconds.
+const TLS_WAIT_MS: u32 = 3000;
 
 /// Handler calls seen by okHandler.
 var ok_calls: usize = 0;
@@ -594,14 +723,174 @@ fn testExchange(client: std.Io.net.Stream) !void {
     return error.TestNoAnswer;
 }
 
+/// runTls() bound to TestRouter, for the same reason.
+fn runTestRouterTls(config: Config, ctx: *const tlz.Context) Error!void {
+    return runTls(TestRouter, config, ctx);
+}
+
+fn testContext() !tlz.Context {
+    return tlz.Context.init(std.testing.allocator, std.testing.io, .{
+        .cert_path = CERT_PATH,
+        .key_path = KEY_PATH,
+        .alpn = &.{.H2},
+    });
+}
+
+/// Read one whole TLS record inside TLS_WAIT_MS per read.
+fn testReadRecord(fd: std.posix.fd_t, buf: []u8) ![]const u8 {
+    var got: usize = 0;
+    var total: usize = 5;
+
+    while (got < total) {
+        const ready = try socket_poll.waitReady(fd, socket_poll.READABLE, TLS_WAIT_MS);
+        if (!ready) return error.TestNoAnswer;
+
+        const count = try std.posix.read(fd, buf[got..total]);
+        if (count == 0) return error.TestClosed;
+
+        got += count;
+        if (got == 5) total = 5 + @as(usize, std.mem.readInt(u16, buf[3..5], .big));
+    }
+
+    return buf[0..total];
+}
+
+/// A TLS 1.3 client on a connected stream, handshake done.
+const TlsClient = struct {
+    fd: std.posix.fd_t,
+    finished: tlz.Client.FinishResult,
+
+    fn connect(stream: std.Io.net.Stream) !TlsClient {
+        const fd = stream.socket.handle;
+
+        var hello_buf: [512]u8 = undefined;
+        const started = try tlz.Client.start(.{
+            .client_random = @splat(0x11),
+            .ephemeral_secret = @splat(0x42),
+            .alpn = &.{.H2},
+        }, &hello_buf);
+        var state = started.state;
+
+        var hello: [600]u8 = undefined;
+        hello[0] = @intFromEnum(tlz.ContentType.HANDSHAKE);
+        std.mem.writeInt(u16, hello[1..3], 0x0303, .big);
+        std.mem.writeInt(u16, hello[3..5], @intCast(started.client_hello.len), .big);
+        @memcpy(hello[5..][0..started.client_hello.len], started.client_hello);
+        try writer.writeAllDirectFD(fd, hello[0 .. 5 + started.client_hello.len]);
+
+        var flight: [4096]u8 = undefined;
+        var flight_len: usize = 0;
+        for (0..3) |_| {
+            const rec = try testReadRecord(fd, flight[flight_len..]);
+            flight_len += rec.len;
+        }
+
+        var fin_buf: [256]u8 = undefined;
+        const finished = try tlz.Client.finish(&state, flight[0..flight_len], &fin_buf);
+        try writer.writeAllDirectFD(fd, finished.client_finished);
+
+        return .{
+            .fd = fd,
+            .finished = finished,
+        };
+    }
+
+    /// Send the preface, SETTINGS, and one unary call on stream 1.
+    fn sendCall(self: *TlsClient) !void {
+        var block: [128]u8 = undefined;
+        var encoder = HpackEncoder.init(&block);
+        try encoder.writeHeader(":method", "POST");
+        try encoder.writeHeader(":path", "/svc.Svc/Method");
+        const head = encoder.encoded();
+
+        var plain: [256]u8 = undefined;
+        @memcpy(plain[0..frame.PREFACE.len], frame.PREFACE);
+        var len: usize = frame.PREFACE.len;
+
+        frame.encodeFrameHeader(plain[len..][0..frame.FRAME_HEADER_LEN], .{
+            .length = 0,
+            .frame_type = frame.FRAME_TYPE_SETTINGS,
+            .flags = 0,
+            .stream_id = 0,
+        });
+        len += frame.FRAME_HEADER_LEN;
+
+        frame.encodeFrameHeader(plain[len..][0..frame.FRAME_HEADER_LEN], .{
+            .length = @intCast(head.len),
+            .frame_type = frame.FRAME_TYPE_HEADERS,
+            .flags = frame.FLAG_END_HEADERS,
+            .stream_id = 1,
+        });
+        len += frame.FRAME_HEADER_LEN;
+        @memcpy(plain[len..][0..head.len], head);
+        len += head.len;
+
+        const empty_message = [_]u8{ 0, 0, 0, 0, 0 };
+        frame.encodeFrameHeader(plain[len..][0..frame.FRAME_HEADER_LEN], .{
+            .length = empty_message.len,
+            .frame_type = frame.FRAME_TYPE_DATA,
+            .flags = frame.FLAG_END_STREAM,
+            .stream_id = 1,
+        });
+        len += frame.FRAME_HEADER_LEN;
+        @memcpy(plain[len..][0..empty_message.len], &empty_message);
+        len += empty_message.len;
+
+        var sealed: [512]u8 = undefined;
+        const cipher = self.finished.connection.writeAppData(plain[0..len], &sealed);
+        try writer.writeAllDirectFD(self.fd, cipher);
+    }
+
+    /// Read records until one grpc-status 0 arrived.
+    fn expectStatus(self: *TlsClient) !void {
+        var plain: [8192]u8 = undefined;
+        var plain_len: usize = 0;
+
+        while (statusOkCount(plain[0..plain_len]) == 0) {
+            var record_buf: [4096]u8 = undefined;
+            const rec = try testReadRecord(self.fd, &record_buf);
+            const got = try self.finished.connection.readAppData(rec, plain[plain_len..]);
+
+            plain_len += got.len;
+        }
+    }
+};
+
+/// Handshake, send one unary call on stream 1, and expect one grpc-status 0.
+fn testTlsExchange(stream: std.Io.net.Stream) !void {
+    var client = try TlsClient.connect(stream);
+    try client.sendCall();
+
+    try client.expectStatus();
+}
+
 /// One server on its own io, so a limit or a leak stays inside the test.
 const TestServer = struct {
     threaded: std.Io.Threaded,
     logger: Logger,
     port: u16,
     future: std.Io.Future(Error!void),
+    /// The TLS identity, set by startTls.
+    ctx: ?tlz.Context,
 
     fn start(self: *TestServer) !void {
+        self.ctx = null;
+
+        const config = try self.prepare();
+        self.future = try self.threaded.io().concurrent(runTestRouter, .{config});
+    }
+
+    fn startTls(self: *TestServer) !void {
+        self.ctx = try testContext();
+
+        const config = try self.prepare();
+        self.future = try self.threaded.io().concurrent(runTestRouterTls, .{
+            config,
+            &self.ctx.?,
+        });
+    }
+
+    fn prepare(self: *TestServer) !Config {
         self.threaded = .init(std.testing.allocator, .{
             .async_limit = .limited(2),
         });
@@ -614,13 +903,14 @@ const TestServer = struct {
         config.logger = &self.logger;
         config.workers = TEST_WORKERS;
 
-        self.future = try self.threaded.io().concurrent(runTestRouter, .{config});
+        return config;
     }
 
     fn stop(self: *TestServer) Error!void {
         defer {
             self.threaded.deinit();
             self.logger.deinit();
+            if (self.ctx) |*ctx| ctx.deinit();
         }
 
         return self.future.cancel(self.threaded.io());
@@ -714,6 +1004,7 @@ fn testShared(park: ConnPark) Shared {
         .config = testConfig(),
         .opts = .{},
         .listener = undefined,
+        .tls = null,
         .park = park,
     };
 }
@@ -727,7 +1018,7 @@ fn testEntry(shared: *Shared, fd: std.posix.fd_t) !*ConnEntry {
 
     entry.* = .{
         .fd = fd,
-        .conn = try MuxConn.init(fd, .{}, std.testing.io),
+        .conn = .{ .CLEARTEXT = try MuxConn.init(fd, .{}, std.testing.io) },
     };
 
     try shared.registry.register(entry, std.testing.io);
@@ -949,6 +1240,117 @@ test "zix http2 grpc: async, stop shuts down a connection that stays open" {
     defer client.close(std.testing.io);
 
     try testExchange(client);
+
+    var probe: StopProbe = .{};
+    const thread = try std.Thread.spawn(.{}, StopProbe.run, .{ &probe, &server });
+    const stopped_in_time = try probe.doneWithin(2000);
+
+    // A stop that waits on the client returns once the client leaves.
+    if (!stopped_in_time) {
+        _ = std.posix.system.shutdown(client.socket.handle, std.posix.SHUT.RDWR);
+    }
+    thread.join();
+
+    try std.testing.expect(stopped_in_time);
+    try probe.result;
+}
+
+test "zix http2 grpc: async, runTls frees the task of a served connection" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    var server: TestServer = undefined;
+    try server.startTls();
+
+    const client = try testConnect(server.port);
+    const answer = testTlsExchange(client);
+    client.close(std.testing.io);
+
+    // This test checks memory only. The stop result has its own test.
+    server.stop() catch |err| switch (err) {
+        else => {},
+    };
+
+    try answer;
+}
+
+test "zix http2 grpc: async, busy TLS connections do not hold a new one" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    var server: TestServer = undefined;
+    try server.startTls();
+
+    // More live connections than the two workers.
+    var busy: [4]std.Io.net.Stream = undefined;
+    for (&busy) |*stream| stream.* = try testConnect(server.port);
+    const client = try testConnect(server.port);
+    const answer = testTlsExchange(client);
+
+    // The clients leave first, so a server that waits on them can stop too.
+    for (&busy) |stream| stream.close(std.testing.io);
+    client.close(std.testing.io);
+    const stopped = server.stop();
+
+    try answer;
+    try stopped;
+}
+
+test "zix http2 grpc: async, runTls returns cleanly on cancel" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    var server: TestServer = undefined;
+    try server.startTls();
+
+    const client = try testConnect(server.port);
+    const answer = testTlsExchange(client);
+    client.close(std.testing.io);
+
+    const stopped = server.stop();
+
+    try answer;
+    try stopped;
+}
+
+test "zix http2 grpc: async, runTls keeps accepting after running out of descriptors" {
+    if (!isLinux()) return;
+
+    var server: TestServer = undefined;
+    try server.startTls();
+
+    const first = try testConnect(server.port);
+    const served = testTlsExchange(first);
+    first.close(std.testing.io);
+    try std.testing.io.sleep(.fromMilliseconds(20), .awake);
+
+    var filler: FdFiller = .{};
+    defer filler.release();
+    try filler.fill(std.posix.STDERR_FILENO);
+
+    // This client waits in the kernel backlog: its accept finds no free
+    // descriptor, and the server pauses and tries again.
+    const pending = try testConnect(server.port);
+    try std.testing.io.sleep(.fromMilliseconds(100), .awake);
+    filler.release();
+
+    const pending_served = testTlsExchange(pending);
+    pending.close(std.testing.io);
+
+    const stopped = server.stop();
+
+    try served;
+    try pending_served;
+    try stopped;
+}
+
+test "zix http2 grpc: async, stop shuts down a TLS connection that stays open" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    var server: TestServer = undefined;
+    try server.startTls();
+
+    const client = try testConnect(server.port);
+    defer client.close(std.testing.io);
+
+    try testTlsExchange(client);
 
     var probe: StopProbe = .{};
     const thread = try std.Thread.spawn(.{}, StopProbe.run, .{ &probe, &server });
