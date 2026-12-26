@@ -35,7 +35,7 @@ pub const CipherSuite = enum(u16) {
 ## handshake.zig
 
 - `SERVER_CIPHER_PREFS = {AES_128_GCM_SHA256}` dan `SERVER_GROUP_PREFS = {X25519, SECP256R1}` adalah default bawaan.
-- `parseClientHello(bytes)` mengembalikan `ParseResult`: record `ClientHello` yang sudah di-parse atau sebuah alert. Record itu menyimpan `offers_tls13` (dari supported_versions), ada tidaknya signature_algorithms dan supported_groups, body mentahnya, key share per group, `sni`, dan daftar ALPN mentah.
+- `parseClientHello(bytes)` mengembalikan `ParseResult`: record `ClientHello` yang sudah di-parse atau sebuah alert. Record itu menyimpan `offers_tls13` (dari supported_versions), ada tidaknya signature_algorithms dan supported_groups, body mentahnya, key share per group, `sni`, dan daftar ALPN mentah. `legacy_session_id` yang lebih dari `MAX_SESSION_ID_LEN` (32, RFC 8446 4.1.2) menjadi alert `ILLEGAL_PARAMETER`, sehingga echo di ServerHello dan HelloRetryRequest selalu muat.
 - `negotiate(hello, key_exchange, group_prefs)` mengembalikan `Outcome`: `legacy_version` jika 1.3 tidak ditawarkan (pemanggil turun ke jalur 1.2), alert jika extension wajib tidak ada, `hello_retry_request` jika curve terpilih tidak punya key share, selain itu `server_hello`. Group yang dipilih adalah yang pertama di `group_prefs` yang juga ditawarkan client, jadi `Context.curves` yang dibatasi atau diurutkan ulang tetap dihormati.
 - `serializeServerHello` menulis supported_versions (0x0304) dan key_share. `serializeHelloRetryRequest` menulis HRR dengan random khusus (`HELLO_RETRY_REQUEST_RANDOM`, SHA-256 dari "HelloRetryRequest") dan key_share yang hanya menyebut group untuk dicoba ulang.
 
@@ -47,7 +47,7 @@ pub const CipherSuite = enum(u16) {
 
 - `protect(out, plaintext, inner_type, key, iv, sequence)` membangun satu record AEAD. Nonce-nya `iv XOR sequence` (sequence 8 byte, rata kanan). Additional data-nya header record 5 byte. Inner plaintext-nya `content || inner_type` (RFC 8446 5.2).
 - `protect2(out, head, tail, ...)` adalah bentuk gather: dua slice di-seal sebagai satu record, jadi header kecil dan body besar tidak perlu digabung oleh pemanggil. `protect` adalah `protect2` dengan tail kosong.
-- `deprotect(out, record, key, iv, sequence)` membuka record, membuang zero padding, dan mengembalikan `Opened { inner_type, data }`. `data` menunjuk ke dalam `out`. Error: `Tlz_Record_BadMac`, `Tlz_Record_Overflow`, `Tlz_Record_Decode`.
+- `deprotect(out, record, key, iv, sequence)` membuka record, membuang zero padding, dan mengembalikan `Opened { inner_type, data }`. `data` menunjuk ke dalam `out`. Error: `Tlz_Record_BadMac`, `Tlz_Record_Overflow`, `Tlz_Record_Decode`, dan `Tlz_Record_OutputTooSmall` saat ciphertext lebih panjang dari `out` (diperiksa sebelum ada byte yang ditulis).
 - `MAX_PLAINTEXT = 16384`, `MAX_RECORD_WIRE = 17 KiB`, `sealedLen(n)` adalah ukuran wire dari `n` byte plaintext.
 
 ## crypto/certificate.zig

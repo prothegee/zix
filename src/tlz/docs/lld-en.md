@@ -35,7 +35,7 @@ pub const CipherSuite = enum(u16) {
 ## handshake.zig
 
 - `SERVER_CIPHER_PREFS = {AES_128_GCM_SHA256}` and `SERVER_GROUP_PREFS = {X25519, SECP256R1}` are the built-in defaults.
-- `parseClientHello(bytes)` returns a `ParseResult`: the parsed `ClientHello` record or an alert. The record holds `offers_tls13` (from supported_versions), whether signature_algorithms and supported_groups are present, their raw bodies, the per-group key shares, `sni`, and the raw ALPN list.
+- `parseClientHello(bytes)` returns a `ParseResult`: the parsed `ClientHello` record or an alert. The record holds `offers_tls13` (from supported_versions), whether signature_algorithms and supported_groups are present, their raw bodies, the per-group key shares, `sni`, and the raw ALPN list. A `legacy_session_id` longer than `MAX_SESSION_ID_LEN` (32, RFC 8446 4.1.2) is an `ILLEGAL_PARAMETER` alert, so the echo in the ServerHello and HelloRetryRequest always fits.
 - `negotiate(hello, key_exchange, group_prefs)` returns an `Outcome`: `legacy_version` when 1.3 is not offered (the caller drops to the 1.2 track), an alert when a required extension is missing, `hello_retry_request` when the chosen curve has no key share, else `server_hello`. The group is the first of `group_prefs` the client also offered, so a restricted or reordered `Context.curves` is honored.
 - `serializeServerHello` writes supported_versions (0x0304) and key_share. `serializeHelloRetryRequest` writes the HRR with the special random (`HELLO_RETRY_REQUEST_RANDOM`, SHA-256 of "HelloRetryRequest") and a key_share naming only the group to retry with.
 
@@ -47,7 +47,7 @@ pub const CipherSuite = enum(u16) {
 
 - `protect(out, plaintext, inner_type, key, iv, sequence)` builds one AEAD record. The nonce is `iv XOR sequence` (8 byte sequence, right aligned). The additional data is the 5 byte record header. The inner plaintext is `content || inner_type` (RFC 8446 5.2).
 - `protect2(out, head, tail, ...)` is the gather form: two slices sealed as one record, so a small header and a large body need no join by the caller. `protect` is `protect2` with an empty tail.
-- `deprotect(out, record, key, iv, sequence)` opens a record, strips the zero padding, and returns `Opened { inner_type, data }`. `data` points into `out`. Errors: `Tlz_Record_BadMac`, `Tlz_Record_Overflow`, `Tlz_Record_Decode`.
+- `deprotect(out, record, key, iv, sequence)` opens a record, strips the zero padding, and returns `Opened { inner_type, data }`. `data` points into `out`. Errors: `Tlz_Record_BadMac`, `Tlz_Record_Overflow`, `Tlz_Record_Decode`, and `Tlz_Record_OutputTooSmall` when the ciphertext is longer than `out` (checked before any byte is written).
 - `MAX_PLAINTEXT = 16384`, `MAX_RECORD_WIRE = 17 KiB`, `sealedLen(n)` is the wire size of `n` plaintext bytes.
 
 ## crypto/certificate.zig
