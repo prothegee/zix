@@ -167,6 +167,8 @@ __**Update:**__
     - `.EPOLL` dan `.URING` memasang `send_date_header`, `max_response_headers`,
       `handler_timeout_ms`, `max_request_body`, dan `large_body_recv_buf` per worker.
       Buffer per koneksi mengikuti `max_recv_buf` (sebelumnya tetap 16 KiB).
+    - `compress` tidak berpengaruh di `.EPOLL` dan `.URING` pada server yang hanya memakai
+      `tls`. `res.sendNegotiated` sekarang mengompres di sana.
     - `public_dir` sudah diterima tetapi belum aktif.
     - `response_cache` aktif di `.ASYNC`, `.EPOLL`, dan `.URING`:
         - `.EPOLL` dan `.URING` membuat satu cache per worker dan membebaskannya
@@ -628,6 +630,13 @@ __**Fix:**__
       menahan kreditnya.
     - Rantai sertifikat dikirim. Handshake flight dipecah ke beberapa packet, dan yang belum
       diizinkan budget 3x milik alamat yang belum tervalidasi menunggu client.
+    - Satu packet ServerHello atau Handshake yang hilang menggagalkan koneksi, tidak ada yang
+      mengirimnya ulang. Keduanya sekarang disimpan sampai client memilikinya, dan dikirim
+      ulang setelah loss, Probe Timeout, atau ClientHello yang diulang.
+    - ClientHello yang terpecah ke dua datagram bisa terlupakan di antaranya, karena koneksi
+      baru dianggap idle. Client lalu menunggu satu detik sampai ia sendiri mengulang.
+    - Setiap packet di sebuah datagram dibaca. Sebelumnya hanya yang pertama, dan packet yang
+      digabung client (RFC 9000 12.2) gagal didekripsi.
     - `flight.buildHandshakeFlight` menulis melewati buffer 2048 byte-nya untuk DER
       sertifikat melewati 2035 byte. Flight yang melewati buffer sekarang mengembalikan null sebelum ada
       tulisan.
@@ -706,6 +715,14 @@ __**Fix:**__
       paling banyak 8 KiB DER. Member error baru: `Tlz_Context_CertificateChainTooLarge`.
     - KeyUpdate dari klien menutup koneksi dengan `unexpected_message`. Sekarang diterima, dan
       dijawab sebelum record berikutnya saat klien memintanya (RFC 8446 4.6.3).
+
+- `tlz.Client` (TLS 1.3) gagal ke server OpenSSL dengan `Tlz_Client_Truncated`:
+    - `finish` menerima flight dengan jumlah record berapa pun, dengan atau tanpa
+      ChangeCipherSpec. Sebelumnya harus tepat tiga. `Tlz_Client_Truncated` sekarang berarti
+      baca satu record lagi lalu panggil ulang, message cacat adalah `Tlz_Client_Decode`.
+    - `readAppData` membaca session ticket sebagai slice kosong, sebelumnya gagal dengan
+      `Tlz_ClientConnection_Decode`.
+    - Flight server boleh 10 KiB (sebelumnya 4 KiB).
 
 - Logon `zix.Fix`: SenderCompID yang lebih dari 64 byte ditulis melewati buffer sesi.
   Logon itu sekarang ditolak dan koneksi ditutup.
