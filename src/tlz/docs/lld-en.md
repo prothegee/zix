@@ -152,6 +152,10 @@ Constant-time Montgomery arithmetic for the CRT sign: multiply, a dedicated squa
 
 `start(opts, out)` builds the ClientHello from `client_random`, `ephemeral_secret`, and the ALPN offer, and returns the bytes plus a `State`. `finish(state, server_flight, out)` reads the server flight, verifies the CertificateVerify against the server certificate, checks the server Finished, and returns `FinishResult { connection, client_finished, alpn, ... }`. `verifyServerCert` on the result runs the chain and hostname checks. `ClientConnection` mirrors the server `Connection` (`writeAppData`, `readAppData`, `closeNotify`).
 
+The flight may span any number of records, with or without a ChangeCipherSpec (RFC 8446 5.1, D.4): tlz sends three, OpenSSL one per message. `finish` decrypts until the server Finished. A flight that does not reach it is `Tlz_Client_Truncated` with `state` untouched, so the caller reads one more record and calls again. A malformed message inside a whole record is `Tlz_Client_Decode`. The decrypted flight is at most 10 KiB.
+
+`readAppData` returns an empty slice for NewSessionTicket messages, which OpenSSL sends right after the handshake. This client never resumes.
+
 ## tls12/
 
 The 1.2 track mirrors the 1.3 layers:
