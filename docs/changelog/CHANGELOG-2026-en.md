@@ -162,6 +162,8 @@ __**Update:**__
     - `.EPOLL` and `.URING` install `send_date_header`, `max_response_headers`,
       `handler_timeout_ms`, `max_request_body`, and `large_body_recv_buf` per worker.
       The per-connection buffer follows `max_recv_buf` (was a fixed 16 KiB).
+    - `compress` had no effect under `.EPOLL` and `.URING` on a server with `tls` only.
+      `res.sendNegotiated` compresses there now.
     - `public_dir` is accepted but not active yet.
     - `response_cache` is active on `.ASYNC`, `.EPOLL`, and `.URING`:
         - `.EPOLL` and `.URING` build one cache per worker and free it when the
@@ -608,6 +610,13 @@ __**Fix:**__
       answered keeps its credit.
     - A certificate chain is sent. The Handshake flight is split over several packets, and what
       the 3x budget of an unvalidated address does not allow waits for the client.
+    - One lost ServerHello or Handshake packet failed the connection, nothing sent it again.
+      Both are kept until the client has them, and go out again after a loss, a Probe
+      Timeout, or a repeated ClientHello.
+    - A ClientHello split over two datagrams could be forgotten between them, because a new
+      connection counted as idle. The client then waited a second for its own retry.
+    - Every packet of a datagram is read. Only the first one was, and packets a client put
+      together (RFC 9000 12.2) failed to decrypt.
     - `flight.buildHandshakeFlight` wrote past its 2048-byte buffer for a certificate DER past
       2035 bytes. A flight past its buffer now returns null before any write.
     - `demux.Table` looped forever when every index bucket was live (a second `addAlias` on a full
@@ -683,6 +692,14 @@ __**Fix:**__
       total. New error member: `Tlz_Context_CertificateChainTooLarge`.
     - A client KeyUpdate closed the connection with `unexpected_message`. It is accepted now,
       and answered before the next record when the client asks for it (RFC 8446 4.6.3).
+
+- `tlz.Client` (TLS 1.3) failed against an OpenSSL server with `Tlz_Client_Truncated`:
+    - `finish` takes a flight of any number of records, with or without a ChangeCipherSpec.
+      It needed exactly three. `Tlz_Client_Truncated` now means read one more record and call
+      again, a malformed message is `Tlz_Client_Decode`.
+    - `readAppData` reads session tickets as an empty slice, they failed with
+      `Tlz_ClientConnection_Decode`.
+    - The server flight may be 10 KiB (was 4 KiB).
 
 - `zix.Fix` Logon: a SenderCompID longer than 64 bytes was written past the session
   buffer. The Logon is now refused and the connection closes.
