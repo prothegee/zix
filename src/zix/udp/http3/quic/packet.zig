@@ -31,12 +31,43 @@
 //!
 
 const std = @import("std");
+const varint = @import("varint.zig");
 
 // --------------------------------------------------------- //
 // Private:
 
 /// The largest connection ID a version-1 packet may carry (RFC 9000 17.2).
 const MAX_CID_LEN: usize = 20;
+
+/// Read one variable-length field and advance the cursor.
+fn readField(data: []const u8, pos: *usize) Error!u64 {
+    const field = varint.read(data[pos.*..]) catch |err| switch (err) {
+        error.ZixHttp3_Varint_Truncated => return Error.ZixHttp3_Packet_Truncated,
+    };
+    pos.* += field.len;
+
+    return field.value;
+}
+
+/// Where a long header packet ends: behind the Token of an Initial and the bytes
+/// its Length field counts (RFC 9000 17.2).
+fn longPacketEnd(data: []const u8) Error!usize {
+    const header = try parseLongHeader(data);
+    // Version Negotiation, Retry, and an unknown version carry no Length.
+    if (header.version != 1 or header.packet_type == 3) return data.len;
+
+    var pos = data.len - header.rest.len;
+    if (header.packet_type == 0) {
+        const token_len = try readField(data, &pos);
+        if (token_len > data.len - pos) return Error.ZixHttp3_Packet_Truncated;
+        pos += @intCast(token_len);
+    }
+
+    const length = try readField(data, &pos);
+    if (length > data.len - pos) return Error.ZixHttp3_Packet_Truncated;
+
+    return pos + @as(usize, @intCast(length));
+}
 
 // --------------------------------------------------------- //
 // Public:
@@ -160,6 +191,26 @@ pub fn parseLongHeader(data: []const u8) Error!LongHeader {
         .dcid = dcid,
         .scid = scid,
         .rest = data[pos..],
+    };
+}
+
+/// The length of the first packet in a datagram. A sender may put several in one
+/// (RFC 9000 12.2).
+///
+/// Note:
+/// - A short header packet, and one that does not parse, takes the whole rest.
+///
+/// Param:
+/// data - []const u8 (the datagram, or what is left of it)
+///
+/// Return:
+/// - usize (at least 1 when `data` is not empty)
+pub fn firstPacketLen(data: []const u8) usize {
+    if (data.len == 0 or data[0] & 0x80 == 0) return data.len;
+
+    return longPacketEnd(data) catch |err| switch (err) {
+        // The packet is opened as it is, and refused there.
+        else => data.len,
     };
 }
 
@@ -313,5 +364,39 @@ test "zix http3 quic: packet, parseShortHeader shorter than the DCID is Truncate
         Error.ZixHttp3_Packet_Truncated,
         parseShortHeader(&testHex("43cafe"), 8),
     );
+}
+
+test "zix http3 quic: packet, firstPacketLen splits an Initial from the packet behind it" {
+    const datagram = testHex("c000000001" ++ "01aa01bb" ++ "00" ++ "02aabb" ++ "40ff");
+    const token = "0177";
+    const with_token = testHex("c000000001" ++ "01aa01bb" ++ token ++ "02aabb" ++ "40ff");
+
+    try std.testing.expectEqual(datagram.len - 2, firstPacketLen(&datagram));
+    try std.testing.expectEqual(with_token.len - 2, firstPacketLen(&with_token));
+}
+
+test "zix http3 quic: packet, firstPacketLen of a Handshake packet has no Token" {
+    const datagram = testHex("e000000001" ++ "01aa01bb" ++ "02aabb" ++ "40ff");
+
+    try std.testing.expectEqual(datagram.len - 2, firstPacketLen(&datagram));
+}
+
+test "zix http3 quic: packet, firstPacketLen of a short header is the rest" {
+    try std.testing.expectEqual(@as(usize, 4), firstPacketLen(&testHex("40aabbcc")));
+    try std.testing.expectEqual(@as(usize, 0), firstPacketLen(""));
+}
+
+test "zix http3 quic: packet, firstPacketLen with a Length past the end is the rest" {
+    const datagram = testHex("e000000001" ++ "01aa01bb" ++ "20aabb");
+
+    try std.testing.expectEqual(datagram.len, firstPacketLen(&datagram));
+}
+
+test "zix http3 quic: packet, firstPacketLen without a Length is the rest" {
+    const retry = testHex("f000000001" ++ "01aa01bb" ++ "00aabb");
+    const negotiation = testHex("c000000000" ++ "01aa01bb" ++ "00aabb");
+
+    try std.testing.expectEqual(retry.len, firstPacketLen(&retry));
+    try std.testing.expectEqual(negotiation.len, firstPacketLen(&negotiation));
 }
 
