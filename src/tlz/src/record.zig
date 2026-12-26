@@ -56,6 +56,7 @@ pub const Error = error{
     Tlz_Record_Overflow,
     Tlz_Record_BadMac,
     Tlz_Record_Decode,
+    Tlz_Record_OutputTooSmall,
 };
 
 pub const KEY_LENGTH = 16;
@@ -214,6 +215,7 @@ pub fn protect(
 /// - Error.Tlz_Record_Overflow when the ciphertext exceeds `MAX_CIPHERTEXT`
 /// - Error.Tlz_Record_BadMac when the AEAD tag does not verify
 /// - Error.Tlz_Record_Decode when the record is truncated or all zero
+/// - Error.Tlz_Record_OutputTooSmall when the ciphertext is longer than `out`
 pub fn deprotect(
     out: []u8,
     record: []const u8,
@@ -228,6 +230,9 @@ pub fn deprotect(
     if (body.len > MAX_CIPHERTEXT) return Error.Tlz_Record_Overflow;
 
     const ciphertext = body[0 .. body.len - TAG_LENGTH];
+    // The record length is read off the wire, so it is checked against `out`
+    if (ciphertext.len > out.len) return Error.Tlz_Record_OutputTooSmall;
+
     var tag: [TAG_LENGTH]u8 = undefined;
     @memcpy(&tag, body[body.len - TAG_LENGTH ..]);
 
@@ -549,5 +554,35 @@ test "tlz: deprotect, zero padding is stripped" {
 
     try std.testing.expectEqual(ContentType.HANDSHAKE, opened.inner_type);
     try std.testing.expectEqualSlices(u8, "ok", opened.data);
+}
+
+test "tlz: deprotect, ciphertext past the out buffer is OutputTooSmall" {
+    const key = try testKey();
+    const iv = try testIv();
+    var record_buf: [256]u8 = undefined;
+    var plain_buf: [16]u8 = undefined;
+    const plaintext: [100]u8 = @splat('x');
+
+    const rec = protect(&record_buf, &plaintext, .HANDSHAKE, key, iv, 0);
+
+    try std.testing.expectError(
+        Error.Tlz_Record_OutputTooSmall,
+        deprotect(&plain_buf, rec, key, iv, 0),
+    );
+}
+
+test "tlz: deprotect, ciphertext that fills the out buffer opens" {
+    const key = try testKey();
+    const iv = try testIv();
+    var record_buf: [64]u8 = undefined;
+    // 15 plaintext bytes plus the inner type make a 16-byte ciphertext
+    var plain_buf: [16]u8 = undefined;
+    const plaintext: [15]u8 = @splat('x');
+
+    const rec = protect(&record_buf, &plaintext, .HANDSHAKE, key, iv, 0);
+    const opened = try deprotect(&plain_buf, rec, key, iv, 0);
+
+    try std.testing.expectEqual(ContentType.HANDSHAKE, opened.inner_type);
+    try std.testing.expectEqualSlices(u8, &plaintext, opened.data);
 }
 

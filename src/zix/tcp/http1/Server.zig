@@ -212,6 +212,7 @@ fn dispatchTlsServeError(err: tls_serve.Error) Error {
         error.ZixHttp1_TlsServe_UnexpectedHandshakeMessage,
         error.ZixHttp1_TlsServe_Decode,
         error.ZixHttp1_TlsServe_RecordOverflow,
+        error.ZixHttp1_TlsServe_OutputTooSmall,
         error.ZixHttp1_TlsServe_BadRecordMac,
         error.ZixHttp1_TlsServe_Truncated,
         error.ZixHttp1_TlsServe_ClientFinishedMismatch,
@@ -642,6 +643,13 @@ test "zix http1: Server, maps TLS mux setup failures" {
     try std.testing.expectEqual(
         Error.ZixHttp1_Server_TlsSetupFailed,
         dispatchTlsMuxError(error.ZixHttp1_TlsMux_SpawnFailed),
+    );
+}
+
+test "zix http1: Server, maps a TLS OutputTooSmall to TlsSetupFailed" {
+    try std.testing.expectEqual(
+        Error.ZixHttp1_Server_TlsSetupFailed,
+        dispatchTlsServeError(error.ZixHttp1_TlsServe_OutputTooSmall),
     );
 }
 

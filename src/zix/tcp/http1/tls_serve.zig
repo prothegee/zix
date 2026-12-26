@@ -182,6 +182,7 @@ fn innerError(err: Inner) Error {
         => Error.ZixHttp1_TlsServe_UnexpectedHandshakeMessage,
         error.ZixHttp1_TlsServe_Decode => Error.ZixHttp1_TlsServe_Decode,
         error.ZixHttp1_TlsServe_RecordOverflow => Error.ZixHttp1_TlsServe_RecordOverflow,
+        error.ZixHttp1_TlsServe_OutputTooSmall => Error.ZixHttp1_TlsServe_OutputTooSmall,
         error.ZixHttp1_TlsServe_BadRecordMac => Error.ZixHttp1_TlsServe_BadRecordMac,
         error.ZixHttp1_TlsServe_Truncated => Error.ZixHttp1_TlsServe_Truncated,
         error.ZixHttp1_TlsServe_ClientFinishedMismatch,
@@ -230,6 +231,7 @@ fn innerError(err: Inner) Error {
         => Error.ZixHttp1_TlsServe_UnexpectedHandshakeMessage,
         error.Tlz_ServerConnection_Decode => Error.ZixHttp1_TlsServe_Decode,
         error.Tlz_ServerConnection_RecordOverflow => Error.ZixHttp1_TlsServe_RecordOverflow,
+        error.Tlz_ServerConnection_OutputTooSmall => Error.ZixHttp1_TlsServe_OutputTooSmall,
         error.Tlz_ServerConnection_BadRecordMac => Error.ZixHttp1_TlsServe_BadRecordMac,
         error.Tlz_ServerConnection_Truncated => Error.ZixHttp1_TlsServe_Truncated,
         error.Tlz_ServerConnection_ClientFinishedMismatch,
@@ -933,6 +935,7 @@ pub const Error = error {
     ZixHttp1_TlsServe_UnexpectedHandshakeMessage,
     ZixHttp1_TlsServe_Decode,
     ZixHttp1_TlsServe_RecordOverflow,
+    ZixHttp1_TlsServe_OutputTooSmall,
     ZixHttp1_TlsServe_BadRecordMac,
     ZixHttp1_TlsServe_Truncated,
     ZixHttp1_TlsServe_ClientFinishedMismatch,
@@ -1669,5 +1672,12 @@ test "zix http1: tls_serve, runHandlerToBuffer reports a spill that cannot reach
     );
     try std.testing.expect(stream_sink.failed);
     try std.testing.expect(!stream_sink.wrote);
+}
+
+test "zix http1: tls_serve, innerError keeps OutputTooSmall" {
+    try std.testing.expectEqual(
+        Error.ZixHttp1_TlsServe_OutputTooSmall,
+        innerError(error.Tlz_ServerConnection_OutputTooSmall),
+    );
 }
 

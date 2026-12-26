@@ -60,6 +60,7 @@ fn recordError(err: record.Error) Error {
         error.Tlz_Record_Overflow => Error.Tlz_ClientConnection_RecordOverflow,
         error.Tlz_Record_BadMac => Error.Tlz_ClientConnection_BadRecordMac,
         error.Tlz_Record_Decode => Error.Tlz_ClientConnection_Decode,
+        error.Tlz_Record_OutputTooSmall => Error.Tlz_ClientConnection_OutputTooSmall,
     };
 }
 
@@ -70,6 +71,7 @@ pub const Error = error{
     Tlz_ClientConnection_RecordOverflow,
     Tlz_ClientConnection_BadRecordMac,
     Tlz_ClientConnection_Decode,
+    Tlz_ClientConnection_OutputTooSmall,
 };
 
 /// Encrypt application data into one record under the client application key.
@@ -209,5 +211,12 @@ test "tlz client: ClientConnection, closeNotify is a close_notify alert" {
     const opened = try record.deprotect(&plain, rec, @splat(0x24), @splat(0x68), 0);
 
     try std.testing.expectEqualSlices(u8, &[_]u8{ 1, 0 }, opened.data);
+}
+
+test "tlz client: ClientConnection, recordError keeps OutputTooSmall" {
+    try std.testing.expectEqual(
+        Error.Tlz_ClientConnection_OutputTooSmall,
+        recordError(error.Tlz_Record_OutputTooSmall),
+    );
 }
 

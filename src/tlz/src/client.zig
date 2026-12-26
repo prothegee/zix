@@ -82,6 +82,7 @@ fn innerError(err: Inner) Error {
         error.Tlz_Record_Overflow => Error.Tlz_Client_RecordOverflow,
         error.Tlz_Record_BadMac => Error.Tlz_Client_BadRecordMac,
         error.Tlz_Record_Decode => Error.Tlz_Client_Decode,
+        error.Tlz_Record_OutputTooSmall => Error.Tlz_Client_OutputTooSmall,
         error.Tlz_Client_UnexpectedRecord,
         error.Tlz_Client_NotServerHello,
         error.Tlz_Client_NoServerKeyShare,
@@ -95,6 +96,7 @@ fn innerError(err: Inner) Error {
         error.Tlz_Client_RecordOverflow,
         error.Tlz_Client_BadRecordMac,
         error.Tlz_Client_Decode,
+        error.Tlz_Client_OutputTooSmall,
         error.Tlz_Client_ContextCreateFailed,
         error.Tlz_Client_PathTooLong,
         error.Tlz_Client_CaLoadFailed,
@@ -564,6 +566,7 @@ pub const Error = error{
     Tlz_Client_RecordOverflow,
     Tlz_Client_BadRecordMac,
     Tlz_Client_Decode,
+    Tlz_Client_OutputTooSmall,
     Tlz_Client_ContextCreateFailed,
     Tlz_Client_PathTooLong,
     Tlz_Client_CaLoadFailed,
@@ -1130,5 +1133,12 @@ test "tlz: client, connectWith OPENSSL with an empty host is missing" {
     } else {
         return error.SkipZigTest;
     }
+}
+
+test "tlz: client, innerError keeps OutputTooSmall" {
+    try std.testing.expectEqual(
+        Error.Tlz_Client_OutputTooSmall,
+        innerError(error.Tlz_Record_OutputTooSmall),
+    );
 }
 

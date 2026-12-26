@@ -124,6 +124,7 @@ fn innerError(err: Inner) Error {
         => Error.ZixTls_H2Terminator_UnexpectedHandshakeMessage,
         error.ZixTls_H2Terminator_Decode => Error.ZixTls_H2Terminator_Decode,
         error.ZixTls_H2Terminator_RecordOverflow => Error.ZixTls_H2Terminator_RecordOverflow,
+        error.ZixTls_H2Terminator_OutputTooSmall => Error.ZixTls_H2Terminator_OutputTooSmall,
         error.ZixTls_H2Terminator_BadRecordMac => Error.ZixTls_H2Terminator_BadRecordMac,
         error.ZixTls_H2Terminator_Truncated => Error.ZixTls_H2Terminator_Truncated,
         error.ZixTls_H2Terminator_ClientFinishedMismatch,
@@ -175,6 +176,7 @@ fn innerError(err: Inner) Error {
         => Error.ZixTls_H2Terminator_UnexpectedHandshakeMessage,
         error.Tlz_ServerConnection_Decode => Error.ZixTls_H2Terminator_Decode,
         error.Tlz_ServerConnection_RecordOverflow => Error.ZixTls_H2Terminator_RecordOverflow,
+        error.Tlz_ServerConnection_OutputTooSmall => Error.ZixTls_H2Terminator_OutputTooSmall,
         error.Tlz_ServerConnection_BadRecordMac => Error.ZixTls_H2Terminator_BadRecordMac,
         error.Tlz_ServerConnection_Truncated => Error.ZixTls_H2Terminator_Truncated,
         error.Tlz_ServerConnection_ClientFinishedMismatch,
@@ -470,6 +472,7 @@ pub const Error = error {
     ZixTls_H2Terminator_UnexpectedHandshakeMessage,
     ZixTls_H2Terminator_Decode,
     ZixTls_H2Terminator_RecordOverflow,
+    ZixTls_H2Terminator_OutputTooSmall,
     ZixTls_H2Terminator_BadRecordMac,
     ZixTls_H2Terminator_Truncated,
     ZixTls_H2Terminator_ClientFinishedMismatch,
@@ -859,6 +862,13 @@ test "zix tls: h2_terminator, innerError keeps the condition name" {
     try std.testing.expectEqual(
         Error.ZixTls_H2Terminator_BadRecord,
         innerError(error.Tlz_Tls12ServerConnection_BadRecord),
+    );
+}
+
+test "zix tls: h2_terminator, innerError keeps OutputTooSmall" {
+    try std.testing.expectEqual(
+        Error.ZixTls_H2Terminator_OutputTooSmall,
+        innerError(error.Tlz_ServerConnection_OutputTooSmall),
     );
 }
 

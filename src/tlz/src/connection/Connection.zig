@@ -103,6 +103,7 @@ fn innerError(err: Inner) Error {
         error.Tlz_Record_Overflow => error.Tlz_ServerConnection_RecordOverflow,
         error.Tlz_Record_BadMac => error.Tlz_ServerConnection_BadRecordMac,
         error.Tlz_Record_Decode => error.Tlz_ServerConnection_Decode,
+        error.Tlz_Record_OutputTooSmall => error.Tlz_ServerConnection_OutputTooSmall,
         error.Tlz_Certificate_Truncated => error.Tlz_ServerConnection_Truncated,
         error.Tlz_Certificate_UnsupportedSignatureScheme => {
             return error.Tlz_ServerConnection_UnsupportedSignatureScheme;
@@ -128,6 +129,7 @@ fn innerError(err: Inner) Error {
         error.Tlz_ServerConnection_UnsupportedPeerKey,
         error.Tlz_ServerConnection_CertificateMalformed,
         error.Tlz_ServerConnection_CertificateHasUnrecognizedObjectId,
+        error.Tlz_ServerConnection_OutputTooSmall,
         => |own| own,
     };
 }
@@ -326,6 +328,7 @@ pub const Error = error{
     Tlz_ServerConnection_UnsupportedPeerKey,
     Tlz_ServerConnection_CertificateMalformed,
     Tlz_ServerConnection_CertificateHasUnrecognizedObjectId,
+    Tlz_ServerConnection_OutputTooSmall,
 };
 
 /// Encrypt application data into one record under the server application key.
@@ -684,6 +687,44 @@ test "tlz connection: Connection, verifyClientAuthFlight with an empty list is m
 
     try std.testing.expectError(
         Error.Tlz_ServerConnection_ClientCertificateMissing,
+        conn.verifyClientAuthFlight(rec, &der_buf),
+    );
+}
+
+test "tlz connection: Connection, oversized client Finished is OutputTooSmall" {
+    var conn = testConnection(0x31, 0x32);
+    const body: [16000]u8 = @splat(0x14);
+    var rec_buf: [16000 + record.RECORD_OVERHEAD]u8 = undefined;
+    const rec = record.protect(&rec_buf, &body, .HANDSHAKE, @splat(0x31), @splat(0x32), 0);
+
+    try std.testing.expectError(
+        Error.Tlz_ServerConnection_OutputTooSmall,
+        conn.verifyClientFinished(rec),
+    );
+}
+
+test "tlz connection: Connection, oversized client Certificate is OutputTooSmall" {
+    var conn = testConnection(0x31, 0x32);
+    const body: [CLIENT_CERT_RECORD_BUF + 1]u8 = @splat(0x0b);
+    var rec_buf: [CLIENT_CERT_RECORD_BUF + 1 + record.RECORD_OVERHEAD]u8 = undefined;
+    var der_buf: [64]u8 = undefined;
+    const rec = record.protect(&rec_buf, &body, .HANDSHAKE, @splat(0x31), @splat(0x32), 0);
+
+    try std.testing.expectError(
+        Error.Tlz_ServerConnection_OutputTooSmall,
+        conn.verifyClientCertFlight(rec, rec, &der_buf),
+    );
+}
+
+test "tlz connection: Connection, oversized client auth flight is OutputTooSmall" {
+    var conn = testConnection(0x31, 0x32);
+    const body: [CLIENT_AUTH_FLIGHT_BUF + 1]u8 = @splat(0x0b);
+    var rec_buf: [CLIENT_AUTH_FLIGHT_BUF + 1 + record.RECORD_OVERHEAD]u8 = undefined;
+    var der_buf: [64]u8 = undefined;
+    const rec = record.protect(&rec_buf, &body, .HANDSHAKE, @splat(0x31), @splat(0x32), 0);
+
+    try std.testing.expectError(
+        Error.Tlz_ServerConnection_OutputTooSmall,
         conn.verifyClientAuthFlight(rec, &der_buf),
     );
 }
