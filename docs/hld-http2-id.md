@@ -191,7 +191,7 @@ port:           u16,           // harus non-zero
 dispatch_model: DispatchModel, // wajib, tidak ada default
 kernel_backlog: u31   = 1024,
 workers:        usize = 0,     // 0 = cpu_count worker, semua model
-worker_stack_size_bytes: usize = 512 * 1024,
+worker_stack_size_bytes: usize = 1 * 1024 * 1024,
 busy_poll_us:   u32   = 0,     // window spin SO_BUSY_POLL (.EPOLL/.URING), 0 = tidak diset
 reuseport_cbpf: bool  = false, // arahkan koneksi ke listener di CPU-nya (.EPOLL/.URING), opt-in
 max_streams:    u32   = 128,   // SETTINGS_MAX_CONCURRENT_STREAMS yang diiklankan

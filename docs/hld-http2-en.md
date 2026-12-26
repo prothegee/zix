@@ -191,7 +191,7 @@ port:           u16,           // must be non-zero
 dispatch_model: DispatchModel, // required, no default
 kernel_backlog: u31   = 1024,
 workers:        usize = 0,     // 0 = cpu_count workers, every model
-worker_stack_size_bytes: usize = 512 * 1024,
+worker_stack_size_bytes: usize = 1 * 1024 * 1024,
 busy_poll_us:   u32   = 0,     // SO_BUSY_POLL spin window (.EPOLL/.URING), 0 = unset
 reuseport_cbpf: bool  = false, // steer a connection to the listener on its CPU (.EPOLL/.URING), opt-in
 max_streams:    u32   = 128,   // advertised SETTINGS_MAX_CONCURRENT_STREAMS
