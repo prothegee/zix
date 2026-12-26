@@ -278,6 +278,22 @@ __**Update:**__
       to `.EPOLL`).
     - `.EPOLL` and `.URING` bind every worker listener before any worker starts, so a bind
       failure returns from `run()`.
+    - `.ASYNC` serves on a fixed group of `workers` threads (0 = cpu_count, was ignored)
+      through the same connection state as `.EPOLL`, and parks idle connections in `epoll`
+      or `kqueue`, where they hold no thread:
+        - Fixed: memory leaked on every accepted connection, and a connection could keep new
+          ones waiting once every pool thread was taken.
+        - Fixed: any accept error ended the server. It is logged at WARN now, and the next
+          accept waits 10 ms when descriptors or memory ran out.
+        - Fixed: canceling `run()` reported a failure and left open connections running. It
+          shuts them down now and returns without an error.
+        - Breaking: the io `async_limit` no longer caps it. Use `workers`.
+        - Breaking: a gRPC server-streaming call runs on its worker (was its own task), as on
+          `.EPOLL` and `.URING`. It holds that worker and the other calls of its connection
+          until it ends, so set `workers` above the streams expected open at once, and
+          `handler_timeout_ms` to bound a stream.
+        - `ZixHttp2_Server_AsyncSetupFailed` and `ZixHttp2_GrpcServer_AsyncSetupFailed` are
+          new.
     - Examples: `http2_basic` (9065), `http2_logger` (9034), `grpc_server` (9036, was 9032),
       `grpc_location_server` (9038), `grpc_timeout` (9037), `grpc_multi_server` (9042), and
       `grpc_logger` (9035).

@@ -282,6 +282,23 @@ __**Update:**__
       fallback ke `.EPOLL`).
     - `.EPOLL` dan `.URING` mem-bind semua listener worker sebelum worker mana pun mulai,
       sehingga kegagalan bind kembali dari `run()`.
+    - `.ASYNC` melayani di grup tetap `workers` thread (0 = cpu_count, dulu diabaikan) lewat
+      state koneksi yang sama dengan `.EPOLL`, dan memarkir koneksi idle di `epoll` atau
+      `kqueue`, tanpa memegang thread:
+        - Perbaikan: memori bocor di setiap koneksi yang diterima, dan sebuah koneksi bisa
+          membuat koneksi baru menunggu begitu semua thread pool terpakai.
+        - Perbaikan: error accept apa pun menghentikan server. Sekarang dicatat di WARN, dan
+          accept berikutnya menunggu 10 ms saat descriptor atau memori habis.
+        - Perbaikan: meng-cancel `run()` melaporkan kegagalan dan membiarkan koneksi terbuka
+          tetap jalan. Sekarang koneksi ditutup dan `run()` kembali tanpa error.
+        - Breaking: `async_limit` milik io tidak lagi membatasinya. Pakai `workers`.
+        - Breaking: panggilan server-streaming gRPC berjalan di worker-nya (dulu task
+          sendiri), sama seperti di `.EPOLL` dan `.URING`. Ia memegang worker itu dan
+          panggilan lain di koneksinya sampai selesai, jadi setel `workers` di atas jumlah
+          stream yang diperkirakan terbuka bersamaan, dan `handler_timeout_ms` untuk
+          membatasi sebuah stream.
+        - `ZixHttp2_Server_AsyncSetupFailed` dan `ZixHttp2_GrpcServer_AsyncSetupFailed`
+          baru.
     - Contoh: `http2_basic` (9065), `http2_logger` (9034), `grpc_server` (9036, dulu 9032),
       `grpc_location_server` (9038), `grpc_timeout` (9037), `grpc_multi_server` (9042), dan
       `grpc_logger` (9035).
