@@ -2,7 +2,7 @@
 
 Internal implementation details. For design rationale see [`docs/hld-http2-en.md`](hld-http2-en.md), ADR-043 (the per-engine `dispatch/` split), and ADR-052 (multiplexed TLS).
 
-The blocking model (`.ASYNC`) uses one connection path (`serve.serveConn` -> `serveLoop`). The `.EPOLL` and `.URING` models drive a separate, resumable, non-blocking state machine (`mux/`) that owns the bulk of this document. Both feed one comptime `Router`. The TLS path (`config.tls != null`) terminates in place, either multiplexed (`tls_mux.zig`, for `.EPOLL` / `.URING`) or thread-per-connection (`tls_serve.zig`, which also serves TLS 1.2).
+The blocking connection path (`serve.serveConn` -> `serveLoop`) is public as `zix.Http2.serveConn`, for a caller that runs its own accept loop. The `.ASYNC`, `.EPOLL`, and `.URING` models drive a separate, resumable, non-blocking state machine (`mux/`) that owns the bulk of this document. Both feed one comptime `Router`. The TLS path (`config.tls != null`) terminates in place, either multiplexed (`tls_mux.zig`, for `.EPOLL` / `.URING`) or thread-per-connection (`tls_serve.zig`, which also serves TLS 1.2).
 
 ---
 
@@ -327,13 +327,30 @@ Range parsing is shared with the other engines: `utils/http/range_header.zig`. `
 
 Then `installStaticCache` installs the process static cache when `public_dir` and a TTL are set (a failed install is only a warning). Only the server that built the table shuts it down when `run()` returns.
 
-The model switch maps `.ASYNC` to `dispatch/async.zig` (then `serve.serveConn`), `.EPOLL` to `dispatch/epoll.zig`, and `.URING` to `dispatch/uring.zig`. Each model's errors are translated by its own function: `dispatchError` (`ZixHttp2_Async_*` -> `ZixHttp2_Server_ResolveFailed`, `ListenFailed`, `AcceptFailed`), `dispatchEpollError` and `dispatchUringError` (`ResolveFailed` and `ListenFailed` keep their names, every other member -> `ZixHttp2_Server_EpollSetupFailed` or `UringSetupFailed`). The `config.tls != null` branch (`tls_mux.runTlsMux` for `.EPOLL` / `.URING`, `tls_serve.runTls` otherwise) is not in `Server.zig` yet either.
+The model switch maps `.ASYNC` to `dispatch/async.zig`, `.EPOLL` to `dispatch/epoll.zig`, and `.URING` to `dispatch/uring.zig`. Each model's errors are translated by its own function: `dispatchError` (`ZixHttp2_Async_*` -> `ZixHttp2_Server_ResolveFailed`, `ListenFailed`, `AsyncSetupFailed`), `dispatchEpollError` and `dispatchUringError` (`ResolveFailed` and `ListenFailed` keep their names, every other member -> `ZixHttp2_Server_EpollSetupFailed` or `UringSetupFailed`). The `config.tls != null` branch (`tls_mux.runTlsMux` for `.EPOLL` / `.URING`, `tls_serve.runTls` otherwise) is not in `Server.zig` yet either.
 
 `Http2.zig` is the `zix.Http2` namespace. It re-exports the public types and functions from their own files and keeps the old names `HpackEntry` (the same type as `Header`), `DEFAULT_WINDOW_SIZE`, and `MAX_PAYLOAD`.
 
 ### dispatch/async.zig
 
-`run(config, handler)` resolves `config.ip`, listens with `reuse_address` and `kernel_backlog`, logs the listening line through `log.logSystem`, and hands every accepted stream to `io.async(connEntry, ...)`. A peer that drops before accept (`ConnectionAborted`) is skipped, any other accept failure returns `ZixHttp2_Async_AcceptFailed`. `Config.serveOpts()` maps `Config` to `ServeOpts`. `connEntry` sets the access logger, holds the pool thread's response cache (`utils/cache/async.zig`, sized by `cache.effectiveCacheEntries`), runs `serve.serveConn`, then closes the stream and releases the cache. `async_cache.reclaim()` frees the per-thread caches when the accept loop ends.
+```
+run():
+  1. resolve + listen (reuse_address = true, kernel_backlog)
+  2. park the listener in ConnPark (token 0)
+  3. start `workers` tasks with group.concurrent, or serve on this thread when the io has no concurrency
+  4. wait for a cancel
+  5. ConnRegistry.shutdownAll, cancel the tasks, free what is left
+
+worker (per-worker response cache and access logger):
+  token = park.wait(250 ms)
+    listener   -> accept one: non-blocking fd, TCP_NODELAY, MuxConn.init,
+                  ConnEntry into ConnRegistry, park it, rearm the listener
+    connection -> beginCoalesce, process.onReadable(handler, conn), endCoalesce
+                    keep_alive -> rearm
+                    close      -> deregister, MuxConn.deinit, close, free the entry
+```
+
+`ConnRegistry` is a linked list through the `ConnEntry` records (fd plus `MuxConn`), so adding and removing a connection costs the same for one or for many. An accept error maps to one action: `Canceled` and `SocketNotListening` stop the server, a full descriptor table or no memory waits 10 ms, anything else retries. `ConnPark` creation or a failed wait ends the run with `ZixHttp2_Async_SetupFailed`.
 
 ### dispatch/epoll.zig
 

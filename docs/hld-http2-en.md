@@ -43,24 +43,23 @@ Three dispatch models, selected via `config.dispatch_model` (`DispatchModel` enu
 
 Note: `.EPOLL` and `.URING` bind every worker listener on the calling thread, in worker order, before any worker starts. A bind failure returns from `run()` before anything serves. A worker that cannot start its loop ends the run with `ZixHttp2_Server_EpollSetupFailed` or `ZixHttp2_Server_UringSetupFailed`.
 
-### .ASYNC: Thread-per-connection over the blocking core
-
-One `io.async` task owns a connection for its whole lifetime and runs the blocking h2c loop (`serveLoop`), reading one frame at a time and dispatching each completed stream inline. This is the portable model, the same shape as `zix.Http1`.
+### .ASYNC: Worker Group with Parked Connections
 
 ```mermaid
 flowchart TD
-    MAIN["Server.run()"] --> A["1 accept thread\nio.async() per connection"]
-    A --> SERVE["serve.serveConn(handler, fd, opts, io)"]
-    SERVE --> PRE{"PRI preface?"}
-    PRE -->|yes| DIRECT["h2c direct"]
-    PRE -->|no| UP["h2c upgrade (Upgrade: h2c)"]
-    DIRECT --> LOOP["serveLoop\nread frame -> dispatch complete stream"]
-    UP --> LOOP
-    LOOP --> LOOP
+    PARK["ConnPark (epoll or kqueue)\nlistener + idle connections"] -->|new connection| ACC["worker: accept\nnon-blocking fd, MuxConn.init"]
+    ACC -->|wait for the first byte| PARK
+    PARK -->|readable| SERVE["any free worker\nbeginCoalesce\nprocess.onReadable(handler, conn)\nendCoalesce"]
+    SERVE -->|socket would block| PARK
+    SERVE -->|close or error| CLOSE["close the socket"]
 ```
 
-- One accept thread, each connection dispatched as a concurrent `io.async` task. `workers` is ignored.
-- The only model available on every platform, so it is the model every non-Linux target uses.
+- `workers` threads (0 = available CPU count) serve connections through the same resumable state machine as `.EPOLL` (`mux/`, one `MuxConn` per connection). An idle connection waits in `ConnPark` and holds no thread.
+- A handler runs on its worker, so a slow handler holds that worker and the other streams of its connection until it returns. Set `workers` above the number of slow handlers expected at once.
+- A failed accept is logged at WARN and never ends the server. When descriptors or memory run out, the next accept waits 10 ms.
+- Canceling `run()` shuts down every open connection (`ConnRegistry.shutdownAll`), also one in the middle of a request, then returns without an error. An idle worker sees the stop within 250 ms.
+- The io `async_limit` does not cap it: `workers` does.
+- Runs on Linux, macOS, and the BSDs, so it is the model every non-Linux target uses. `ConnPark` has no Windows backend yet.
 
 ### .EPOLL: Shared-Nothing Multiplexed Event Loop (Linux only)
 
@@ -191,15 +190,15 @@ ip:             []const u8,
 port:           u16,           // must be non-zero
 dispatch_model: DispatchModel, // required, no default
 kernel_backlog: u31   = 1024,
-workers:        usize = 0,     // .EPOLL/.URING: 0 = cpu_count mux workers. Ignored by .ASYNC
+workers:        usize = 0,     // 0 = cpu_count workers, every model
 worker_stack_size_bytes: usize = 512 * 1024,
 busy_poll_us:   u32   = 0,     // SO_BUSY_POLL spin window (.EPOLL/.URING), 0 = unset
 reuseport_cbpf: bool  = false, // steer a connection to the listener on its CPU (.EPOLL/.URING), opt-in
 max_streams:    u32   = 128,   // advertised SETTINGS_MAX_CONCURRENT_STREAMS
 max_frame_size: u32   = 16384, // advertised SETTINGS_MAX_FRAME_SIZE
-max_header_scratch: usize = 4096,       // HPACK decode scratch per connection (.EPOLL/.URING)
-max_body:       usize = 16384, // max request body buffered per stream (.EPOLL/.URING), a body past this sheds the stream with 413
-max_recv_buf:   usize = 32 * 1024,      // per-connection read-buffer floor (.EPOLL/.URING)
+max_header_scratch: usize = 4096,       // HPACK decode scratch per connection (mux path)
+max_body:       usize = 16384, // max request body buffered per stream (mux path), a body past this sheds the stream with 413
+max_recv_buf:   usize = 32 * 1024,      // per-connection read-buffer floor (mux path)
 tls_write_buf_initial_bytes: usize = 16 * 1024,
 response_cache: bool  = false, // per-worker response cache (ADR-036), every model
 handler_timeout_ms: u32 = 0,   // global deadline seeded onto Context.deadline, 0 = no deadline
@@ -210,7 +209,7 @@ tls:            ?*tlz.Context = null,   // non-null serves h2 over TLS (ALPN h2)
 logger:         ?*Logger = null,        // lifecycle lines only, see Logging section
 ```
 
-Note: `workers` is the mux worker count under `.EPOLL` / `.URING` (0 = cpu count), and oversubscribing it only adds scheduler churn. `.ASYNC` ignores it, and it also ignores `max_body` and `max_header_scratch`: its blocking loop gives each stream fixed buffers (64 KiB body, 4 KiB header scratch, `Stream.zig`). `max_recv_buf` is a floor: the mux read accumulator is sized to the larger of it and one max frame, so a larger floor cuts `read()` and buffer compaction for big frames. `tls` opts into h2 over TLS: when non-null the server serves on a gated TLS path (the cleartext dispatch models are untouched), and for HTTP/2 the context's ALPN should include `.H2`. The `response_cache` and `cache_*` fields configure the opt-in per-worker cache (ADR-036), read at runtime under `.EPOLL` and `.URING`.
+Note: `workers` is the worker count of every model (0 = cpu count), and oversubscribing it only adds scheduler churn. The mux path (cleartext `.ASYNC`, `.EPOLL`, `.URING`) reads `max_body`, `max_header_scratch`, and `max_recv_buf`. The blocking `zix.Http2.serveConn`, called directly, ignores `max_body` and `max_header_scratch`: it gives each stream fixed buffers (64 KiB body, 4 KiB header scratch, `Stream.zig`). `max_recv_buf` is a floor: the mux read accumulator is sized to the larger of it and one max frame, so a larger floor cuts `read()` and buffer compaction for big frames. `tls` opts into h2 over TLS: when non-null the server serves on a gated TLS path (the cleartext dispatch models are untouched), and for HTTP/2 the context's ALPN should include `.H2`. The `response_cache` and `cache_*` fields configure the opt-in per-worker cache (ADR-036), read at runtime under `.ASYNC`, `.EPOLL`, and `.URING`.
 
 `handler_timeout_ms` (ADR-063) is the global deadline: seeded onto `Context.deadline` at dispatch, 0 leaves no deadline. A handler may tighten or clear its own via `ctx.setTimeout` / `withDeadline`, checked with `ctx.isExpired()` between steps (the engine never interrupts a running handler, this is opt-in).
 
@@ -352,15 +351,15 @@ Per-stream access logging is the engine's, not the handler's. When `config.logge
 | Scope | Storage | Lifetime |
 | :- | :- | :- |
 | Route table | comptime (zero heap cost) | Process |
-| Frame payload + stream array (.ASYNC) | `smp_allocator`: one payload buffer plus `max_streams` inline `Stream` slots (each carries its own body and header-scratch buffers) | Connection |
-| Per-connection MuxConn (.EPOLL/.URING) | `smp_allocator`: read accumulator (`max_recv_buf` floor) plus a `max_streams`-wide `*MuxStream` pointer array and slot flags | Connection |
-| Open stream state (.EPOLL/.URING) | per-worker thread-local `MuxStream` pool (free-list), each slot's `max_body` and `max_header_scratch` buffers reused across borrows | Concurrent stream (returned to the pool on close) |
+| Frame payload + stream array (`serveConn`) | `smp_allocator`: one payload buffer plus `max_streams` inline `Stream` slots (each carries its own body and header-scratch buffers) | Connection |
+| Per-connection MuxConn (mux path) | `smp_allocator`: read accumulator (`max_recv_buf` floor) plus a `max_streams`-wide `*MuxStream` pointer array and slot flags | Connection |
+| Open stream state (mux path) | per-worker thread-local `MuxStream` pool (free-list), each slot's `max_body` and `max_header_scratch` buffers reused across borrows | Concurrent stream (returned to the pool on close) |
 | HPACK dynamic table | inline in the connection's decoder (`DynamicTable.buf`, 8 KB) | Connection |
 | Per-worker response cache (opt-in) | `smp_allocator`, `cache_max_entries` * `cache_max_value_bytes` per worker | Worker thread |
 | Handler allocations | `ctx.allocator`: a stack `FixedBufferAllocator` (`CTX_ARENA_BYTES`, no heap call), reset per request | Request |
 | Static file cache (opt-in) | one demand-paged mapping shared by every worker and every HTTP engine in the process, `public_dir_cache_max_entries` slots holding an open file, its size, and its prerendered header | Process |
 
-The `.EPOLL` / `.URING` mux borrows each stream slot from a per-worker thread-local pool (a free-list of `MuxStream`), so resident stream memory tracks the number of concurrent streams on that worker, not connections times `max_streams`. An idle connection holds only its `max_streams`-wide pointer array and its read buffer, not `max_streams` full stream buffers. A closed stream returns its slot (buffers retained) to the pool for the next borrow, so the steady state does no per-stream allocation. The blocking `.ASYNC` path instead reserves a per-connection inline `Stream` array up front.
+The mux (cleartext `.ASYNC`, `.EPOLL`, `.URING`) borrows each stream slot from a per-worker thread-local pool (a free-list of `MuxStream`), so resident stream memory tracks the number of concurrent streams on that worker, not connections times `max_streams`. An idle connection holds only its `max_streams`-wide pointer array and its read buffer, not `max_streams` full stream buffers. A closed stream returns its slot (buffers retained) to the pool for the next borrow, so the steady state does no per-stream allocation. The blocking `serveConn` path instead reserves a per-connection inline `Stream` array up front.
 
 ---
 
@@ -368,10 +367,10 @@ The `.EPOLL` / `.URING` mux borrows each stream slot from a per-worker thread-lo
 
 | Limit | Behaviour |
 | :- | :- |
-| Request body per stream | `.EPOLL` / `.URING`: buffered up to `max_body` (16 KB default). `.ASYNC`: a fixed 64 KiB per stream (`Stream.BODY_BUF_SIZE`). A body past the buffer cap sheds the stream with a 413 and END_STREAM, so the handler never sees a truncated slice and a corrupt body never dispatches. Only the connection window is credited for the discarded bytes, keeping the connection usable for its other streams |
+| Request body per stream | Mux path: buffered up to `max_body` (16 KB default). `serveConn`: a fixed 64 KiB per stream (`Stream.BODY_BUF_SIZE`). A body past the buffer cap sheds the stream with a 413 and END_STREAM, so the handler never sees a truncated slice and a corrupt body never dispatches. Only the connection window is credited for the discarded bytes, keeping the connection usable for its other streams |
 | Concurrent streams | Advertised as `max_streams` (`SETTINGS_MAX_CONCURRENT_STREAMS`). A stream opened beyond it is answered with `REFUSED_STREAM`, so the advertised value must be at least the peer's concurrent-stream count |
-| h2c upgrade (.EPOLL/.URING) | Served on the mux path: `101`, then the connection preface and server SETTINGS, then the request carried on stream 1 (`:method`, `:path`, `:scheme`, no body, same as the blocking `.ASYNC` path). A request line past `max_header_scratch` gets `400` |
-| Header block scratch | `.EPOLL` / `.URING`: `max_header_scratch` per connection (4 KB default). `.ASYNC`: a fixed 4 KiB per stream (`Stream.HEADER_SCRATCH_SIZE`). A header set that overflows it is answered with `COMPRESSION_ERROR` and RST_STREAM |
+| h2c upgrade | Served on the mux path: `101`, then the connection preface and server SETTINGS, then the request carried on stream 1 (`:method`, `:path`, `:scheme`, no body, same as the blocking `serveConn` path). A request line past `max_header_scratch` gets `400` |
+| Header block scratch | Mux path: `max_header_scratch` per connection (4 KB default). `serveConn`: a fixed 4 KiB per stream (`Stream.HEADER_SCRATCH_SIZE`). A header set that overflows it is answered with `COMPRESSION_ERROR` and RST_STREAM |
 | Frame size | A frame larger than `max_frame_size` plus slack is a `FRAME_SIZE_ERROR` and closes the connection with GOAWAY. Outbound DATA is sized by the peer's advertised value instead, never by this one |
 | Static files | `public_dir` serves whole files and single ranges. A multi-range header answers the first range only, and there is no `public_dir_upload` companion on this engine |
 | TLS | h2 over TLS (TLS 1.3 + 1.2, ALPN h2), opt-in via `config.tls`, on its own perf band. `.EPOLL` / `.URING` terminate in an event-driven epoll-mux worker, `.ASYNC` per connection in a worker thread. See [`src/tlz/docs/hld-en.md`](../src/tlz/docs/hld-en.md) |

@@ -2,7 +2,7 @@
 
 Detail implementasi internal. Untuk rasional desain lihat [`docs/hld-http2-id.md`](hld-http2-id.md), ADR-043 (split `dispatch/` per-engine), dan ADR-052 (TLS multiplex).
 
-Model blocking (`.ASYNC`) memakai satu jalur koneksi (`serve.serveConn` -> `serveLoop`). Model `.EPOLL` dan `.URING` menggerakkan state machine terpisah, resumable, non-blocking (`mux/`) yang menjadi fokus utama dokumen ini. Keduanya bermuara ke satu `Router` comptime. Jalur TLS (`config.tls != null`) terminasi di tempat, baik secara multiplex (`tls_mux.zig`, untuk `.EPOLL` / `.URING`) atau thread-per-connection (`tls_serve.zig`, yang juga melayani TLS 1.2).
+Jalur koneksi blocking (`serve.serveConn` -> `serveLoop`) publik sebagai `zix.Http2.serveConn`, untuk pemanggil yang menjalankan accept loop sendiri. Model `.ASYNC`, `.EPOLL`, dan `.URING` menggerakkan state machine terpisah, resumable, non-blocking (`mux/`) yang menjadi fokus utama dokumen ini. Keduanya bermuara ke satu `Router` comptime. Jalur TLS (`config.tls != null`) terminasi di tempat, baik secara multiplex (`tls_mux.zig`, untuk `.EPOLL` / `.URING`) atau thread-per-connection (`tls_serve.zig`, yang juga melayani TLS 1.2).
 
 ---
 
@@ -327,13 +327,30 @@ Parsing Range dipakai bersama engine lain: `utils/http/range_header.zig`. `parse
 
 Lalu `installStaticCache` memasang static cache proses saat `public_dir` dan TTL diatur (install yang gagal hanya berupa warning). Hanya server yang membangun tabel itu yang menutupnya saat `run()` selesai.
 
-Switch model memetakan `.ASYNC` ke `dispatch/async.zig` (lalu `serve.serveConn`), `.EPOLL` ke `dispatch/epoll.zig`, dan `.URING` ke `dispatch/uring.zig`. Error setiap model diterjemahkan oleh fungsinya sendiri: `dispatchError` (`ZixHttp2_Async_*` -> `ZixHttp2_Server_ResolveFailed`, `ListenFailed`, `AcceptFailed`), `dispatchEpollError` dan `dispatchUringError` (`ResolveFailed` dan `ListenFailed` tetap namanya, member lain -> `ZixHttp2_Server_EpollSetupFailed` atau `UringSetupFailed`). Cabang `config.tls != null` (`tls_mux.runTlsMux` untuk `.EPOLL` / `.URING`, selain itu `tls_serve.runTls`) juga belum ada di `Server.zig`.
+Switch model memetakan `.ASYNC` ke `dispatch/async.zig`, `.EPOLL` ke `dispatch/epoll.zig`, dan `.URING` ke `dispatch/uring.zig`. Error setiap model diterjemahkan oleh fungsinya sendiri: `dispatchError` (`ZixHttp2_Async_*` -> `ZixHttp2_Server_ResolveFailed`, `ListenFailed`, `AsyncSetupFailed`), `dispatchEpollError` dan `dispatchUringError` (`ResolveFailed` dan `ListenFailed` tetap namanya, member lain -> `ZixHttp2_Server_EpollSetupFailed` atau `UringSetupFailed`). Cabang `config.tls != null` (`tls_mux.runTlsMux` untuk `.EPOLL` / `.URING`, selain itu `tls_serve.runTls`) juga belum ada di `Server.zig`.
 
 `Http2.zig` adalah namespace `zix.Http2`. Ia me-re-export tipe dan fungsi publik dari file masing-masing dan mempertahankan nama lama `HpackEntry` (tipe yang sama dengan `Header`), `DEFAULT_WINDOW_SIZE`, dan `MAX_PAYLOAD`.
 
 ### dispatch/async.zig
 
-`run(config, handler)` me-resolve `config.ip`, listen dengan `reuse_address` dan `kernel_backlog`, mencatat baris listening lewat `log.logSystem`, lalu menyerahkan setiap stream yang di-accept ke `io.async(connEntry, ...)`. Peer yang putus sebelum accept (`ConnectionAborted`) dilewati, kegagalan accept lainnya mengembalikan `ZixHttp2_Async_AcceptFailed`. `Config.serveOpts()` memetakan `Config` ke `ServeOpts`. `connEntry` menyetel access logger, memegang response cache milik pool thread (`utils/cache/async.zig`, ukurannya dari `cache.effectiveCacheEntries`), menjalankan `serve.serveConn`, lalu menutup stream dan melepas cache. `async_cache.reclaim()` membebaskan cache per-thread saat accept loop berakhir.
+```
+run():
+  1. resolve + listen (reuse_address = true, kernel_backlog)
+  2. park the listener in ConnPark (token 0)
+  3. start `workers` tasks with group.concurrent, or serve on this thread when the io has no concurrency
+  4. wait for a cancel
+  5. ConnRegistry.shutdownAll, cancel the tasks, free what is left
+
+worker (per-worker response cache and access logger):
+  token = park.wait(250 ms)
+    listener   -> accept one: non-blocking fd, TCP_NODELAY, MuxConn.init,
+                  ConnEntry into ConnRegistry, park it, rearm the listener
+    connection -> beginCoalesce, process.onReadable(handler, conn), endCoalesce
+                    keep_alive -> rearm
+                    close      -> deregister, MuxConn.deinit, close, free the entry
+```
+
+`ConnRegistry` adalah linked list lewat record `ConnEntry` (fd plus `MuxConn`), jadi menambah dan melepas koneksi berbiaya sama untuk satu atau banyak koneksi. Error accept dipetakan ke satu aksi: `Canceled` dan `SocketNotListening` menghentikan server, tabel descriptor penuh atau memori habis menunggu 10 ms, selain itu dicoba lagi. Pembuatan `ConnPark` atau wait yang gagal mengakhiri run dengan `ZixHttp2_Async_SetupFailed`.
 
 ### dispatch/epoll.zig
 

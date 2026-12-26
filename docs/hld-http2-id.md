@@ -43,24 +43,23 @@ Tiga model dispatch, dipilih melalui `config.dispatch_model` (enum `DispatchMode
 
 Note: `.EPOLL` dan `.URING` mem-bind setiap listener worker di thread pemanggil, sesuai urutan worker, sebelum worker mana pun mulai. Bind yang gagal kembali dari `run()` sebelum ada yang dilayani. Worker yang tidak bisa memulai loop-nya mengakhiri run dengan `ZixHttp2_Server_EpollSetupFailed` atau `ZixHttp2_Server_UringSetupFailed`.
 
-### .ASYNC: Thread-per-connection di atas core blocking
-
-Satu task `io.async` memiliki koneksi sepanjang hidupnya dan menjalankan loop h2c blocking (`serveLoop`), membaca satu frame sekaligus dan men-dispatch setiap stream yang lengkap secara inline. Ini model portabel, bentuk yang sama dengan `zix.Http1`.
+### .ASYNC: Grup Worker dengan Koneksi yang Diparkir
 
 ```mermaid
 flowchart TD
-    MAIN["Server.run()"] --> A["1 accept thread\nio.async() per connection"]
-    A --> SERVE["serve.serveConn(handler, fd, opts, io)"]
-    SERVE --> PRE{"PRI preface?"}
-    PRE -->|yes| DIRECT["h2c direct"]
-    PRE -->|no| UP["h2c upgrade (Upgrade: h2c)"]
-    DIRECT --> LOOP["serveLoop\nread frame -> dispatch complete stream"]
-    UP --> LOOP
-    LOOP --> LOOP
+    PARK["ConnPark (epoll or kqueue)\nlistener + idle connections"] -->|new connection| ACC["worker: accept\nnon-blocking fd, MuxConn.init"]
+    ACC -->|wait for the first byte| PARK
+    PARK -->|readable| SERVE["any free worker\nbeginCoalesce\nprocess.onReadable(handler, conn)\nendCoalesce"]
+    SERVE -->|socket would block| PARK
+    SERVE -->|close or error| CLOSE["close the socket"]
 ```
 
-- Satu accept thread, setiap koneksi di-dispatch sebagai task `io.async` konkuren. `workers` diabaikan.
-- Satu-satunya model yang tersedia di semua platform, jadi ini model yang dipakai setiap target non-Linux.
+- `workers` thread (0 = jumlah CPU yang tersedia) melayani koneksi lewat state machine resumable yang sama dengan `.EPOLL` (`mux/`, satu `MuxConn` per koneksi). Koneksi idle menunggu di `ConnPark` tanpa memegang thread.
+- Handler berjalan di worker-nya, jadi handler yang lambat memegang worker itu dan stream lain di koneksinya sampai handler selesai. Setel `workers` di atas jumlah handler lambat yang diperkirakan berjalan bersamaan.
+- Accept yang gagal dicatat di WARN dan tidak pernah menghentikan server. Saat descriptor atau memori habis, accept berikutnya menunggu 10 ms.
+- Meng-cancel `run()` menutup setiap koneksi terbuka (`ConnRegistry.shutdownAll`), juga yang sedang di tengah request, lalu kembali tanpa error. Worker idle melihat penghentian dalam 250 ms.
+- `async_limit` milik io tidak membatasinya: `workers` yang membatasi.
+- Berjalan di Linux, macOS, dan BSD, jadi ini model yang dipakai setiap target non-Linux. `ConnPark` belum punya backend Windows.
 
 ### .EPOLL: Event Loop Multiplexed Shared-Nothing (khusus Linux)
 
@@ -191,15 +190,15 @@ ip:             []const u8,
 port:           u16,           // harus non-zero
 dispatch_model: DispatchModel, // wajib, tidak ada default
 kernel_backlog: u31   = 1024,
-workers:        usize = 0,     // .EPOLL/.URING: 0 = cpu_count mux worker. Diabaikan oleh .ASYNC
+workers:        usize = 0,     // 0 = cpu_count worker, semua model
 worker_stack_size_bytes: usize = 512 * 1024,
 busy_poll_us:   u32   = 0,     // window spin SO_BUSY_POLL (.EPOLL/.URING), 0 = tidak diset
 reuseport_cbpf: bool  = false, // arahkan koneksi ke listener di CPU-nya (.EPOLL/.URING), opt-in
 max_streams:    u32   = 128,   // SETTINGS_MAX_CONCURRENT_STREAMS yang diiklankan
 max_frame_size: u32   = 16384, // SETTINGS_MAX_FRAME_SIZE yang diiklankan
-max_header_scratch: usize = 4096,       // scratch decode HPACK per koneksi (.EPOLL/.URING)
-max_body:       usize = 16384, // body request maksimum yang di-buffer per stream (.EPOLL/.URING), body di atas ini di-shed dengan 413
-max_recv_buf:   usize = 32 * 1024,      // floor read-buffer per-connection (.EPOLL/.URING)
+max_header_scratch: usize = 4096,       // scratch decode HPACK per koneksi (jalur mux)
+max_body:       usize = 16384, // body request maksimum yang di-buffer per stream (jalur mux), body di atas ini di-shed dengan 413
+max_recv_buf:   usize = 32 * 1024,      // floor read-buffer per-connection (jalur mux)
 tls_write_buf_initial_bytes: usize = 16 * 1024,
 response_cache: bool  = false, // response cache per-worker (ADR-036), semua model
 handler_timeout_ms: u32 = 0,   // deadline global yang diseed ke Context.deadline, 0 = tanpa deadline
@@ -210,7 +209,7 @@ tls:            ?*tlz.Context = null,   // non-null menyajikan h2 di atas TLS (A
 logger:         ?*Logger = null,        // baris lifecycle saja, lihat bagian Logging
 ```
 
-Catatan: `workers` adalah jumlah mux worker pada `.EPOLL` / `.URING` (0 = cpu count), dan meng-oversubscribe-nya hanya menambah churn scheduler. `.ASYNC` mengabaikannya, dan juga mengabaikan `max_body` serta `max_header_scratch`: loop blocking-nya memberi setiap stream buffer tetap (body 64 KiB, header scratch 4 KiB, `Stream.zig`). `max_recv_buf` adalah floor: read accumulator mux diukur sebesar nilai yang lebih besar antara ia dan satu frame maksimum, sehingga floor yang lebih besar memangkas `read()` dan compaction buffer untuk frame besar. `tls` opt-in ke h2 di atas TLS: saat non-null server menyajikan pada jalur TLS ter-gate (model dispatch cleartext tidak tersentuh), dan untuk HTTP/2 ALPN context sebaiknya menyertakan `.H2`. Field `response_cache` dan `cache_*` mengonfigurasi cache per-worker yang opt-in (ADR-036), dibaca saat runtime pada `.EPOLL` dan `.URING`.
+Catatan: `workers` adalah jumlah worker di semua model (0 = cpu count), dan meng-oversubscribe-nya hanya menambah churn scheduler. Jalur mux (`.ASYNC` cleartext, `.EPOLL`, `.URING`) membaca `max_body`, `max_header_scratch`, dan `max_recv_buf`. `zix.Http2.serveConn` yang blocking, bila dipanggil langsung, mengabaikan `max_body` dan `max_header_scratch`: ia memberi setiap stream buffer tetap (body 64 KiB, header scratch 4 KiB, `Stream.zig`). `max_recv_buf` adalah floor: read accumulator mux diukur sebesar nilai yang lebih besar antara ia dan satu frame maksimum, sehingga floor yang lebih besar memangkas `read()` dan compaction buffer untuk frame besar. `tls` opt-in ke h2 di atas TLS: saat non-null server menyajikan pada jalur TLS ter-gate (model dispatch cleartext tidak tersentuh), dan untuk HTTP/2 ALPN context sebaiknya menyertakan `.H2`. Field `response_cache` dan `cache_*` mengonfigurasi cache per-worker yang opt-in (ADR-036), dibaca saat runtime pada `.ASYNC`, `.EPOLL`, dan `.URING`.
 
 `handler_timeout_ms` (ADR-063) adalah deadline global: diseed ke `Context.deadline` saat dispatch, 0 berarti tanpa deadline. Handler bisa memperketat atau menghapus deadline-nya sendiri via `ctx.setTimeout` / `withDeadline`, dicek dengan `ctx.isExpired()` di antara langkah-langkah (engine tidak pernah menginterupsi handler yang sedang berjalan, ini opt-in).
 
@@ -352,15 +351,15 @@ Access logging per-stream adalah tanggung jawab engine, bukan handler. Saat `con
 | Lingkup | Penyimpanan | Masa hidup |
 | :- | :- | :- |
 | Tabel route | comptime (nol biaya heap) | Proses |
-| Frame payload + array stream (.ASYNC) | `smp_allocator`: satu payload buffer plus `max_streams` slot `Stream` inline (masing-masing membawa buffer body dan header-scratch-nya sendiri) | Koneksi |
-| MuxConn per-connection (.EPOLL/.URING) | `smp_allocator`: read accumulator (floor `max_recv_buf`) plus array pointer `*MuxStream` selebar `max_streams` dan flag slot | Koneksi |
-| State stream terbuka (.EPOLL/.URING) | pool `MuxStream` thread-local per-worker (free-list), buffer `max_body` dan `max_header_scratch` tiap slot dipakai ulang lintas peminjaman | Stream konkuren (dikembalikan ke pool saat close) |
+| Frame payload + array stream (`serveConn`) | `smp_allocator`: satu payload buffer plus `max_streams` slot `Stream` inline (masing-masing membawa buffer body dan header-scratch-nya sendiri) | Koneksi |
+| MuxConn per-connection (jalur mux) | `smp_allocator`: read accumulator (floor `max_recv_buf`) plus array pointer `*MuxStream` selebar `max_streams` dan flag slot | Koneksi |
+| State stream terbuka (jalur mux) | pool `MuxStream` thread-local per-worker (free-list), buffer `max_body` dan `max_header_scratch` tiap slot dipakai ulang lintas peminjaman | Stream konkuren (dikembalikan ke pool saat close) |
 | Dynamic table HPACK | inline di decoder koneksi (`DynamicTable.buf`, 8 KB) | Koneksi |
 | Response cache per-worker (opt-in) | `smp_allocator`, `cache_max_entries` * `cache_max_value_bytes` per worker | Worker thread |
 | Alokasi handler | `ctx.allocator`: stack `FixedBufferAllocator` (`CTX_ARENA_BYTES`, tanpa pemanggilan heap), direset per request | Request |
 | Cache file static (opt-in) | satu mapping demand-paged yang dipakai bersama semua worker dan semua engine HTTP dalam proses, `public_dir_cache_max_entries` slot berisi file terbuka, ukurannya, dan header yang sudah dirender | Proses |
 
-Mux `.EPOLL` / `.URING` meminjam tiap stream slot dari pool thread-local per-worker (free-list berisi `MuxStream`), sehingga memori stream residen mengikuti jumlah stream konkuren pada worker itu, bukan jumlah koneksi dikali `max_streams`. Koneksi idle hanya menahan array pointer selebar `max_streams` dan read buffer-nya, bukan `max_streams` buffer stream penuh. Stream yang tertutup mengembalikan slot-nya (buffer dipertahankan) ke pool untuk peminjaman berikutnya, sehingga steady state tidak melakukan alokasi per-stream. Jalur blocking `.ASYNC` sebaliknya menyediakan array `Stream` inline per-connection di muka.
+Mux (`.ASYNC` cleartext, `.EPOLL`, `.URING`) meminjam tiap stream slot dari pool thread-local per-worker (free-list berisi `MuxStream`), sehingga memori stream residen mengikuti jumlah stream konkuren pada worker itu, bukan jumlah koneksi dikali `max_streams`. Koneksi idle hanya menahan array pointer selebar `max_streams` dan read buffer-nya, bukan `max_streams` buffer stream penuh. Stream yang tertutup mengembalikan slot-nya (buffer dipertahankan) ke pool untuk peminjaman berikutnya, sehingga steady state tidak melakukan alokasi per-stream. Jalur blocking `serveConn` sebaliknya menyediakan array `Stream` inline per-connection di muka.
 
 ---
 
@@ -368,10 +367,10 @@ Mux `.EPOLL` / `.URING` meminjam tiap stream slot dari pool thread-local per-wor
 
 | Batas | Perilaku |
 | :- | :- |
-| Body request per stream | `.EPOLL` / `.URING`: di-buffer hingga `max_body` (default 16 KB). `.ASYNC`: tetap 64 KiB per stream (`Stream.BODY_BUF_SIZE`). Body yang melewati kapasitas buffer di-shed dengan 413 dan END_STREAM, jadi handler tidak pernah melihat slice terpotong dan body korup tidak pernah di-dispatch. Hanya window koneksi yang dikredit untuk byte yang dibuang, menjaga koneksi tetap dapat dipakai untuk stream lainnya |
+| Body request per stream | Jalur mux: di-buffer hingga `max_body` (default 16 KB). `serveConn`: tetap 64 KiB per stream (`Stream.BODY_BUF_SIZE`). Body yang melewati kapasitas buffer di-shed dengan 413 dan END_STREAM, jadi handler tidak pernah melihat slice terpotong dan body korup tidak pernah di-dispatch. Hanya window koneksi yang dikredit untuk byte yang dibuang, menjaga koneksi tetap dapat dipakai untuk stream lainnya |
 | Stream konkuren | Diiklankan sebagai `max_streams` (`SETTINGS_MAX_CONCURRENT_STREAMS`). Stream yang dibuka melebihi itu dijawab dengan `REFUSED_STREAM`, jadi nilai yang diiklankan minimal harus sebesar jumlah concurrent-stream peer |
-| Upgrade h2c (.EPOLL/.URING) | Dilayani pada jalur mux: `101`, lalu connection preface dan SETTINGS server, lalu request yang dibawa pada stream 1 (`:method`, `:path`, `:scheme`, tanpa body, sama seperti jalur blocking `.ASYNC`). Request line yang melewati `max_header_scratch` mendapat `400` |
-| Scratch blok header | `.EPOLL` / `.URING`: `max_header_scratch` per koneksi (default 4 KB). `.ASYNC`: tetap 4 KiB per stream (`Stream.HEADER_SCRATCH_SIZE`). Set header yang meluapkannya dijawab dengan `COMPRESSION_ERROR` dan RST_STREAM |
+| Upgrade h2c | Dilayani pada jalur mux: `101`, lalu connection preface dan SETTINGS server, lalu request yang dibawa pada stream 1 (`:method`, `:path`, `:scheme`, tanpa body, sama seperti jalur blocking `serveConn`). Request line yang melewati `max_header_scratch` mendapat `400` |
+| Scratch blok header | Jalur mux: `max_header_scratch` per koneksi (default 4 KB). `serveConn`: tetap 4 KiB per stream (`Stream.HEADER_SCRATCH_SIZE`). Set header yang meluapkannya dijawab dengan `COMPRESSION_ERROR` dan RST_STREAM |
 | Ukuran frame | Frame yang lebih besar dari `max_frame_size` plus slack adalah `FRAME_SIZE_ERROR` dan menutup koneksi dengan GOAWAY. DATA keluar diukur dengan nilai yang diiklankan peer, tidak pernah dengan nilai ini |
 | File static | `public_dir` menyajikan file utuh dan range tunggal. Header multi-range dijawab range pertama saja, dan tidak ada companion `public_dir_upload` di engine ini |
 | TLS | h2 di atas TLS (TLS 1.3 + 1.2, ALPN h2), opt-in via `config.tls`, pada perf band-nya sendiri. `.EPOLL` / `.URING` melakukan terminasi di worker epoll-mux event-driven, `.ASYNC` per koneksi di worker thread. Lihat [`src/tlz/docs/hld-id.md`](../src/tlz/docs/hld-id.md) |
