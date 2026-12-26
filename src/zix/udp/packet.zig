@@ -114,10 +114,13 @@ pub fn fromEndian(comptime Packet: type, pkt: Packet, endianness: Endianness) Pa
 // --------------------------------------------------------- //
 // Test:
 
+// The reserved bytes sit where the compiler would pad: padding holds no defined
+// value, so a byte compare of two copies would fail at random.
 const TestPacket = extern struct {
     id: [4]u8,
     value: i32,
     ratio: f32,
+    reserved: [4]u8,
     coords: [2]f64,
 };
 
@@ -134,11 +137,16 @@ const NON_NATIVE: Endianness = if (builtin.cpu.arch.endian() == .little) .BIG el
 /// The byte order that is the host order.
 const HOST: Endianness = if (builtin.cpu.arch.endian() == .little) .LITTLE else .BIG;
 
+comptime {
+    std.debug.assert(@sizeOf(TestPacket) == 4 + 4 + 4 + 4 + 2 * 8);
+}
+
 fn testPacket() TestPacket {
     return .{
         .id = "abcd".*,
         .value = 0x01020304,
         .ratio = 1.5,
+        .reserved = @splat(0),
         .coords = .{
             1.0,
             -2.0,
