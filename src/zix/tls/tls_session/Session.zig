@@ -209,6 +209,7 @@ fn beginTls12(self: *Self, body: []const u8, to_send_buf: []u8, at: usize) usize
     var out: [SERVER_FLIGHT_BUF]u8 = undefined;
     const flight = tlz.Server12.serverFlight1(.{
         .certificate_der = self.ctx.cert_der,
+        .intermediates_der = self.ctx.intermediates_der,
         .signing_key = key_pair,
         .server_eph_secret = self.ephemeral,
         .server_random = self.server_random,
@@ -303,6 +304,26 @@ fn onFinished12(self: *Self, rec: []const u8, to_send_buf: []u8, at: usize) ?usi
     return appendInto(to_send_buf, at, finish.to_send);
 }
 
+/// Answer a KeyUpdate the client asked for, ahead of the next application record
+/// (RFC 8446 4.6.3).
+///
+/// Note:
+/// - Sealed by the writer, not by feed: a WebSocket may be written from another
+///   thread, and only the writer owns the server keys.
+///
+/// Return:
+/// - usize (bytes written to out, 0 when nothing is due)
+fn answerKeyUpdate(self: *Self, out: []u8) usize {
+    return switch (self.track) {
+        .TLS13 => |*conn| if (conn.keyUpdateDue()) conn.keyUpdate(out).len else 0,
+        .NONE,
+        .RETRY,
+        .TLS12_WAIT,
+        .TLS12,
+        => 0,
+    };
+}
+
 /// Seal one application record with the negotiated version.
 fn sealRecord(self: *Self, plaintext: []const u8, out: []u8) []const u8 {
     return switch (self.track) {
@@ -329,7 +350,7 @@ fn openRecord(
         .TLS13 => |*conn| {
             const plain = conn.readAppData(rec, plain_buf) catch |err| return switch (err) {
                 error.Tlz_ServerConnection_PeerClosed => .PEER_CLOSED,
-                // A post-handshake message, a renegotiation try (RFC 8446 5.1).
+                // Any other post-handshake message, a renegotiation try (RFC 8446 5.1).
                 error.Tlz_ServerConnection_UnexpectedMessage,
                 => .{ .REFUSED = conn.encryptedAlert(.UNEXPECTED_MESSAGE, alert_buf) },
                 else => .{ .REFUSED = &.{} },
@@ -377,13 +398,14 @@ pub fn init(io: std.Io, ctx: *const tlz.Context) Self {
 /// Note:
 /// - tlz.sealedLen counts TLS 1.3 records. A TLS 1.2 record is larger, so a
 ///   buffer sized with it cannot hold a full TLS 1.2 record.
+/// - One KeyUpdate record is counted in, it may go ahead of the data.
 ///
 /// Return:
 /// - usize
 pub fn sealedLen(plaintext_len: usize) usize {
     const records = @max(1, (plaintext_len + tlz.MAX_PLAINTEXT - 1) / tlz.MAX_PLAINTEXT);
 
-    return plaintext_len + records * RECORD_OVERHEAD_12;
+    return tlz.Connection.KEY_UPDATE_RECORD_LEN + plaintext_len + records * RECORD_OVERHEAD_12;
 }
 
 /// Whether ALPN selected h2. Only meaningful once established.
@@ -579,7 +601,7 @@ pub fn encrypt(self: *Self, plaintext: []const u8, out: []u8) []const u8 {
     if (out.len < sealedLen(plaintext.len)) return out[0..0];
 
     var rest = plaintext;
-    var written: usize = 0;
+    var written = self.answerKeyUpdate(out);
 
     while (true) {
         const take = @min(rest.len, tlz.MAX_PLAINTEXT);
@@ -603,11 +625,20 @@ pub fn encrypt(self: *Self, plaintext: []const u8, out: []u8) []const u8 {
 ///   Use encrypt for a payload that has to be split.
 ///
 /// Return:
-/// - []const u8 (the sealed record)
+/// - []const u8 (the sealed record, after a KeyUpdate when one is due)
 /// - empty when the two slices exceed one record or out cannot hold it
 pub fn encrypt2(self: *Self, prefix: []const u8, tail: []const u8, out: []u8) []const u8 {
     switch (self.track) {
-        .TLS13 => |*conn| return conn.writeAppData2(prefix, tail, out),
+        .TLS13 => |*conn| {
+            // A record that cannot follow the KeyUpdate must not let it out alone.
+            const total = prefix.len + tail.len;
+            const fits = total <= tlz.MAX_PLAINTEXT and out.len >= sealedLen(total);
+            const ahead = if (fits) self.answerKeyUpdate(out) else 0;
+            const sealed = conn.writeAppData2(prefix, tail, out[ahead..]);
+            if (sealed.len == 0) return out[0..0];
+
+            return out[0 .. ahead + sealed.len];
+        },
         .TLS12 => |*conn| {
             const plain_len = prefix.len + tail.len;
             if (plain_len > tlz.MAX_PLAINTEXT) return out[0..0];
@@ -789,6 +820,32 @@ fn establishedPair(ctx: *const tlz.Context) !TestPair {
     };
 }
 
+/// Feed a KeyUpdate asking for one back, sealed as the client seals it.
+fn feedKeyUpdate(pair: *TestPair) FeedResult {
+    const Aes128Gcm = std.crypto.aead.aes_gcm.Aes128Gcm;
+    const inner = [_]u8{ 24, 0, 0, 1, 1, CONTENT_HANDSHAKE };
+    const sealed_len = inner.len + Aes128Gcm.tag_length;
+
+    var nonce = pair.client_conn.client_app_iv;
+    nonce[nonce.len - 1] ^= @intCast(pair.client_conn.client_seq);
+
+    var rec: [RECORD_HEADER_LEN + sealed_len]u8 = undefined;
+    rec[0..RECORD_HEADER_LEN].* = .{ CONTENT_APPLICATION_DATA, 0x03, 0x03, 0, sealed_len };
+    Aes128Gcm.encrypt(
+        rec[RECORD_HEADER_LEN..][0..inner.len],
+        rec[RECORD_HEADER_LEN + inner.len ..][0..Aes128Gcm.tag_length],
+        &inner,
+        rec[0..RECORD_HEADER_LEN],
+        nonce,
+        pair.client_conn.client_app_key,
+    );
+
+    var to_send: [64]u8 = undefined;
+    var plain: [64]u8 = undefined;
+
+    return pair.session.feed(&rec, &to_send, &plain);
+}
+
 test "zix tls: Session, drives a full 1.3 handshake" {
     var ctx = try testContext();
     defer ctx.deinit();
@@ -850,6 +907,49 @@ test "zix tls: Session, encrypt reaches the client" {
     const opened = try pair.client_conn.readAppData(wire, &plain_buf);
 
     try std.testing.expectEqualStrings("small", opened);
+}
+
+test "zix tls: Session, a KeyUpdate keeps the session open" {
+    var ctx = try testContext();
+    defer ctx.deinit();
+    var pair = try establishedPair(&ctx);
+
+    const result = feedKeyUpdate(&pair);
+
+    try std.testing.expectEqual(Outcome.OK, result.outcome);
+    try std.testing.expectEqual(@as(usize, 0), result.plaintext.len);
+    try std.testing.expect(pair.session.track.TLS13.keyUpdateDue());
+}
+
+test "zix tls: Session, encrypt answers a KeyUpdate ahead of the data" {
+    var ctx = try testContext();
+    defer ctx.deinit();
+    var pair = try establishedPair(&ctx);
+    _ = feedKeyUpdate(&pair);
+
+    var sealed: [256]u8 = undefined;
+    const wire = pair.session.encrypt("small", &sealed);
+
+    const update_len = tlz.Connection.KEY_UPDATE_RECORD_LEN;
+    try std.testing.expectEqual(update_len, recordLen(wire).?);
+    try std.testing.expectEqual(update_len + tlz.sealedLen("small".len), wire.len);
+    try std.testing.expect(!pair.session.track.TLS13.keyUpdateDue());
+}
+
+test "zix tls: Session, encrypt2 without room keeps the KeyUpdate due" {
+    var ctx = try testContext();
+    defer ctx.deinit();
+    var pair = try establishedPair(&ctx);
+    _ = feedKeyUpdate(&pair);
+
+    var tight: [16]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), pair.session.encrypt2("he", "ad", &tight).len);
+    try std.testing.expect(pair.session.track.TLS13.keyUpdateDue());
+
+    var sealed: [256]u8 = undefined;
+    const wire = pair.session.encrypt2("he", "ad", &sealed);
+    const update_len = tlz.Connection.KEY_UPDATE_RECORD_LEN;
+    try std.testing.expectEqual(update_len + tlz.sealedLen("head".len), wire.len);
 }
 
 test "zix tls: Session, encrypt splits a response past one record" {
@@ -1052,7 +1152,8 @@ test "zix tls: Session, encrypt fills whole 1.2 records inside sealedLen" {
     defer std.testing.allocator.free(sealed);
 
     const wire = pair.session.encrypt(body, sealed);
-    try std.testing.expectEqual(sealedLen(body_len), wire.len);
+    const update_len = tlz.Connection.KEY_UPDATE_RECORD_LEN;
+    try std.testing.expectEqual(sealedLen(body_len) - update_len, wire.len);
 
     var plain_buf: [tlz.MAX_PLAINTEXT]u8 = undefined;
     var offset: usize = 0;
@@ -1250,7 +1351,8 @@ test "zix tls: Session, close_notify keeps the plaintext before it" {
 }
 
 test "zix tls: Session, sealedLen of nothing is still one record" {
-    try std.testing.expectEqual(RECORD_OVERHEAD_12, sealedLen(0));
+    const update_len = tlz.Connection.KEY_UPDATE_RECORD_LEN;
+    try std.testing.expectEqual(update_len + RECORD_OVERHEAD_12, sealedLen(0));
 }
 
 test "zix tls: Session, sealedLen covers a TLS 1.3 record" {
