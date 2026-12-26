@@ -40,6 +40,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const tlz = @import("tlz");
 const Config = @import("Config.zig");
+const compress = @import("compress.zig");
 const handler_mod = @import("handler.zig");
 const HandlerFn = handler_mod.HandlerFn;
 const head_mod = @import("head.zig");
@@ -405,6 +406,15 @@ fn feedRequests(conn: *TlsConn, plaintext: []const u8, payload_buf: []u8, out_bu
     }
 }
 
+/// Install the per-thread request knobs of a TLS-only worker.
+fn installKnobs(config: Config) void {
+    handler_mod.setAccessLogger(config.logger);
+    head_mod.setDateHeader(config.send_date_header);
+    header.setMaxResponseHeaders(config.max_response_headers.value());
+    compress.installWorker(config);
+    static.setStatic(config.public_dir, config.io);
+}
+
 fn workerMain(ctx: WorkerCtx) void {
     var worker = ctx;
     const config = worker.config;
@@ -414,10 +424,7 @@ fn workerMain(ctx: WorkerCtx) void {
     // Pinned like the cleartext loop, so a handshake storm does not thrash threads.
     cpu_affinity.pinToCpu(worker.worker_id);
 
-    handler_mod.setAccessLogger(config.logger);
-    head_mod.setDateHeader(config.send_date_header);
-    header.setMaxResponseHeaders(config.max_response_headers.value());
-    static.setStatic(config.public_dir, io);
+    installKnobs(config);
 
     const listener_fd = worker.listener.socket.handle;
     if (!setNonBlock(listener_fd)) return worker.failSetup();
@@ -948,6 +955,17 @@ fn testContext() !tlz.Context {
     });
 }
 
+fn testKnobs(compress_on: bool) Config {
+    return .{
+        .io = std.testing.io,
+        .ip = "127.0.0.1",
+        .port = 0,
+        .dispatch_model = .EPOLL,
+        .compress = compress_on,
+        .compression_min_size = 512,
+    };
+}
+
 test "zix http1: tls_mux, keep-alive serves many requests on one session" {
     var ctx = try testContext();
     defer ctx.deinit();
@@ -1117,5 +1135,23 @@ test "zix http1: tls_mux, onEvent closes on HUP" {
 test "zix http1: tls_mux, workerCount honors an explicit count" {
     try std.testing.expectEqual(@as(usize, 3), workerCount(3));
     try std.testing.expect(workerCount(0) >= 1);
+}
+
+test "zix http1: tls_mux, installKnobs turns compression on" {
+    defer compress.setCompression(false, 256, 256 * 1024);
+
+    installKnobs(testKnobs(true));
+
+    try std.testing.expect(compress.tl_compression);
+    try std.testing.expectEqual(@as(usize, 512), compress.tl_compression_min_size);
+}
+
+test "zix http1: tls_mux, installKnobs keeps compression off by default" {
+    compress.setCompression(true, 1, 1);
+    defer compress.setCompression(false, 256, 256 * 1024);
+
+    installKnobs(testKnobs(false));
+
+    try std.testing.expect(!compress.tl_compression);
 }
 
