@@ -429,7 +429,7 @@ Reject tidak pernah dikirim di atas pesan yang sudah dikirim handler: bagi count
 
 ## Format Frame
 
-FIX memakai framing delimiter (SOH = 0x01), bukan length prefix. `serveConn` membaca ke satu buffer 16 KiB (`MAX_MSG_SIZE * 2`) dengan satu fill ter-buffer per read dan menjalankan `findMessageEnd` atas byte yang ter-buffer. Setiap pesan utuh dijawab, lalu dibuang dari depan buffer, sehingga pesan pipelined dan pesan berikutnya yang belum lengkap tetap tersimpan.
+FIX memakai framing delimiter (SOH = 0x01), bukan length prefix. `serveConn` membaca ke satu buffer 16 KiB (`MAX_MSG_SIZE * 2`) dengan satu fill ter-buffer per read dan menjalankan `findMessageEnd` atas byte yang ter-buffer. Setiap pesan utuh dijawab, lalu dibuang dari depan buffer, sehingga pesan pipelined dan pesan berikutnya yang belum lengkap tetap tersimpan. `TCP_NODELAY` dipasang di setiap sesi, sehingga balasan untuk satu batch pipelined tidak ditahan sampai client meng-ack yang pertama.
 
 ```
 buffer baca:  [pesan utuh][pesan berikutnya atau sebagian][kosong]
