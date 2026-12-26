@@ -30,8 +30,31 @@
 //!
 
 const std = @import("std");
+const builtin = @import("builtin");
 const ConnArgs = @import("ConnArgs.zig");
 const serve = @import("serve.zig");
+
+// --------------------------------------------------------- //
+// Private:
+
+/// Send each reply at once. Without it the kernel holds the second reply of a
+/// pipelined batch until the client acknowledges the first, about 40 ms.
+///
+/// Note:
+/// - Best effort: a socket without TCP_NODELAY still serves the session.
+fn setNoDelay(fd: std.posix.fd_t) void {
+    // std.posix.TCP is void on the BSDs: TCP_NODELAY is 1 there.
+    const nodelay: u32 = if (comptime std.posix.TCP != void) std.posix.TCP.NODELAY else 1;
+
+    std.posix.setsockopt(
+        fd,
+        std.posix.IPPROTO.TCP,
+        nodelay,
+        std.mem.asBytes(&@as(c_int, 1)),
+    ) catch |err| switch (err) {
+        else => {},
+    };
+}
 
 // --------------------------------------------------------- //
 // Public:
@@ -44,6 +67,8 @@ const serve = @import("serve.zig");
 /// Return:
 /// - void
 pub fn dispatchConn(args: ConnArgs) void {
+    if (comptime builtin.target.os.tag != .windows) setNoDelay(args.stream.socket.handle);
+
     serve.serveConn(args.stream, args.io, args.comp_id, args.opts) catch |err| switch (err) {
         // The session is over and its stream closed. There is no caller to tell.
         error.ZixFix_Serve_MessageTooLarge,
@@ -57,7 +82,6 @@ pub fn dispatchConn(args: ConnArgs) void {
 // --------------------------------------------------------- //
 // Test:
 
-const builtin = @import("builtin");
 const wire = @import("wire.zig");
 const builder = @import("builder.zig");
 const msg_type = @import("msg_type.zig");
@@ -102,6 +126,30 @@ test "zix fix: connection, dispatchConn serves a Logon and Logout" {
         filled += n;
     }
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, got[0..filled], "8=FIX.4.2"));
+}
+
+test "zix fix: connection, setNoDelay turns the option on" {
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
+
+    const linux = std.os.linux;
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const fd: std.posix.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+
+    setNoDelay(fd);
+
+    var value: c_int = 0;
+    var len: linux.socklen_t = @sizeOf(c_int);
+    const got = linux.getsockopt(
+        fd,
+        linux.IPPROTO.TCP,
+        linux.TCP.NODELAY,
+        std.mem.asBytes(&value),
+        &len,
+    );
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(got));
+    try std.testing.expect(value != 0);
 }
 
 test "zix fix: connection, dispatchConn swallows a session error" {
