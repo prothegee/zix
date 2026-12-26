@@ -14,7 +14,9 @@
 //! ### note:
 //!
 //! Heap-allocated by spawn and freed by the task when the handler returns.
-//! Every write goes through the connection ConnMutex.
+//! Every write goes through the connection ConnMutex. The task runs in the
+//! connection's std.Io.Group, so the connection cancels and waits for it
+//! before the caller closes the fd.
 //!
 //! ---------------------------------------------------------
 //!
@@ -182,13 +184,27 @@ pub const TASK_HEADER_SCRATCH_SIZE: usize = 4096;
 /// Request body bytes a task can carry.
 pub const TASK_BODY_BUF_SIZE: usize = 64 * 1024;
 
-/// Run one finished stream on its own task. The caller frees the stream slot
-/// right after.
+/// The io that runs the streaming calls: the pool when set, else the worker io.
+///
+/// Param:
+/// opts - ServeOpts (opts.io is the pool)
+/// io - std.Io (the worker io)
+///
+/// Return:
+/// - std.Io (the io the connection group uses for spawn and cancel)
+pub fn groupIo(opts: ServeOpts, io: std.Io) std.Io {
+    return opts.io orelse io;
+}
+
+/// Run one finished stream on its own task in the connection group. The
+/// caller frees the stream slot right after.
 ///
 /// Note:
-/// - opts.io set runs the task on that pool. Null spawns a detached thread.
+/// - The task never runs on the caller. With no thread for it, the call is
+///   closed with UNAVAILABLE and the connection keeps serving.
 /// - A call that cannot be copied or started is closed at once: INTERNAL when
 ///   the task cannot be made, RESOURCE_EXHAUSTED when the body does not fit.
+/// - The caller cancels the group (groupIo) before the fd closes.
 ///
 /// Param:
 /// handler_fn - handler.HandlerFn (the router dispatch)
@@ -196,6 +212,7 @@ pub const TASK_BODY_BUF_SIZE: usize = 64 * 1024;
 /// fd - std.posix.fd_t (the connection)
 /// opts - ServeOpts (serve knobs carried to the call)
 /// conn_mutex - *ConnMutex (the connection write lock)
+/// group - *std.Io.Group (the connection's streaming calls)
 /// io - std.Io (the worker io, carried on Context)
 ///
 /// Return:
@@ -206,6 +223,7 @@ pub fn spawn(
     fd: std.posix.fd_t,
     opts: ServeOpts,
     conn_mutex: *ConnMutex,
+    group: *std.Io.Group,
     io: std.Io,
 ) void {
     const allocator = std.heap.smp_allocator;
@@ -248,25 +266,15 @@ pub fn spawn(
     _ = conn_mutex.active_streaming.fetchAdd(1, .monotonic);
     conn_mutex.retain();
 
-    if (opts.io) |pool_io| {
-        _ = pool_io.async(run, .{task});
-
-        return;
-    }
-
-    const thread = std.Thread.spawn(.{}, run, .{task}) catch |err| switch (err) {
-        // The call is answered here, the connection keeps serving.
-        else => {
+    group.concurrent(groupIo(opts, io), run, .{task}) catch |err| switch (err) {
+        // No thread for the call: answer it, the connection keeps serving.
+        error.ConcurrencyUnavailable => {
             _ = conn_mutex.active_streaming.fetchSub(1, .acq_rel);
             conn_mutex.release();
             allocator.destroy(task);
-            answerError(fd, stream.id, conn_mutex, io, .INTERNAL, "spawn failed");
-
-            return;
+            answerError(fd, stream.id, conn_mutex, io, .UNAVAILABLE, "server overloaded");
         },
     };
-
-    thread.detach();
 }
 
 // --------------------------------------------------------- //
@@ -276,6 +284,7 @@ pub fn spawn(
 const builtin = @import("builtin");
 const pair = @import("../../../utils/socket/pair.zig");
 const prefix = @import("frame/prefix.zig");
+const HpackDecoder = @import("../hpack/HpackDecoder.zig");
 const Response = @import("Response.zig");
 
 fn echoHandler(req: *Request, res: *Response, _: *Context) anyerror!void {
@@ -333,9 +342,50 @@ fn testStream(body: *[9]u8) Stream {
     return stream;
 }
 
-/// Spin until every streaming call of conn_mutex has ended.
-fn waitStreamingDone(conn_mutex: *ConnMutex) void {
-    while (conn_mutex.streamingActive()) std.atomic.spinLoopHint();
+/// Set by countHandler on every call.
+var handler_calls = std.atomic.Value(usize).init(0);
+
+fn countHandler(_: *Request, res: *Response, _: *Context) anyerror!void {
+    _ = handler_calls.fetchAdd(1, .monotonic);
+
+    try res.finish(.OK, "");
+}
+
+/// Read frames until one carries grpc-status, then return its value.
+fn readGrpcStatus(fd: std.posix.fd_t, buf: []u8, scratch: []u8) ![]const u8 {
+    var decoder = HpackDecoder.init();
+    var total: usize = 0;
+    var pos: usize = 0;
+
+    while (true) {
+        while (total < pos + frame.FRAME_HEADER_LEN) {
+            const got = try std.posix.read(fd, buf[total..]);
+            if (got == 0) return error.TestNoStatus;
+
+            total += got;
+        }
+
+        const header = frame.parseFrameHeader(buf[pos..][0..frame.FRAME_HEADER_LEN]);
+        const payload_at = pos + frame.FRAME_HEADER_LEN;
+
+        while (total < payload_at + header.length) {
+            const got = try std.posix.read(fd, buf[total..]);
+            if (got == 0) return error.TestNoStatus;
+
+            total += got;
+        }
+
+        pos = payload_at + header.length;
+        if (header.frame_type != frame.FRAME_TYPE_HEADERS) continue;
+
+        var headers: [frame.MAX_HEADERS]Header = undefined;
+        const payload = buf[payload_at..pos];
+        const count = try decoder.decode(payload, &headers, scratch);
+
+        for (headers[0..count]) |entry| {
+            if (std.mem.eql(u8, entry.name, "grpc-status")) return entry.value;
+        }
+    }
 }
 
 test "zix http2 grpc: DispatchTask, copyHeaders points headers at the copy" {
@@ -429,7 +479,25 @@ test "zix http2 grpc: DispatchTask, copyBody past the task buffer refuses" {
     try std.testing.expect(!task.copyBody(&stream, body.len));
 }
 
-test "zix http2 grpc: DispatchTask, spawn runs the handler on a thread" {
+test "zix http2 grpc: DispatchTask, groupIo takes the pool when set" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+
+    const pool_io = threaded.io();
+    const opts: ServeOpts = .{
+        .io = pool_io,
+    };
+
+    try std.testing.expectEqual(pool_io.userdata, groupIo(opts, std.testing.io).userdata);
+}
+
+test "zix http2 grpc: DispatchTask, groupIo without a pool takes the worker io" {
+    const worker_io = std.testing.io;
+
+    try std.testing.expectEqual(worker_io.userdata, groupIo(.{}, worker_io).userdata);
+}
+
+test "zix http2 grpc: DispatchTask, spawn runs the handler on a task" {
     if (!isLinux()) return;
 
     var fds: [2]std.posix.fd_t = undefined;
@@ -438,20 +506,15 @@ test "zix http2 grpc: DispatchTask, spawn runs the handler on a thread" {
     defer _ = std.posix.system.close(fds[1]);
 
     var body: [9]u8 = undefined;
-    prefix.writeGrpcPrefix(body[0..prefix.PREFIX_LEN], false, 4);
-    @memcpy(body[prefix.PREFIX_LEN..], "ping");
-
-    var stream: Stream = .{
-        .body = &body,
-        .body_len = body.len,
-    };
-    stream.open(1);
-    stream.body_len = body.len;
+    const stream = testStream(&body);
 
     const conn_mutex = try ConnMutex.create();
     defer conn_mutex.release();
 
-    spawn(echoHandler, &stream, fds[1], .{}, conn_mutex, std.testing.io);
+    var group: std.Io.Group = .init;
+    defer group.cancel(std.testing.io);
+
+    spawn(echoHandler, &stream, fds[1], .{}, conn_mutex, &group, std.testing.io);
 
     var reply: [512]u8 = undefined;
     var total: usize = 0;
@@ -462,9 +525,10 @@ test "zix http2 grpc: DispatchTask, spawn runs the handler on a thread" {
         total += got;
     }
 
-    while (conn_mutex.streamingActive()) std.atomic.spinLoopHint();
+    try group.await(std.testing.io);
 
     try std.testing.expect(std.mem.indexOf(u8, reply[0..total], "ping") != null);
+    try std.testing.expect(!conn_mutex.streamingActive());
 }
 
 test "zix http2 grpc: DispatchTask, spawn on a pool frees its task" {
@@ -490,8 +554,13 @@ test "zix http2 grpc: DispatchTask, spawn on a pool frees its task" {
         .io = threaded.io(),
     };
 
-    spawn(echoHandler, &stream, fds[1], opts, conn_mutex, std.testing.io);
-    waitStreamingDone(conn_mutex);
+    var group: std.Io.Group = .init;
+    defer group.cancel(threaded.io());
+
+    spawn(echoHandler, &stream, fds[1], opts, conn_mutex, &group, std.testing.io);
+    try group.await(threaded.io());
+
+    try std.testing.expect(!conn_mutex.streamingActive());
 }
 
 test "zix http2 grpc: DispatchTask, spawn on a busy pool does not run the call inline" {
@@ -521,10 +590,82 @@ test "zix http2 grpc: DispatchTask, spawn on a busy pool does not run the call i
     wait_release.store(false, .release);
     wait_saw_release.store(false, .release);
 
-    spawn(waitHandler, &stream, fds[1], opts, conn_mutex, std.testing.io);
+    var group: std.Io.Group = .init;
+    defer group.cancel(threaded.io());
+
+    spawn(waitHandler, &stream, fds[1], opts, conn_mutex, &group, std.testing.io);
     wait_release.store(true, .release);
-    waitStreamingDone(conn_mutex);
+    try group.await(threaded.io());
 
     try std.testing.expect(wait_saw_release.load(.acquire));
+}
+
+test "zix http2 grpc: DispatchTask, spawn without a free thread answers UNAVAILABLE" {
+    if (!isLinux()) return;
+
+    var fds: [2]std.posix.fd_t = undefined;
+    try pair.open(std.testing.io, &fds);
+    defer _ = std.posix.system.close(fds[0]);
+    defer _ = std.posix.system.close(fds[1]);
+
+    var body: [9]u8 = undefined;
+    const stream = testStream(&body);
+
+    const conn_mutex = try ConnMutex.create();
+    defer conn_mutex.release();
+
+    // No thread can start, the way a pool looks at its concurrent limit.
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{
+        .concurrent_limit = .nothing,
+    });
+    defer threaded.deinit();
+
+    const opts: ServeOpts = .{
+        .io = threaded.io(),
+    };
+
+    var group: std.Io.Group = .init;
+    defer group.cancel(threaded.io());
+
+    handler_calls.store(0, .monotonic);
+    spawn(countHandler, &stream, fds[1], opts, conn_mutex, &group, std.testing.io);
+
+    var buf: [512]u8 = undefined;
+    var scratch: [256]u8 = undefined;
+    const status = try readGrpcStatus(fds[0], &buf, &scratch);
+
+    try std.testing.expectEqualStrings("14", status);
+    try std.testing.expectEqual(@as(usize, 0), handler_calls.load(.monotonic));
+    try std.testing.expect(!conn_mutex.streamingActive());
+}
+
+test "zix http2 grpc: DispatchTask, spawn holds one conn_mutex reference per call" {
+    if (!isLinux()) return;
+
+    var fds: [2]std.posix.fd_t = undefined;
+    try pair.open(std.testing.io, &fds);
+    defer _ = std.posix.system.close(fds[0]);
+    defer _ = std.posix.system.close(fds[1]);
+
+    var body: [9]u8 = undefined;
+    const stream = testStream(&body);
+
+    const conn_mutex = try ConnMutex.create();
+    defer conn_mutex.release();
+
+    var group: std.Io.Group = .init;
+    defer group.cancel(std.testing.io);
+
+    wait_release.store(false, .release);
+    wait_saw_release.store(false, .release);
+
+    spawn(waitHandler, &stream, fds[1], .{}, conn_mutex, &group, std.testing.io);
+    const refs_running = conn_mutex.refs.load(.acquire);
+
+    wait_release.store(true, .release);
+    try group.await(std.testing.io);
+
+    try std.testing.expectEqual(@as(u32, 2), refs_running);
+    try std.testing.expectEqual(@as(u32, 1), conn_mutex.refs.load(.acquire));
 }
 

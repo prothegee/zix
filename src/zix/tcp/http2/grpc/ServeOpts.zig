@@ -53,7 +53,8 @@ tls_write_buf_initial: usize = 16 * 1024,
 logger: ?*Logger = null,
 /// Server handler budget in milliseconds. 0 disables it.
 handler_timeout_ms: u32 = 0,
-/// Pool that runs server-streaming calls. Null spawns one thread per call.
+/// Pool that runs server-streaming calls (serveConn). Null runs them on the
+/// worker io.
 io: ?std.Io = null,
 /// Gzip replies for a client that accepts gzip.
 compress: bool = false,

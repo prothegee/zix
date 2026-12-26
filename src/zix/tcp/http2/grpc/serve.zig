@@ -50,6 +50,7 @@ const window = @import("window.zig");
 const ConnMutex = @import("ConnMutex.zig");
 const ConnReader = @import("ConnReader.zig");
 const Context = @import("Context.zig");
+const DispatchTask = @import("DispatchTask.zig");
 const GrpcStatus = @import("status.zig").GrpcStatus;
 const Header = @import("../hpack/Header.zig");
 const HpackDecoder = @import("../hpack/HpackDecoder.zig");
@@ -175,6 +176,32 @@ fn hangupGoaway(
     lockedGoaway(conn_mutex, fd, last_stream_id, frame.ERR_PROTOCOL_ERROR);
 }
 
+/// End the streaming calls of this connection before the caller closes fd,
+/// so no call writes to a reused fd number.
+///
+/// Param:
+/// group - *std.Io.Group (the connection's streaming calls)
+/// group_io - std.Io (the io the calls were spawned on)
+/// conn_mutex - *ConnMutex (the connection write lock)
+/// fd - std.posix.fd_t (the connection)
+///
+/// Return:
+/// - void
+fn endStreaming(
+    group: *std.Io.Group,
+    group_io: std.Io,
+    conn_mutex: *ConnMutex,
+    fd: std.posix.fd_t,
+) void {
+    if (conn_mutex.streamingActive()) {
+        // Best effort: a call blocked in a socket write wakes with EPIPE. A
+        // socket the peer already reset reports NOTCONN.
+        _ = std.posix.system.shutdown(fd, std.posix.SHUT.RDWR);
+    }
+
+    group.cancel(group_io);
+}
+
 fn allocOrOom(comptime T: type, len: usize) Inner![]T {
     return std.heap.smp_allocator.alloc(T, len) catch |err| switch (err) {
         error.OutOfMemory => Error.ZixHttp2_GrpcServe_OutOfMemory,
@@ -219,6 +246,8 @@ fn serveLoop(
     defer allocator.free(scratches);
     const conn_mutex = try ConnMutex.create();
     defer conn_mutex.release();
+    var group: std.Io.Group = .init;
+    defer endStreaming(&group, DispatchTask.groupIo(opts, io), conn_mutex, fd);
 
     @memset(used, false);
     for (streams, 0..) |*stream, index| {
@@ -330,7 +359,15 @@ fn serveLoop(
                 stream.end_stream = (flags & frame.FLAG_END_STREAM) != 0;
 
                 if (stream.end_headers and stream.end_stream) {
-                    stream_dispatch.dispatchWhole(RouterType, stream, fd, opts, conn_mutex, io);
+                    stream_dispatch.dispatchWhole(
+                        RouterType,
+                        stream,
+                        fd,
+                        opts,
+                        conn_mutex,
+                        &group,
+                        io,
+                    );
                     used[slot] = false;
                 }
             },
@@ -358,7 +395,15 @@ fn serveLoop(
                 stream.end_headers = (flags & frame.FLAG_END_HEADERS) != 0;
 
                 if (stream.end_headers and stream.end_stream) {
-                    stream_dispatch.dispatchWhole(RouterType, stream, fd, opts, conn_mutex, io);
+                    stream_dispatch.dispatchWhole(
+                        RouterType,
+                        stream,
+                        fd,
+                        opts,
+                        conn_mutex,
+                        &group,
+                        io,
+                    );
                     used[slot] = false;
                 }
             },
@@ -404,7 +449,15 @@ fn serveLoop(
 
                 stream.end_stream = (flags & frame.FLAG_END_STREAM) != 0;
                 if (stream.end_stream) {
-                    stream_dispatch.dispatchWhole(RouterType, stream, fd, opts, conn_mutex, io);
+                    stream_dispatch.dispatchWhole(
+                        RouterType,
+                        stream,
+                        fd,
+                        opts,
+                        conn_mutex,
+                        &group,
+                        io,
+                    );
                     used[slot] = false;
                 }
             },
@@ -578,10 +631,36 @@ fn unaryHandler(req: *Request, res: *Response, _: *Context) anyerror!void {
     try res.finish(.OK, "");
 }
 
+/// Set when sleepStreamHandler saw the connection cancel it.
+var tl_stream_canceled: std.atomic.Value(bool) = .init(false);
+
+/// Set when sleepStreamHandler returned.
+var tl_stream_done: std.atomic.Value(bool) = .init(false);
+
+/// A streaming call that runs for 5 seconds unless it is canceled.
+fn sleepStreamHandler(_: *Request, res: *Response, ctx: *Context) anyerror!void {
+    defer tl_stream_done.store(true, .release);
+
+    ctx.io.sleep(.fromSeconds(5), .awake) catch |err| switch (err) {
+        error.Canceled => {
+            tl_stream_canceled.store(true, .release);
+
+            return err;
+        },
+    };
+
+    try res.finish(.OK, "");
+}
+
 const TestRouter = router.Router(&[_]router.Route{
     .{
         .path = "/svc.Svc/Unary",
         .handler = unaryHandler,
+    },
+    .{
+        .path = "/svc.Svc/Sleep",
+        .handler = sleepStreamHandler,
+        .is_server_streaming = true,
     },
 });
 
@@ -748,6 +827,37 @@ test "zix http2 grpc: serve, serveConn prior knowledge answers one call" {
     try std.testing.expectEqual(@as(usize, 1), tally.settings);
     try std.testing.expectEqual(@as(usize, 1), tally.data_frames);
     try std.testing.expectEqual(@as(usize, 1), tally.status_ok);
+}
+
+test "zix http2 grpc: serve, serveConn ends a streaming call before it returns" {
+    if (!isLinux()) return;
+
+    var fds: [2]std.posix.fd_t = undefined;
+    try pair.open(std.testing.io, &fds);
+    defer _ = std.posix.system.close(fds[0]);
+    defer _ = std.posix.system.close(fds[1]);
+
+    var block: [128]u8 = undefined;
+    const head = try encodeHead(&block, "/svc.Svc/Sleep", null);
+    var body_buf: [16]u8 = undefined;
+    const body = grpcBody(&body_buf, "ping");
+
+    try writeAllTo(fds[0], frame.PREFACE);
+    try writeFrameTo(fds[0], frame.FRAME_TYPE_SETTINGS, 0, 0, "");
+    try writeFrameTo(fds[0], frame.FRAME_TYPE_HEADERS, frame.FLAG_END_HEADERS, 1, head);
+    try writeFrameTo(fds[0], frame.FRAME_TYPE_DATA, frame.FLAG_END_STREAM, 1, body);
+    shutdownWrite(fds[0]);
+
+    tl_stream_canceled.store(false, .release);
+    tl_stream_done.store(false, .release);
+
+    const started = std.Io.Clock.awake.now(std.testing.io);
+    serveConn(TestRouter, fds[1], .{}, std.testing.io);
+    const took = started.durationTo(std.Io.Clock.awake.now(std.testing.io));
+
+    try std.testing.expect(tl_stream_done.load(.acquire));
+    try std.testing.expect(tl_stream_canceled.load(.acquire));
+    try std.testing.expect(took.toMilliseconds() < 2000);
 }
 
 test "zix http2 grpc: serve, serveConn bad preface gets GOAWAY" {

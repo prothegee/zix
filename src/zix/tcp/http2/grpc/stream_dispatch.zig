@@ -135,6 +135,7 @@ pub fn dispatchInline(
 /// fd - std.posix.fd_t (the connection)
 /// opts - ServeOpts (serve knobs carried to the call)
 /// conn_mutex - *ConnMutex (the connection write lock)
+/// group - *std.Io.Group (the connection's streaming calls)
 /// io - std.Io (the worker io, carried on Context)
 ///
 /// Return:
@@ -145,12 +146,13 @@ pub fn dispatchStream(
     fd: std.posix.fd_t,
     opts: ServeOpts,
     conn_mutex: *ConnMutex,
+    group: *std.Io.Group,
     io: std.Io,
 ) void {
     const call_path = path.headerPath(stream.headerList());
 
     if (router.routeIsStreaming(RouterType.route_slice, call_path)) {
-        DispatchTask.spawn(RouterType.dispatch, stream, fd, opts, conn_mutex, io);
+        DispatchTask.spawn(RouterType.dispatch, stream, fd, opts, conn_mutex, group, io);
     } else {
         dispatchInline(RouterType.dispatch, stream, fd, opts, conn_mutex, io);
     }
@@ -166,6 +168,7 @@ pub fn dispatchStream(
 /// fd - std.posix.fd_t (the connection)
 /// opts - ServeOpts (serve knobs carried to the call)
 /// conn_mutex - *ConnMutex (the connection write lock)
+/// group - *std.Io.Group (the connection's streaming calls)
 /// io - std.Io (the worker io, carried on Context)
 ///
 /// Return:
@@ -176,6 +179,7 @@ pub fn dispatchWhole(
     fd: std.posix.fd_t,
     opts: ServeOpts,
     conn_mutex: *ConnMutex,
+    group: *std.Io.Group,
     io: std.Io,
 ) void {
     if (!stream_body.isWhole(stream.headerList(), stream.body_len)) {
@@ -187,7 +191,7 @@ pub fn dispatchWhole(
         return;
     }
 
-    dispatchStream(RouterType, stream, fd, opts, conn_mutex, io);
+    dispatchStream(RouterType, stream, fd, opts, conn_mutex, group, io);
 }
 
 // --------------------------------------------------------- //
@@ -304,8 +308,11 @@ test "zix http2 grpc: stream_dispatch, dispatchWhole resets a short body" {
     const conn_mutex = try ConnMutex.create();
     defer conn_mutex.release();
 
+    var group: std.Io.Group = .init;
+    defer group.cancel(std.testing.io);
+
     unary_calls.store(0, .monotonic);
-    dispatchWhole(TestRouter, &stream, fds[1], .{}, conn_mutex, std.testing.io);
+    dispatchWhole(TestRouter, &stream, fds[1], .{}, conn_mutex, &group, std.testing.io);
 
     var reply: [64]u8 = undefined;
     const got = try std.posix.read(fds[0], &reply);
@@ -333,8 +340,11 @@ test "zix http2 grpc: stream_dispatch, dispatchWhole serves a whole body" {
     const conn_mutex = try ConnMutex.create();
     defer conn_mutex.release();
 
+    var group: std.Io.Group = .init;
+    defer group.cancel(std.testing.io);
+
     unary_calls.store(0, .monotonic);
-    dispatchWhole(TestRouter, &stream, fds[1], .{}, conn_mutex, std.testing.io);
+    dispatchWhole(TestRouter, &stream, fds[1], .{}, conn_mutex, &group, std.testing.io);
 
     try std.testing.expectEqual(@as(usize, 1), unary_calls.load(.monotonic));
 }
@@ -354,12 +364,15 @@ test "zix http2 grpc: stream_dispatch, streaming route runs on a task" {
     const conn_mutex = try ConnMutex.create();
     defer conn_mutex.release();
 
+    var group: std.Io.Group = .init;
+    defer group.cancel(std.testing.io);
+
     streaming_calls.store(0, .monotonic);
-    dispatchStream(TestRouter, &stream, fds[1], .{}, conn_mutex, std.testing.io);
+    dispatchStream(TestRouter, &stream, fds[1], .{}, conn_mutex, &group, std.testing.io);
 
     var reply: [256]u8 = undefined;
     _ = try std.posix.read(fds[0], &reply);
-    while (conn_mutex.streamingActive()) std.atomic.spinLoopHint();
+    try group.await(std.testing.io);
 
     try std.testing.expectEqual(@as(usize, 1), streaming_calls.load(.monotonic));
 }
