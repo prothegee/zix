@@ -57,9 +57,9 @@ dispatch_model: DispatchModel,
 /// worker, but each open SSE or WebSocket connection holds one until it ends.
 workers: usize = 0,
 /// Worker thread stack in bytes for .EPOLL and .URING. Demand-paged, so RSS only
-/// grows with the depth a handler uses. Not applied yet: workers still spawn with
-/// the Zig default stack (16 MiB).
+/// grows with the depth a handler uses. Raise it for a handler with large locals.
 worker_stack_size_bytes: usize = 1 * 1024 * 1024,
+/// The floor of that stack while compress is on, the codecs run deeper.
 compress_worker_stack_size_bytes: usize = 2 * 1024 * 1024,
 kernel_backlog: u31 = 1 * 1024,
 /// Per-handler budget in milliseconds. 0 disables it. Handlers check it with
@@ -117,6 +117,17 @@ const Self = @This();
 /// - usize (max_recv_buf, or BUF_SIZE when max_recv_buf is 0)
 pub fn recvBufSize(self: Self) usize {
     return if (self.max_recv_buf == 0) BUF_SIZE else self.max_recv_buf;
+}
+
+/// The stack of each .EPOLL and .URING worker thread.
+///
+/// Return:
+/// - usize (worker_stack_size_bytes, raised to compress_worker_stack_size_bytes when
+///   compress is on)
+pub fn workerStackSize(self: Self) usize {
+    if (!self.compress) return self.worker_stack_size_bytes;
+
+    return @max(self.worker_stack_size_bytes, self.compress_worker_stack_size_bytes);
 }
 
 /// The buffer size a WebSocket connection uses after the upgrade.
@@ -228,6 +239,22 @@ test "zix http1: Config, recvBufSize falls back on zero" {
     config.max_recv_buf = 0;
 
     try std.testing.expectEqual(BUF_SIZE, config.recvBufSize());
+}
+
+test "zix http1: Config, workerStackSize is the worker stack without compression" {
+    var config = testConfig();
+    config.worker_stack_size_bytes = 3 * 1024 * 1024;
+
+    try std.testing.expectEqual(@as(usize, 3 * 1024 * 1024), config.workerStackSize());
+}
+
+test "zix http1: Config, workerStackSize takes the compression floor" {
+    var config = testConfig();
+    config.compress = true;
+    try std.testing.expectEqual(@as(usize, 2 * 1024 * 1024), config.workerStackSize());
+
+    config.worker_stack_size_bytes = 4 * 1024 * 1024;
+    try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024), config.workerStackSize());
 }
 
 test "zix http1: Config, wsRecvBufSize returns ws_recv_buf" {

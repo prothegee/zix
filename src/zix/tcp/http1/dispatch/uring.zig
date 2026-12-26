@@ -1530,7 +1530,9 @@ pub fn run(config: Config, handler_fn: HandlerFn) Error!void {
     var spawned: usize = 0;
     while (spawned < workers) : (spawned += 1) {
         threads[spawned] = std.Thread.spawn(
-            .{},
+            .{
+                .stack_size = config.workerStackSize(),
+            },
             workerMain,
             .{WorkerCtx{
                 .config = config,
