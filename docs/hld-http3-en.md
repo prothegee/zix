@@ -68,7 +68,7 @@ src/zix/udp/http3
 |___/dispatch
 |   |___UringTx.zig          (double-buffered send batch of one ring worker)
 |   |___WorkerCtx.zig        (config, socket, index, and stop flags of one epoll or uring worker)
-|   |___WorkerState.zig      (connection table and reassembly pool of one worker)
+|   |___WorkerState.zig      (connection table and pools of one worker)
 |   |___async.zig            (.ASYNC: one worker on the calling thread, every platform)
 |   |___epoll.zig            (.EPOLL: per-core SO_REUSEPORT workers, Linux)
 |   |___uring.zig            (.URING: per-core io_uring workers, Linux)
@@ -318,7 +318,7 @@ The completion here is a struct fill, not a socket write, which is what separate
 - The auto-500 body is empty. `zix.Http1` and `zix.Http2` write a `text/plain` body reading `Internal Server Error`, this engine sends the status alone.
 - There is no failed-send case. `res.send` only fills the struct and returns `void`, so a handler cannot fail to send the way `try res.send(...)` can on a TCP engine, and every error that reaches `invokeHandler` is decided purely by `res.sent`.
 
-One other `500` comes from the engine itself rather than from a handler error: a body too large for one packet needs a send-stream slot, and when the connection has none free the request is answered `500` with an empty body (packed like a small response). There are 64 slots per connection (`Connection.MAX_SEND_STREAMS`, fixed, not a config field), so a client that keeps many large responses in flight can see it.
+One other `500` comes from the engine itself rather than from a handler error: a body too large for one packet needs a send-stream slot, and when the connection has none free the request is answered `500` with an empty body (packed like a small response). There are 128 slots per connection (`Connection.MAX_SEND_STREAMS`, fixed, not a config field), and a client is never granted more concurrent requests than that: `max_streams` past 128 is capped, and a stream still being answered keeps its credit. So a client that respects MAX_STREAMS does not see this `500`.
 
 ---
 
@@ -439,8 +439,9 @@ The QPACK dynamic table is fully implemented and tested but not wired into the s
 The 1-RTT send path respects the client's advertised limits and a real NewReno congestion controller.
 
 - Flow control, send side: the server reads the client's `initial_max_data` and `initial_max_stream_data_bidi_local` from its transport parameters and never sends response bytes past them.
-- Flow control, receive side: both one-time handshake budgets the server advertises are rolled forward as the client spends them, MAX_STREAMS for the bidirectional stream count and MAX_DATA for the connection-wide request bytes. Each grant rides a reply once consumption crosses half its window, so a long-lived connection never stalls on stream credit and never deadlocks once the byte budget (`initial_max_data`) is spent.
-- Loss recovery (RFC 9002): an RTT estimator, packet-reordering and time thresholds, a Probe Timeout with backoff, and a NewReno congestion window. A large response body is pumped across many 1-RTT packets bounded by the congestion window.
+- Flow control, receive side: both one-time handshake budgets the server advertises are rolled forward as the client spends them, MAX_STREAMS for the bidirectional stream count and MAX_DATA for the connection-wide request bytes. A request stream still being answered or assembled keeps its credit, so a client never has more than `max_streams` open at once (at most 128). Each grant rides a reply once consumption crosses half its window, so a long-lived connection never stalls on stream credit and never deadlocks once the byte budget (`initial_max_data`) is spent.
+- Loss recovery (RFC 9002): an RTT estimator, packet-reordering and time thresholds, a Probe Timeout with backoff, and a NewReno congestion window. A large response body is pumped across many 1-RTT packets bounded by the congestion window, and the pump stops while every slot of the sent-range ring is still unacknowledged. A coalesced packet (small responses, credit, SETTINGS) is copied into a per-worker pool until it is acknowledged, and goes out again when it is lost.
+- Handshake: the flight is split over as many Handshake packets as the certificate chain needs. Past the 3x budget of an unvalidated address (RFC 9000 8.1) the rest waits until the client sends more. A lost Handshake packet is not resent by the server.
 
 Detail lives in [`docs/lld-http3-en.md`](lld-http3-en.md).
 
