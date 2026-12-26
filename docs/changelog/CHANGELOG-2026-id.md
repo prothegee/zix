@@ -140,9 +140,6 @@ __**Update:**__
       sudah diterima tetapi belum diterapkan.
     - `max_entries` dan `max_value_bytes` diganti dengan `cache_max_entries` dan
       `cache_max_value_bytes`.
-    - Default `worker_stack_size_bytes` adalah 1 MiB (sebelumnya 512 KiB). Perbaikan: server
-      dengan `tls` di `.EPOLL` atau `.URING` melewati batas stack worker-nya dan crash saat
-      beban tinggi. Config yang menyetel 512 KiB sendiri masih bisa mengalaminya.
     - `.ASYNC` melayani di grup tetap `workers` thread (0 = cpu_count, dulu diabaikan) dan
       memarkir koneksi keep-alive idle di `epoll` atau `kqueue`, tanpa memegang thread:
         - Perbaikan: memori bocor di setiap koneksi yang diterima, dan koneksi idle bisa
@@ -156,6 +153,16 @@ __**Update:**__
         - Breaking: `ZixHttp1_Server_AcceptFailed` dihapus, dan
           `ZixHttp1_Server_AsyncSetupFailed` baru.
         - Koneksi SSE atau WebSocket memegang satu worker sampai selesai.
+    - `.ASYNC` dengan `tls` melayani di jenis `workers` dan park yang sama:
+        - Perbaikan: memori bocor di setiap koneksi TLS, dan koneksi TLS yang terbuka bisa
+          membuat koneksi baru menunggu begitu semua thread pool terpakai.
+        - Perbaikan: error accept TLS diulang seketika tanpa log, dan meng-cancel `run()` tidak
+          pernah menghentikan server TLS.
+        - Perbaikan: response TLS 1.2 sebesar 16 KiB atau lebih tidak sampai.
+        - Perbaikan: client TLS 1.3 yang butuh HelloRetryRequest ditolak saat mengirim
+          ChangeCipherSpec sebelum hello keduanya.
+    - `.EPOLL` dan `.URING` juga melayani TLS 1.2 dan menjawab dengan HelloRetryRequest, dan
+      handshake yang ditolak mendapat alert sesuai sebabnya (dulu selalu handshake_failure).
     - `.EPOLL` dan `.URING` memasang `send_date_header`, `max_response_headers`,
       `handler_timeout_ms`, `max_request_body`, dan `large_body_recv_buf` per worker.
       Buffer per koneksi mengikuti `max_recv_buf` (sebelumnya tetap 16 KiB).
@@ -285,6 +292,9 @@ __**Update:**__
       fallback ke `.EPOLL`).
     - `.EPOLL` dan `.URING` mem-bind semua listener worker sebelum worker mana pun mulai,
       sehingga kegagalan bind kembali dari `run()`.
+    - Default `worker_stack_size_bytes` adalah 1 MiB (sebelumnya 512 KiB). Perbaikan: server
+      dengan `tls` di `.EPOLL` atau `.URING` melewati batas stack worker-nya dan crash saat
+      beban tinggi. Config yang menyetel 512 KiB sendiri masih bisa mengalaminya.
     - `.ASYNC` melayani di grup tetap `workers` thread (0 = cpu_count, dulu diabaikan) lewat
       state koneksi yang sama dengan `.EPOLL`, dan memarkir koneksi idle di `epoll` atau
       `kqueue`, tanpa memegang thread:
@@ -302,6 +312,16 @@ __**Update:**__
           membatasi sebuah stream.
         - `ZixHttp2_Server_AsyncSetupFailed` dan `ZixHttp2_GrpcServer_AsyncSetupFailed`
           baru.
+    - `.ASYNC` dengan `tls` melayani di jenis `workers` dan park yang sama:
+        - Perbaikan: memori bocor di setiap koneksi TLS, dan koneksi TLS yang terbuka bisa
+          membuat koneksi baru menunggu begitu semua thread pool terpakai.
+        - Perbaikan: hampir semua error accept menghentikan listener TLS, dan meng-cancel
+          `run()` melaporkan kegagalan.
+        - Perbaikan: response TLS 1.2 sebesar 16 KiB atau lebih tidak sampai.
+        - Perbaikan: client TLS 1.3 yang butuh HelloRetryRequest ditolak saat mengirim
+          ChangeCipherSpec sebelum hello keduanya.
+    - `.EPOLL` dan `.URING` juga melayani TLS 1.2 dan menjawab dengan HelloRetryRequest, dan
+      handshake yang ditolak mendapat alert sesuai sebabnya (dulu selalu handshake_failure).
     - `zix.Grpc.serveConn` menjalankan setiap panggilan server-streaming di grup milik
       koneksi:
         - Perbaikan: memori bocor di setiap panggilan server-streaming, dan sebuah panggilan

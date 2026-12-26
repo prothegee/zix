@@ -149,6 +149,16 @@ __**Update:**__
         - Breaking: `ZixHttp1_Server_AcceptFailed` is removed, and
           `ZixHttp1_Server_AsyncSetupFailed` is new.
         - An SSE or WebSocket connection holds one worker until it ends.
+    - `.ASYNC` with `tls` serves on the same kind of `workers` and park:
+        - Fixed: memory leaked on every TLS connection, and open TLS connections could keep new
+          ones waiting once every pool thread was taken.
+        - Fixed: a TLS accept error was retried at once with no log, and canceling `run()` never
+          stopped a TLS server.
+        - Fixed: a TLS 1.2 response of 16 KiB or more did not arrive.
+        - Fixed: a TLS 1.3 client that needed a HelloRetryRequest was refused when it sent a
+          ChangeCipherSpec before its second hello.
+    - `.EPOLL` and `.URING` also serve TLS 1.2 and answer with a HelloRetryRequest, and a refused
+      handshake gets the alert for its cause (was always handshake_failure).
     - `.EPOLL` and `.URING` install `send_date_header`, `max_response_headers`,
       `handler_timeout_ms`, `max_request_body`, and `large_body_recv_buf` per worker.
       The per-connection buffer follows `max_recv_buf` (was a fixed 16 KiB).
@@ -297,6 +307,16 @@ __**Update:**__
           `handler_timeout_ms` to bound a stream.
         - `ZixHttp2_Server_AsyncSetupFailed` and `ZixHttp2_GrpcServer_AsyncSetupFailed` are
           new.
+    - `.ASYNC` with `tls` serves on the same kind of `workers` and park:
+        - Fixed: memory leaked on every TLS connection, and open TLS connections could keep new
+          ones waiting once every pool thread was taken.
+        - Fixed: almost any accept error ended the TLS listener, and canceling `run()` reported
+          a failure.
+        - Fixed: a TLS 1.2 response of 16 KiB or more did not arrive.
+        - Fixed: a TLS 1.3 client that needed a HelloRetryRequest was refused when it sent a
+          ChangeCipherSpec before its second hello.
+    - `.EPOLL` and `.URING` also serve TLS 1.2 and answer with a HelloRetryRequest, and a refused
+      handshake gets the alert for its cause (was always handshake_failure).
     - `zix.Grpc.serveConn` runs each server-streaming call in a group owned by the
       connection:
         - Fixed: memory leaked on every server-streaming call, and a call could run on the
