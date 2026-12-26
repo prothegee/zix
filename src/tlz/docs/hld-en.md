@@ -60,6 +60,7 @@ Every directory below holds the records (one PascalCase file each) of the functi
 | `openssl/` | Optional OpenSSL backend: `Context` (SSL_CTX), `Connection` (SSL over a memory BIO pair), `client.zig`, the error queue reader, and `c.zig` (the only C importer) |
 | `crypto/certificate.zig`, `crypto/certificate/` | Certificate, CertificateVerify, and Finished builders, the `SigningKey` |
 | `crypto/cert_verify.zig`, `crypto/cert_verify/` | Peer chain (RFC 5280) and hostname or IP identity (RFC 6125) |
+| `crypto/cert_list.zig` | Walks the intermediates kept back to back as DER |
 | `crypto/pem.zig` | PEM to DER, ECDSA SEC1 scalar and Ed25519 PKCS#8 seed extraction |
 | `crypto/rsa.zig`, `crypto/rsa/` | RSA signing: key parse, PKCS#1 v1.5 and PSS, the CRT sign |
 | `crypto/montgomery.zig`, `crypto/montgomery/` | Constant-time Montgomery arithmetic for the RSA CRT sign, with an ADX asm body on x86_64 |
