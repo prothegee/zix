@@ -292,8 +292,50 @@ fn isLinux() bool {
     return false;
 }
 
+/// Set by the test once spawn has returned.
+var wait_release = std.atomic.Value(bool).init(false);
+
+/// Set by waitHandler when it saw wait_release before it gave up.
+var wait_saw_release = std.atomic.Value(bool).init(false);
+
+/// Wait up to one second for wait_release, then finish the call.
+fn waitHandler(_: *Request, res: *Response, ctx: *Context) anyerror!void {
+    var round: usize = 0;
+    while (round < 100) : (round += 1) {
+        if (wait_release.load(.acquire)) {
+            wait_saw_release.store(true, .release);
+
+            break;
+        }
+
+        try ctx.io.sleep(.fromMilliseconds(10), .awake);
+    }
+
+    try res.finish(.OK, "");
+}
+
 fn newTask() !*Self {
     return std.testing.allocator.create(Self);
+}
+
+/// A finished stream on stream 1 that carries one gRPC message.
+fn testStream(body: *[9]u8) Stream {
+    prefix.writeGrpcPrefix(body[0..prefix.PREFIX_LEN], false, 4);
+    @memcpy(body[prefix.PREFIX_LEN..], "ping");
+
+    var stream: Stream = .{
+        .body = body,
+        .body_len = body.len,
+    };
+    stream.open(1);
+    stream.body_len = body.len;
+
+    return stream;
+}
+
+/// Spin until every streaming call of conn_mutex has ended.
+fn waitStreamingDone(conn_mutex: *ConnMutex) void {
+    while (conn_mutex.streamingActive()) std.atomic.spinLoopHint();
 }
 
 test "zix http2 grpc: DispatchTask, copyHeaders points headers at the copy" {
@@ -423,5 +465,66 @@ test "zix http2 grpc: DispatchTask, spawn runs the handler on a thread" {
     while (conn_mutex.streamingActive()) std.atomic.spinLoopHint();
 
     try std.testing.expect(std.mem.indexOf(u8, reply[0..total], "ping") != null);
+}
+
+test "zix http2 grpc: DispatchTask, spawn on a pool frees its task" {
+    if (!isLinux()) return;
+
+    var fds: [2]std.posix.fd_t = undefined;
+    try pair.open(std.testing.io, &fds);
+    defer _ = std.posix.system.close(fds[0]);
+    defer _ = std.posix.system.close(fds[1]);
+
+    var body: [9]u8 = undefined;
+    const stream = testStream(&body);
+
+    const conn_mutex = try ConnMutex.create();
+    defer conn_mutex.release();
+
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{
+        .async_limit = .limited(2),
+    });
+    defer threaded.deinit();
+
+    const opts: ServeOpts = .{
+        .io = threaded.io(),
+    };
+
+    spawn(echoHandler, &stream, fds[1], opts, conn_mutex, std.testing.io);
+    waitStreamingDone(conn_mutex);
+}
+
+test "zix http2 grpc: DispatchTask, spawn on a busy pool does not run the call inline" {
+    if (!isLinux()) return;
+
+    var fds: [2]std.posix.fd_t = undefined;
+    try pair.open(std.testing.io, &fds);
+    defer _ = std.posix.system.close(fds[0]);
+    defer _ = std.posix.system.close(fds[1]);
+
+    var body: [9]u8 = undefined;
+    const stream = testStream(&body);
+
+    const conn_mutex = try ConnMutex.create();
+    defer conn_mutex.release();
+
+    // No free pool slot, the way a pool looks when every worker is busy.
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{
+        .async_limit = .nothing,
+    });
+    defer threaded.deinit();
+
+    const opts: ServeOpts = .{
+        .io = threaded.io(),
+    };
+
+    wait_release.store(false, .release);
+    wait_saw_release.store(false, .release);
+
+    spawn(waitHandler, &stream, fds[1], opts, conn_mutex, std.testing.io);
+    wait_release.store(true, .release);
+    waitStreamingDone(conn_mutex);
+
+    try std.testing.expect(wait_saw_release.load(.acquire));
 }
 
