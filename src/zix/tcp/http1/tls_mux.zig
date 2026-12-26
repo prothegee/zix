@@ -18,7 +18,8 @@
 //! WebSocket and SSE run in the same loop through the connection stream sink.
 //! The connection machinery (ConnTable, onReadable, acceptAll) is public so the
 //! dual-listener loop can host TLS connections next to cleartext ones.
-//! TLS 1.3 only. The .ASYNC path (tls_serve) also serves TLS 1.2.
+//! The .ASYNC workers (dispatch/async.zig) serve their TLS connections with
+//! onReadable too, without an epoll instance of their own.
 //!
 //! ---------------------------------------------------------
 //!
@@ -55,6 +56,7 @@ const WsFrameFn = @import("websocket/frame_fn.zig").WsFrameFn;
 const tls_serve = @import("tls_serve.zig");
 const TlsConn = @import("tls_mux/TlsConn.zig");
 const WorkerCtx = @import("tls_mux/WorkerCtx.zig");
+const Session = @import("../../tls/tls_session.zig").Session;
 const tls_conn = @import("../../multiplexers/tls_conn.zig");
 const cpu_affinity = @import("../../multiplexers/cpu_affinity.zig");
 
@@ -74,7 +76,7 @@ const TLS_READ_STAGING_SIZE: usize = tls_conn.READ_STAGING_SIZE;
 const TLS_PLAIN_STAGING_SIZE: usize = 32 * 1024;
 
 /// Sealed staging: every record a full-size response takes.
-const TLS_SEALED_OUT_SIZE: usize = tlz.sealedLen(RESPONSE_BUF_SIZE);
+const TLS_SEALED_OUT_SIZE: usize = Session.sealedLen(RESPONSE_BUF_SIZE);
 
 /// Data word of the listener in a TLS-only worker. No fd reaches it.
 const LISTENER_DATA: u64 = tls_conn.TLS_EVENT_TAG - 1;
@@ -139,9 +141,8 @@ fn sendPlain(conn: *TlsConn, plaintext: []const u8) bool {
 /// Answer with a status-only response and close once it is flushed.
 fn refuse(conn: *TlsConn, answer: []const u8) bool {
     _ = sendPlain(conn, answer);
-    conn.transport.wclose = true;
 
-    return true;
+    return closeNotify(conn);
 }
 
 /// Send close_notify and close once it is flushed.
@@ -333,7 +334,8 @@ fn serveBuffered(conn: *TlsConn, payload_buf: []u8, out_buf: []u8) bool {
                 _ = ws_pending.take();
 
                 // Nothing reached the wire yet, so it can still carry a status.
-                if (!stream_sink.wrote) _ = sendPlain(conn, INTERNAL_ERROR);
+                if (!stream_sink.wrote) return refuse(conn, INTERNAL_ERROR);
+
                 conn.transport.wclose = true;
 
                 return true;
@@ -356,7 +358,8 @@ fn serveBuffered(conn: *TlsConn, payload_buf: []u8, out_buf: []u8) bool {
             return pumpFrames(conn, pending.on_frame, payload_buf, out_buf);
         }
 
-        if (!head.keep_alive) return closeNotify(conn);
+        const stream_ended = result.streamed and conn.close_after_stream;
+        if (!head.keep_alive or stream_ended) return closeNotify(conn);
     }
 
     return true;
@@ -541,20 +544,28 @@ pub fn onCiphertext(conn: *TlsConn, cipher: []const u8, payload_buf: []u8, out_b
 
     if (fed.to_send.len > 0 and !conn.transport.sendRaw(fed.to_send)) return false;
 
-    if (fed.outcome == .CLOSE) {
+    if (fed.plaintext.len > 0) {
+        const keep = if (conn.ws) |on_frame|
+            feedFrames(conn, on_frame, fed.plaintext, payload_buf, out_buf)
+        else
+            feedRequests(conn, fed.plaintext, payload_buf, out_buf);
+        if (!keep) return false;
+        if (conn.transport.wclose) return true;
+    }
+
+    switch (fed.outcome) {
+        .OK,
+        .ESTABLISHED,
+        => {},
+        .PEER_CLOSED => {
+            _ = hangupAnswer(conn);
+            conn.transport.wclose = true;
+        },
         // Kept only to flush a final alert.
-        conn.transport.wclose = true;
-
-        return true;
+        .CLOSE => conn.transport.wclose = true,
     }
 
-    if (fed.plaintext.len == 0) return true;
-
-    if (conn.ws) |on_frame| {
-        return feedFrames(conn, on_frame, fed.plaintext, payload_buf, out_buf);
-    }
-
-    return feedRequests(conn, fed.plaintext, payload_buf, out_buf);
+    return true;
 }
 
 /// Handle a readable connection: read what the session can take, feed it.
@@ -572,16 +583,17 @@ pub fn onReadable(conn: *TlsConn, payload_buf: []u8, out_buf: []u8) bool {
         const room = conn.transport.tls.readRoom();
         if (room == 0) return false;
 
-        const rc = linux.read(conn.transport.fd, &cipher, @min(cipher.len, room));
-        switch (linux.errno(rc)) {
+        const rc = std.posix.system.read(conn.transport.fd, &cipher, @min(cipher.len, room));
+        switch (std.posix.errno(rc)) {
             .SUCCESS => if (rc == 0) return hangupAnswer(conn),
             .INTR => continue,
             .AGAIN => return true,
             else => return false,
         }
 
-        if (!onCiphertext(conn, cipher[0..rc], payload_buf, out_buf)) return false;
+        if (!onCiphertext(conn, cipher[0..@intCast(rc)], payload_buf, out_buf)) return false;
         if (conn.transport.wclose) return conn.transport.want_out;
+        if (conn.transport.readsPaused()) return true;
     }
 }
 

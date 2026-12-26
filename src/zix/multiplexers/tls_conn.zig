@@ -51,6 +51,11 @@ pub const TLS_EVENT_TAG: u64 = 1 << 63;
 /// First size of the per-connection outbound ciphertext buffer, grown on demand.
 pub const WRITE_BUF_INITIAL: usize = 16 * 1024;
 
+/// Transport.stage_max of a loop with a few workers that park connections. A
+/// response up to this size never holds a worker, a longer one makes its handler
+/// wait for a slow peer instead of filling memory.
+pub const PARKED_STAGE_MAX: usize = 256 * 1024;
+
 /// The TLS byte transport of one multiplexed connection.
 pub const Transport = @import("tls_conn/Transport.zig");
 

@@ -39,8 +39,14 @@ const std = @import("std");
 pub const Phase = enum {
     /// Waiting for the ClientHello.
     HELLO,
-    /// Server flight sent, waiting for the client Finished.
+    /// HelloRetryRequest sent, waiting for the second ClientHello.
+    RETRY,
+    /// TLS 1.3 server flight sent, waiting for the client Finished.
     FINISHED,
+    /// TLS 1.2 first flight sent, waiting for the ClientKeyExchange.
+    KEY_EXCHANGE,
+    /// TLS 1.2 key exchange read, waiting for the client Finished.
+    FINISHED_12,
     /// Handshake done, application records flow.
     ESTABLISHED,
     /// Closed after an alert, a protocol error, or an overflow.
@@ -57,7 +63,7 @@ test "zix tls: phase, a fresh session starts at HELLO" {
     try std.testing.expect(phase != .ESTABLISHED);
 }
 
-test "zix tls: phase, has four states" {
-    try std.testing.expectEqual(@as(usize, 4), @typeInfo(Phase).@"enum".field_names.len);
+test "zix tls: phase, has seven states" {
+    try std.testing.expectEqual(@as(usize, 7), @typeInfo(Phase).@"enum".field_names.len);
 }
 

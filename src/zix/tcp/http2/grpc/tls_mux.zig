@@ -18,8 +18,8 @@
 //! connection. Writes never block: on EAGAIN the ciphertext is staged and
 //! EPOLLOUT is armed. The connection machinery (ConnTable, onCiphertext,
 //! acceptAll) is public so the dual-listener loops host TLS connections next
-//! to cleartext ones. TLS 1.3 only. The .ASYNC path (tls_serve) also serves
-//! TLS 1.2.
+//! to cleartext ones. The .ASYNC workers (dispatch/async.zig) serve their TLS
+//! connections with onReadable too, without an epoll instance of their own.
 //!
 //! ---------------------------------------------------------
 //!
@@ -47,6 +47,7 @@ const writer = @import("../writer.zig");
 const MuxConn = @import("mux/MuxConn.zig");
 const TlsConn = @import("tls_mux/TlsConn.zig");
 const WorkerCtx = @import("tls_mux/WorkerCtx.zig");
+const Session = @import("../../../tls/tls_session.zig").Session;
 const tls_conn = @import("../../../multiplexers/tls_conn.zig");
 const cpu_affinity = @import("../../../multiplexers/cpu_affinity.zig");
 
@@ -69,7 +70,7 @@ const TLS_PLAIN_STAGING_SIZE: usize = 32 * 1024;
 const TLS_SEND_STAGING_SIZE: usize = 32 * 1024;
 
 /// One sealed record: a full plaintext record plus its AEAD overhead.
-const TLS_SEALED_RECORD_SIZE: usize = tlz.sealedLen(tlz.MAX_PLAINTEXT);
+const TLS_SEALED_RECORD_SIZE: usize = Session.sealedLen(tlz.MAX_PLAINTEXT);
 
 /// Data word of the listener in a TLS-only worker. No fd reaches it.
 const LISTENER_DATA: u64 = tls_conn.TLS_EVENT_TAG - 1;
@@ -351,7 +352,7 @@ pub fn onCiphertext(comptime RouterType: type, conn: *TlsConn, cipher: []const u
 
     if (fed.to_send.len > 0 and !conn.transport.sendRaw(fed.to_send)) return false;
 
-    if (fed.outcome == .ESTABLISHED) {
+    if (conn.mux == null and conn.transport.tls.established) {
         if (!conn.transport.tls.alpnIsH2()) return false;
 
         conn.mux = MuxConn.init(conn.transport.fd, conn.opts, conn.io) catch |err| switch (err) {
@@ -359,18 +360,22 @@ pub fn onCiphertext(comptime RouterType: type, conn: *TlsConn, cipher: []const u
         };
     }
 
-    if (fed.outcome == .CLOSE) {
-        // Kept only to flush a final alert.
-        conn.transport.wclose = true;
-
-        return true;
+    if (fed.plaintext.len > 0) {
+        const mux = conn.mux orelse return false;
+        if (!feedMux(RouterType, conn, mux, fed.plaintext)) return false;
     }
 
-    if (fed.plaintext.len == 0) return true;
+    switch (fed.outcome) {
+        .OK,
+        .ESTABLISHED,
+        => {},
+        // Kept only to flush the last answers or a final alert.
+        .PEER_CLOSED,
+        .CLOSE,
+        => conn.transport.wclose = true,
+    }
 
-    const mux = conn.mux orelse return false;
-
-    return feedMux(RouterType, conn, mux, fed.plaintext);
+    return true;
 }
 
 /// Handle a readable connection: read what the session can take, feed it.
@@ -388,16 +393,17 @@ pub fn onReadable(comptime RouterType: type, conn: *TlsConn) bool {
         const room = conn.transport.tls.readRoom();
         if (room == 0) return false;
 
-        const rc = linux.read(conn.transport.fd, &cipher, @min(cipher.len, room));
-        switch (linux.errno(rc)) {
+        const rc = std.posix.system.read(conn.transport.fd, &cipher, @min(cipher.len, room));
+        switch (std.posix.errno(rc)) {
             .SUCCESS => if (rc == 0) return hangupGoaway(conn),
             .INTR => continue,
             .AGAIN => return true,
             else => return false,
         }
 
-        if (!onCiphertext(RouterType, conn, cipher[0..rc])) return false;
+        if (!onCiphertext(RouterType, conn, cipher[0..@intCast(rc)])) return false;
         if (conn.transport.wclose) return conn.transport.want_out;
+        if (conn.transport.readsPaused()) return true;
     }
 }
 

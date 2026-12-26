@@ -15,7 +15,7 @@
 //!
 //! TLS records must reach the peer in order (the AEAD nonce is the record
 //! sequence number). Once bytes are staged, every later send appends behind them.
-//! Linux only: the writes go straight to the descriptor.
+//! The writes go straight to the descriptor. Only onWritable needs epoll.
 //!
 //! ---------------------------------------------------------
 //!
@@ -54,6 +54,9 @@ wlen: usize = 0,
 wclose: bool = false,
 /// EPOLLOUT must be armed for this connection.
 want_out: bool = false,
+/// Most bytes staged before a send waits for the socket instead. No limit for a
+/// loop that must never block, set by one whose handlers can outrun a slow peer.
+stage_max: usize = std.math.maxInt(usize),
 /// First wbuf allocation size.
 wbuf_initial: usize = tls_conn.WRITE_BUF_INITIAL,
 /// The epoll data word this connection was registered with. A dual-listener
@@ -128,6 +131,36 @@ fn stageWrite(self: *Self, bytes: []const u8) void {
     self.want_out = true;
 }
 
+/// Wait until the socket takes bytes again. A socket that was shut down reports
+/// ready, and the write that follows fails.
+///
+/// Return:
+/// - bool (false when the wait itself failed)
+fn waitWritable(self: *const Self) bool {
+    var poll_fds = [_]std.posix.pollfd{.{
+        .fd = self.fd,
+        .events = std.posix.POLL.OUT,
+        .revents = 0,
+    }};
+    _ = std.posix.poll(&poll_fds, -1) catch |err| switch (err) {
+        else => return false,
+    };
+
+    return true;
+}
+
+/// Send the staged bytes to the last one, waiting for the socket as needed.
+///
+/// Return:
+/// - bool (false when the connection must close)
+fn drainStaged(self: *Self) bool {
+    while (true) {
+        if (!self.flush()) return false;
+        if (!self.want_out) return true;
+        if (!self.waitWritable()) return false;
+    }
+}
+
 // --------------------------------------------------------- //
 // Public:
 
@@ -143,7 +176,7 @@ fn stageWrite(self: *Self, bytes: []const u8) void {
 pub fn init(io: std.Io, fd: std.posix.fd_t, ctx: *const tlz.Context) Self {
     return .{
         .fd = fd,
-        .tls = Session.init(io, ctx.cert_der, ctx.signing_key, ctx.alpn),
+        .tls = Session.init(io, ctx),
         .ep_data = @intCast(fd),
     };
 }
@@ -182,24 +215,15 @@ pub fn sendShared(self: *Self, bytes: []const u8) bool {
 
     var off: usize = 0;
     while (off < bytes.len) {
-        const rc = linux.write(self.fd, bytes[off..].ptr, bytes.len - off);
-        switch (linux.errno(rc)) {
+        const rc = std.posix.system.write(self.fd, bytes[off..].ptr, bytes.len - off);
+        switch (std.posix.errno(rc)) {
             .SUCCESS => {
                 if (rc == 0) return false;
 
-                off += rc;
+                off += @intCast(rc);
             },
             .INTR => continue,
-            .AGAIN => {
-                var poll_fds = [_]std.posix.pollfd{.{
-                    .fd = self.fd,
-                    .events = std.posix.POLL.OUT,
-                    .revents = 0,
-                }};
-                _ = std.posix.poll(&poll_fds, -1) catch |err| switch (err) {
-                    else => return false,
-                };
-            },
+            .AGAIN => if (!self.waitWritable()) return false,
             else => return false,
         }
     }
@@ -209,30 +233,43 @@ pub fn sendShared(self: *Self, bytes: []const u8) bool {
 
 /// Send bytes now, staging what does not fit and asking for EPOLLOUT.
 ///
+/// Note:
+/// - Past stage_max the call waits for the socket, so the caller slows down to
+///   the speed of its peer.
+///
 /// Return:
 /// - true when sent or staged
 /// - false on a fatal write error, the caller closes
 pub fn sendRaw(self: *Self, bytes: []const u8) bool {
-    if (self.wlen > self.woff) {
-        self.stageWrite(bytes);
+    const pending = self.wlen - self.woff;
+    if (pending > 0) {
+        if (pending + bytes.len <= self.stage_max) {
+            self.stageWrite(bytes);
 
-        return true;
+            return true;
+        }
+
+        if (!self.drainStaged()) return false;
     }
 
     var off: usize = 0;
     while (off < bytes.len) {
-        const rc = linux.write(self.fd, bytes[off..].ptr, bytes.len - off);
-        switch (linux.errno(rc)) {
+        const rc = std.posix.system.write(self.fd, bytes[off..].ptr, bytes.len - off);
+        switch (std.posix.errno(rc)) {
             .SUCCESS => {
                 if (rc == 0) return false;
 
-                off += rc;
+                off += @intCast(rc);
             },
             .INTR => continue,
             .AGAIN => {
-                self.stageWrite(bytes[off..]);
+                if (bytes.len - off <= self.stage_max) {
+                    self.stageWrite(bytes[off..]);
 
-                return true;
+                    return true;
+                }
+
+                if (!self.waitWritable()) return false;
             },
             else => return false,
         }
@@ -250,7 +287,7 @@ pub fn sendRaw(self: *Self, bytes: []const u8) bool {
 ///
 /// Param:
 /// plaintext - []const u8 (response bytes)
-/// sealed - []u8 (staging for the records, sized by tlz.sealedLen)
+/// sealed - []u8 (staging for the records, sized by Session.sealedLen)
 ///
 /// Return:
 /// - bool (false when the connection must close)
@@ -273,7 +310,14 @@ pub fn sendPlainGather(self: *Self, prefix: []const u8, tail: []const u8, sealed
     return self.sendRaw(cipher);
 }
 
-/// Flush staged ciphertext on EPOLLOUT.
+/// Whether to leave the next request unread until the staged bytes are gone. Only
+/// a loop with a stage_max stops reading, the others read and stage at will.
+pub fn readsPaused(self: *const Self) bool {
+    return self.want_out and self.stage_max != std.math.maxInt(usize);
+}
+
+/// Send the staged ciphertext without waiting. want_out stays set while bytes
+/// are left.
 ///
 /// Note:
 /// - A drained buffer is kept for reuse. Freeing it here churns the allocator
@@ -281,14 +325,15 @@ pub fn sendPlainGather(self: *Self, prefix: []const u8, tail: []const u8, sealed
 ///
 /// Return:
 /// - bool (false when the connection must close)
-pub fn onWritable(self: *Self, epfd: std.posix.fd_t) bool {
+pub fn flush(self: *Self) bool {
     while (self.woff < self.wlen) {
-        const rc = linux.write(self.fd, self.wbuf[self.woff..].ptr, self.wlen - self.woff);
-        switch (linux.errno(rc)) {
+        const left = self.wbuf[self.woff..self.wlen];
+        const rc = std.posix.system.write(self.fd, left.ptr, left.len);
+        switch (std.posix.errno(rc)) {
             .SUCCESS => {
                 if (rc == 0) return false;
 
-                self.woff += rc;
+                self.woff += @intCast(rc);
             },
             .INTR => continue,
             .AGAIN => return true,
@@ -299,6 +344,18 @@ pub fn onWritable(self: *Self, epfd: std.posix.fd_t) bool {
     self.woff = 0;
     self.wlen = 0;
     self.want_out = false;
+
+    return true;
+}
+
+/// Flush staged ciphertext on EPOLLOUT, and stop asking for it once drained.
+///
+/// Return:
+/// - bool (false when the connection must close)
+pub fn onWritable(self: *Self, epfd: std.posix.fd_t) bool {
+    if (!self.flush()) return false;
+    if (self.want_out) return true;
+
     tls_conn.armOut(epfd, self.fd, self.ep_data, false);
 
     return !self.wclose;
@@ -309,6 +366,35 @@ pub fn onWritable(self: *Self, epfd: std.posix.fd_t) bool {
 // Test:
 
 const pair = @import("../../utils/socket/pair.zig");
+
+/// Reads a peer end until EOF on its own thread, starting late.
+const SlowReader = struct {
+    total: usize = 0,
+
+    fn run(self: *SlowReader, fd: std.posix.fd_t) void {
+        std.testing.io.sleep(.fromMilliseconds(20), .awake) catch |err| switch (err) {
+            error.Canceled => return,
+        };
+
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const count = std.posix.read(fd, &buf) catch |err| switch (err) {
+                else => return,
+            };
+            if (count == 0) return;
+
+            self.total += count;
+        }
+    }
+};
+
+fn shutdownLate(fd: std.posix.fd_t) void {
+    std.testing.io.sleep(.fromMilliseconds(50), .awake) catch |err| switch (err) {
+        error.Canceled => {},
+    };
+
+    _ = linux.shutdown(fd, linux.SHUT.RDWR);
+}
 
 fn setNonBlockTest(fd: std.posix.fd_t) void {
     const rc = linux.fcntl(fd, linux.F.GETFL, 0);
@@ -557,5 +643,97 @@ test "zix multiplexers: Transport, sendShared writes through when nothing is sta
 
     try std.testing.expectEqualStrings("direct", got[0..rc]);
     try std.testing.expectEqual(@as(usize, 0), transport.wlen);
+}
+
+test "zix multiplexers: Transport, sendRaw past stage_max waits for a slow peer" {
+    if (comptime builtin.os.tag != .linux) return;
+
+    var fds: [2]std.posix.fd_t = undefined;
+    try pair.open(std.testing.io, &fds);
+    defer _ = linux.close(fds[1]);
+    setNonBlockTest(fds[0]);
+
+    var transport: Self = .{
+        .fd = fds[0],
+        .tls = undefined,
+        .stage_max = 8 * 1024,
+        .allocator = std.testing.allocator,
+    };
+    defer transport.deinit();
+
+    var reader: SlowReader = .{};
+    const thread = try std.Thread.spawn(.{}, SlowReader.run, .{ &reader, fds[1] });
+
+    const block: [4096]u8 = @splat(0xCD);
+    var sent = true;
+    var most_staged: usize = 0;
+    for (0..1024) |_| {
+        sent = sent and transport.sendRaw(&block);
+        most_staged = @max(most_staged, transport.wlen - transport.woff);
+    }
+    const drained = transport.drainStaged();
+
+    _ = linux.close(fds[0]);
+    thread.join();
+
+    try std.testing.expect(sent and drained);
+    try std.testing.expect(most_staged <= transport.stage_max);
+    try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024), reader.total);
+}
+
+test "zix multiplexers: Transport, a shut down socket ends a waiting send" {
+    if (comptime builtin.os.tag != .linux) return;
+
+    var fds: [2]std.posix.fd_t = undefined;
+    try pair.open(std.testing.io, &fds);
+    defer _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+    setNonBlockTest(fds[0]);
+
+    var transport: Self = .{
+        .fd = fds[0],
+        .tls = undefined,
+        .stage_max = 0,
+        .allocator = std.testing.allocator,
+    };
+    defer transport.deinit();
+
+    const thread = try std.Thread.spawn(.{}, shutdownLate, .{fds[0]});
+    const block = try std.testing.allocator.alloc(u8, 8 * 1024 * 1024);
+    defer std.testing.allocator.free(block);
+    @memset(block, 0);
+    const sent = transport.sendRaw(block);
+    thread.join();
+
+    try std.testing.expect(!sent);
+}
+
+test "zix multiplexers: Transport, readsPaused needs staged bytes and a stage_max" {
+    var transport: Self = .{
+        .fd = -1,
+        .tls = undefined,
+        .stage_max = 4096,
+    };
+
+    try std.testing.expect(!transport.readsPaused());
+
+    transport.want_out = true;
+    try std.testing.expect(transport.readsPaused());
+
+    transport.stage_max = std.math.maxInt(usize);
+    try std.testing.expect(!transport.readsPaused());
+}
+
+test "zix multiplexers: Transport, flush on an empty buffer clears want_out" {
+    var transport: Self = .{
+        .fd = -1,
+        .tls = undefined,
+        .want_out = true,
+        .allocator = std.testing.allocator,
+    };
+    defer transport.deinit();
+
+    try std.testing.expect(transport.flush());
+    try std.testing.expect(!transport.want_out);
 }
 

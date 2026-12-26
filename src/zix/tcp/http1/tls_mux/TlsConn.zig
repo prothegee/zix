@@ -49,6 +49,9 @@ ctx: *const tlz.Context,
 io: std.Io,
 /// Declared bodies past this are refused with 413. 0 removes the check.
 max_request_body: usize = 0,
+/// Close once a handler that streamed its response returns, so the end of the
+/// stream reaches the peer. A loop that keeps the connection leaves it unset.
+close_after_stream: bool = false,
 /// Set once a handler hands the connection to WebSocket. From then on the
 /// decrypted bytes are frames, not requests.
 ws: ?WsFrameFn = null,

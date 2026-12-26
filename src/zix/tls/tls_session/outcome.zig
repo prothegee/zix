@@ -40,6 +40,9 @@ pub const Outcome = enum {
     OK,
     /// The handshake just completed. The connection is now established.
     ESTABLISHED,
+    /// The peer ended the session with an alert, close_notify included. A last
+    /// answer can still be sealed, then close.
+    PEER_CLOSED,
     /// The session must close. Send to_send, then close.
     CLOSE,
 };
@@ -48,8 +51,8 @@ pub const Outcome = enum {
 // --------------------------------------------------------- //
 // Test:
 
-test "zix tls: outcome, has three results" {
-    try std.testing.expectEqual(@as(usize, 3), @typeInfo(Outcome).@"enum".field_names.len);
+test "zix tls: outcome, has four results" {
+    try std.testing.expectEqual(@as(usize, 4), @typeInfo(Outcome).@"enum".field_names.len);
 }
 
 test "zix tls: outcome, CLOSE differs from OK" {
