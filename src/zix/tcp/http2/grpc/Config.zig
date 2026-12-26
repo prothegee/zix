@@ -43,11 +43,14 @@ io: std.Io,
 ip: []const u8,
 /// Must be non-zero.
 port: u16,
-/// .ASYNC is the portable blocking model. .EPOLL and .URING are the Linux
-/// multiplexed loops, rejected off Linux.
+/// .ASYNC is the portable model: fixed workers, idle connections parked in
+/// epoll or kqueue. .EPOLL and .URING are the Linux multiplexed loops,
+/// rejected off Linux.
 dispatch_model: DispatchModel,
 kernel_backlog: u31 = 1024,
-/// Worker count for .EPOLL and .URING (0 = cpu count). .ASYNC ignores it.
+/// Worker threads. 0 means one per CPU. Under .ASYNC an idle connection holds no
+/// worker, but a running handler holds one until it returns, and a
+/// server-streaming call until it ends.
 workers: usize = 0,
 /// Worker thread stack in bytes for .EPOLL, .URING, and the TLS handler
 /// threads. Demand-paged, so RSS only grows with the depth a handler uses.

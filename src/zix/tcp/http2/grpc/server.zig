@@ -75,8 +75,8 @@ fn dispatchError(err: dispatch_async.Error) Error {
             => Error.ZixHttp2_GrpcServer_ResolveFailed,
         error.ZixHttp2_GrpcAsync_ListenFailed
             => Error.ZixHttp2_GrpcServer_ListenFailed,
-        error.ZixHttp2_GrpcAsync_AcceptFailed
-            => Error.ZixHttp2_GrpcServer_AcceptFailed,
+        error.ZixHttp2_GrpcAsync_SetupFailed
+            => Error.ZixHttp2_GrpcServer_AsyncSetupFailed,
     };
 }
 
@@ -221,8 +221,10 @@ pub const Error = error {
     ZixHttp2_GrpcServer_ResolveFailed,
     /// E.Q.: error.ZixHttp2_GrpcAsync_ListenFailed
     ZixHttp2_GrpcServer_ListenFailed,
-    /// E.Q.: error.ZixHttp2_GrpcAsync_AcceptFailed
+    /// E.Q.: error.ZixHttp2_GrpcTlsServe_AcceptFailed
     ZixHttp2_GrpcServer_AcceptFailed,
+    /// E.Q.: error.ZixHttp2_GrpcAsync_SetupFailed
+    ZixHttp2_GrpcServer_AsyncSetupFailed,
     /// E.Q.: error.ZixHttp2_GrpcEpoll_SetupFailed
     ZixHttp2_GrpcServer_EpollSetupFailed,
     /// E.Q.: error.ZixHttp2_GrpcUring_SetupFailed
@@ -259,7 +261,9 @@ pub fn GrpcServer(comptime RouterType: type) type {
         /// - Error.ZixHttp2_GrpcServer_DispatchModel_NotSupported when the
         ///   model cannot run
         /// - Error.ZixHttp2_GrpcServer_ResolveFailed or ListenFailed from any model
-        /// - Error.ZixHttp2_GrpcServer_AcceptFailed from the .ASYNC model
+        /// - Error.ZixHttp2_GrpcServer_AcceptFailed from the TLS accept loop
+        /// - Error.ZixHttp2_GrpcServer_AsyncSetupFailed when .ASYNC cannot watch
+        ///   connections
         /// - Error.ZixHttp2_GrpcServer_EpollSetupFailed or UringSetupFailed
         ///   when a Linux model could not start its workers
         /// - Error.ZixHttp2_GrpcServer_TlsPortConflict when tls_port equals port
@@ -522,6 +526,20 @@ test "zix http2 grpc: server, TLS mux with an unresolvable ip is ResolveFailed" 
     server.config.tls = &ctx;
 
     try std.testing.expectError(Error.ZixHttp2_GrpcServer_ResolveFailed, server.run());
+}
+
+test "zix http2 grpc: server, dispatchError maps SetupFailed" {
+    try std.testing.expectEqual(
+        Error.ZixHttp2_GrpcServer_AsyncSetupFailed,
+        dispatchError(dispatch_async.Error.ZixHttp2_GrpcAsync_SetupFailed),
+    );
+}
+
+test "zix http2 grpc: server, dispatchTlsServeError maps AcceptFailed" {
+    try std.testing.expectEqual(
+        Error.ZixHttp2_GrpcServer_AcceptFailed,
+        dispatchTlsServeError(tls_serve.Error.ZixHttp2_GrpcTlsServe_AcceptFailed),
+    );
 }
 
 test "zix http2 grpc: server, dispatchTlsServeError maps ListenFailed" {
