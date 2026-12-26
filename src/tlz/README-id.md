@@ -58,13 +58,16 @@ defer tls.deinit();
 // Per connection: fresh randoms, then the handshake on the ClientHello record.
 const opts = tls.handshakeOptions(ephemeral_secret, server_random, pss_salt);
 
-var out: [8192]u8 = undefined;
+var out: [12 * 1024]u8 = undefined; // memuat rantai sertifikat terbesar
 var result = try tlz.serverHandshake(opts, client_hello, &out);
 // send result.to_send, read the client Finished, then:
 try result.connection.verifyClientFinished(client_finished);
 
 // Application data, one record at a time.
 const plaintext = try result.connection.readAppData(record, &plain_buf);
+if (result.connection.keyUpdateDue()) {
+    // kirim result.connection.keyUpdate(&update_buf) sebelum record berikutnya
+}
 const reply = result.connection.writeAppData(response, &record_buf);
 ```
 
@@ -74,7 +77,7 @@ const reply = result.connection.writeAppData(response, &record_buf);
 
 | Field | Default | Arti |
 | :- | :- | :- |
-| `cert_path` | wajib | file sertifikat PEM |
+| `cert_path` | wajib | file sertifikat PEM, sendiri atau diikuti intermediate-nya (`fullchain.pem`), paling banyak 8 KiB DER |
 | `key_path` | wajib | file kunci PEM (SEC1 untuk ECDSA, PKCS#8 untuk Ed25519, PKCS#1 atau PKCS#8 untuk RSA) |
 | `alpn` | `&.{}` | protokol ALPN dalam urutan preferensi server |
 | `min_version` | `.TLS_1_2` | versi terendah yang dilayani |
