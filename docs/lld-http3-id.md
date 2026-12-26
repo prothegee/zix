@@ -85,9 +85,11 @@ src/zix/udp/http3
 |   |___endpoint.zig
 |   |___flight.zig
 |   |___flow.zig
+|   |___FlightPacket.zig
 |   |___FlowLimit.zig
 |   |___frame.zig
 |   |___frame_kind.zig
+|   |___HandshakeFlight.zig
 |   |___HandshakeKeys.zig
 |   |___InitialKeys.zig
 |   |___InitialSecrets.zig
@@ -114,6 +116,7 @@ src/zix/udp/http3
 |   |___SentRange.zig
 |   |___SentRangeInfo.zig
 |   |___serverhello.zig
+|   |___ServerHello.zig
 |   |___ServerInitial.zig
 |   |___ShortHeader.zig
 |   |___space.zig
@@ -326,6 +329,7 @@ Variable-length integer QUIC (RFC 9000 bagian 16). Dua bit teratas byte pertama 
 Parsing long / short header dan packet number (RFC 9000 bagian 17).
 
 - `parseLongHeader(data)`: memvalidasi bit Header Form, bit Fixed (WAJIB 1, selain itu harus dibuang), membaca version 4 byte, DCID dan SCID (masing-masing dibatasi 20), dan mengembalikan `LongHeader` dengan `packet_type` (0 = Initial, 2 = Handshake) plus `rest` sisanya. Error: `ZixHttp3_Packet_WrongHeaderForm`, `FixedBitZero`, `ConnectionIdTooLong`, `Truncated`.
+- `firstPacketLen(data)`: panjang packet pertama di sebuah datagram (RFC 9000 12.2), dibaca dari field Length milik long header. Packet short header, dan packet yang tidak bisa di-parse, mengambil seluruh sisanya.
 - `decodePacketNumber(largest_pn, truncated_pn, pn_nbits)`: rekonstruksi packet number RFC 9000 Appendix A.3. Menghitung `expected = largest_pn + 1`, jendela setengah di sekitarnya, dan kandidat `(expected & ~mask) | truncated_pn`, lalu menyesuaikan satu jendela bila kandidat jatuh di luar jendela setengah. Perbandingan jendela dilakukan di `i128` bertanda, bukan `u64`, sehingga packet number kecil tidak underflow.
 - `packetNumberLength`, `ShortHeader`, dan `parseShortHeader` adalah referensi full-RFC (terimplementasi dan teruji). Jalur live mem-parse short header di dalam `protection.openShort`.
 
@@ -395,11 +399,12 @@ Sambungan antara handshake TLS 1.3 dan QUIC (RFC 9001 bagian 4): pesan handshake
 
 ---
 
-## quic/serverhello.zig dan ServerInitial.zig
+## quic/serverhello.zig, ServerHello.zig, ServerInitial.zig
 
 Pembuatan ServerHello, awal jalur kirim server.
 
-- `buildServerHelloInitial(...)`: dari ClientHello terparse, jalankan sisi server X25519 ECDHE, `tlz.handshake.negotiate` + `serializeServerHello`, bungkus ServerHello dalam CRYPTO frame pada offset 0, dan seal dengan `protection.sealInitial`. Memperbarui transcript dengan ClientHello + ServerHello dan menurunkan Handshake key lewat `keyschedule.handshakeKeys`. Mengembalikan `ServerInitial`: byte packet, shared secret ECDHE, Handshake key, dan transcript. Menangani jalur X25519 yang umum.
+- `buildServerHello(...)`: dari ClientHello terparse, jalankan sisi server X25519 ECDHE, `tlz.handshake.negotiate` + `serializeServerHello`, lalu bungkus ServerHello dalam CRYPTO frame pada offset 0. Memperbarui transcript dengan ClientHello + ServerHello dan menurunkan Handshake key lewat `keyschedule.handshakeKeys`. Mengembalikan `ServerHello`: frame, shared secret ECDHE, Handshake key, dan transcript. Menangani jalur X25519 yang umum. Engine memakai yang ini, karena packet yang dikirim ulang butuh frame-nya, bukan byte yang sudah di-seal.
+- `buildServerHelloInitial(...)`: `buildServerHello`, lalu `protection.sealInitial` dengan packet number 0. Mengembalikan `ServerInitial`: byte packet dan state handshake yang sama.
 
 ---
 
@@ -462,7 +467,7 @@ Koneksi QUIC di-key oleh Destination Connection ID, bukan oleh socket.
 
 ## quic/Connection.zig dan record-nya
 
-`Connection` mengikat antar-layer: key Initial, stream reassembly CRYPTO, RTT estimator dan congestion controller, budget anti-amplification dan state close, serta control stream HTTP/3. Ukurannya tetap (tanpa heap per-packet), disimpan di dalam slot CID table. Record: `SendStream`, `SentRange`, `SentRangeInfo`, `ReplyPool`, `AckTracker`, `Maintenance`.
+`Connection` mengikat antar-layer: key Initial, stream reassembly CRYPTO, RTT estimator dan congestion controller, budget anti-amplification dan state close, serta control stream HTTP/3. Ukurannya tetap (tanpa heap per-packet), disimpan di dalam slot CID table. Record: `SendStream`, `SentRange`, `SentRangeInfo`, `ReplyPool`, `HandshakeFlight`, `AckTracker`, `Maintenance`.
 
 Fase handshake dilacak oleh flag yang diset di jalur kirim (di `serve/handshake.zig`) alih-alih satu enum: `server_hello_sent`, `handshake_ready` (Handshake key diturunkan), `app_ready` (key 1-RTT diturunkan), lalu `close_state`.
 
@@ -473,7 +478,9 @@ Field dan method kunci:
 - `SendStream` (sampai `MAX_SEND_STREAMS` = 128 per koneksi): body response yang di-stream lintas packet (`stream_id`, `status`, `body`, `content_encoding`, `content_len`, `sent`, `high_water`, `stream_limit`, `unacked`, `static_slot`). Prefix dibangun ulang per packet, jadi `content_encoding` disimpan agar header `content-encoding` konsisten pada body yang dilanjutkan. `static_slot` adalah pin cache static yang menopang `body` saat response datang dari `public_dir`.
 - `releaseStaticPin(stream)` / `releaseAllStaticPins()`: mengembalikan pin cache stream yang selesai agar entry bisa kedaluwarsa. Yang pertama idempoten dengan mengosongkan slot, karena stream bisa selesai lewat lebih dari satu jalur. Keduanya hanya dipanggil saat stream terbukti selesai dipakai: `onAckFrame` saat stream selesai, idle sweep saat koneksi hilang, dan `WorkerState.close` saat worker berhenti.
 - Ring `SentRange` (`MAX_SENT_RANGES` = 128 entri): log loss detection. Satu entri adalah range stream (`SentRangeInfo`), atau packet terkoalesi dengan salinannya di `ReplyPool` (`reply_slot`). `hasRangeRoom` memindahkan cursor ke slot bebas, dan pump berhenti saat tidak ada: range yang tertimpa tidak akan pernah bisa dikirim ulang. `recordSentRange` tetap mengeluarkan entri yang terpaksa ditimpa dari `bytes_in_flight` dan `unacked` stream pemiliknya.
-- `ReplyPool` (`DEFAULT_SLOTS` = 1024 per worker, masing-masing `COALESCE_PAYLOAD_MAX` byte): salinan packet terkoalesi yang belum di-ack, dan packet Handshake yang menunggu budget kirim. Body kecil bisa berada di scratch handler yang ditimpa request berikutnya, jadi payload-nya disalin. Slab hanya disentuh saat dipakai. Tanpa slot bebas packet tetap dikirim, hanya saja kehilangannya tidak diperbaiki.
+- `ReplyPool` (`DEFAULT_SLOTS` = 1024 per worker, masing-masing `COALESCE_PAYLOAD_MAX` byte): salinan packet terkoalesi dan packet handshake yang belum di-ack. Body kecil bisa berada di scratch handler yang ditimpa request berikutnya, jadi payload-nya disalin. Slab hanya disentuh saat dipakai. Tanpa slot bebas packet tetap dikirim, hanya saja kehilangannya tidak diperbaiki.
+- `HandshakeFlight` (`MAX_PACKETS` = 13 record `FlightPacket`): ServerHello dan packet Handshake yang belum dimiliki client. Packet berstatus `waiting` sampai dikirim, dan lagi begitu hilang. `onAck` membuang yang sudah sampai dan memberi sampel RTT, `onTimer` menandai packet yang didahului ACK, atau semuanya setelah Probe Timeout dengan backoff, dan `onRepeatedHello` menandai semuanya saat client mengulang ClientHello (RFC 9002 6.2.3). Packet yang dikirim ulang memakai packet number baru.
+- `onHandshakeAck`, `flightDue`, `endFlight`: sisi koneksinya. Packet 1-RTT pertama yang berhasil dibuka mengakhiri flight, karena key-nya butuh seluruh flight.
 - `sendStreams()`: bagian `send_streams` yang mungkin memuat stream aktif (`send_streams_end`), jadi koneksi yang hanya berisi response kecil tidak menelusuri apa pun.
 - `replenishBidiStreams(highest_bidi_id, window, assembling)`: kredit MAX_STREAMS bergulir. `window` adalah `serve.streamWindow(config)`: `max_streams` dibatasi `MAX_SEND_STREAMS`. Stream yang masih dijawab (`SendStream` aktif) atau dirakit (`assembling`) menahan kreditnya, jadi grant adalah stream yang selesai ditambah `window`. Ia mengembalikan nilai kumulatif baru begitu minimal separuh window bisa diberikan (selain itu `null`). `bidiCreditLow` adalah pemeriksaan murah di depannya.
 - `replenishMaxData(bytes_received, window)`: kredit MAX_DATA bergulir, kembaran byte dari kredit jumlah stream di atas. Mengakumulasi byte payload STREAM yang dibawa tiap packet dan, begitu konsumsi melewati separuh window saat ini, menaikkan grant kumulatif ke `consumed + window` dan mengembalikan nilai baru (selain itu `null`). Byte yang dikirim ulang bisa terhitung dua kali, yang hanya memberi kredit lebih awal.
@@ -579,17 +586,21 @@ processDatagram:
         DCID tak dikenal lainnya            -> di-drop
         Initial   -> openInitial, sisipkan CRYPTO frame ke CryptoStream
                      (frame melewati 4096 menghentikan walk)
-        Handshake -> openHandshake
+        Handshake -> openHandshake, ServerHello sudah sampai
+        keduanya  -> ACK menyelesaikan packet flight, CONNECTION_CLOSE ke draining,
+                     waktu aktivitas disegarkan
     short header:
         cari berdasarkan DCID, openShort, salin payload ke koneksi (di-cap)
     -> Event: ignored, demuxed, decrypt_failed, initial_opened (packet number),
        client_hello (panjang), parse_alert, handshake_opened, request_opened
 
 serveDatagram:
-    event = processDatagram(...)
-    client_hello    -> handshake.sendServerHello
-    request_opened  -> respond.sendResponse
-    log event
+    untuk setiap packet di datagram (packet.firstPacketLen):
+        event = processDatagram(...)
+        client_hello    -> handshake.sendServerHello
+        request_opened  -> respond.sendResponse
+        log event
+    datagram long header -> handshake.resumeFlight
 ```
 
 `sendSlotSize` memakai `std.math.cast` dan membatasi ukuran di `pump.MAX_SEND_DATAGRAM_SIZE`, sehingga `max_datagram_size` besar tidak bisa mem-panic target 32-bit.
@@ -600,6 +611,7 @@ serveDatagram:
 
 ```zig
 pub fn sendServerHello(table, replies, data, tx, fd, peer, config) void
+pub fn sendWaiting(conn, tx, fd, peer) void
 pub fn resumeFlight(table, data, tx, fd, peer) void
 ```
 
@@ -608,15 +620,16 @@ sekali per koneksi (Initial yang dikirim ulang menyegarkan peer dan waktu aktivi
     SCID, server random, ephemeral key <- std.Io.randomSecure
         tanpa entropy -> WARN "ServerHello skipped: no secure random", return
     our_scid di-alias ke koneksi di tabel
-    serverhello.buildServerHelloInitial -> queue sekarang (batch penuh di-flush dulu)
+    serverhello.buildServerHello -> dilacak di HandshakeFlight
     Handshake key pada koneksi
-    flight.buildHandshakeFlight         -> dipecah ke CRYPTO frame, satu packet Handshake per frame
-        di dalam budget 3x -> queue sekarang
-        melewatinya        -> ditahan di ReplyPool sampai resumeFlight
+    flight.buildHandshakeFlight  -> dipecah ke CRYPTO frame, satu packet Handshake per frame, dilacak
     key 1-RTT dari keyschedule.applicationKeys
+    sendWaiting
+        di dalam budget 3x -> di-seal dengan packet number berikutnya, queue sekarang
+        melewatinya        -> tetap menunggu
 ```
 
-Tanpa `config.tls` hanya ServerHello yang keluar. `HANDSHAKE_DATAGRAM_BYTES` (1500) membatasi setiap datagram handshake. `resumeFlight` berjalan di setiap datagram long header dan mengirim apa yang sudah diizinkan budget. Packet Handshake yang berhasil dibuka memvalidasi alamat dan mengangkat budget itu.
+Tanpa `config.tls` hanya ServerHello yang keluar. `HANDSHAKE_DATAGRAM_BYTES` (1500) membatasi setiap datagram handshake. `sendWaiting` mengirim setiap packet flight yang menunggu: belum pernah dikirim, hilang, atau timeout. Ia berjalan dari `resumeFlight` di akhir setiap datagram long header, setelah ACK di dalamnya diterapkan, dan dari `sweepMaintenance`. Packet Handshake yang berhasil dibuka memvalidasi alamat dan mengangkat budget itu. Tanpa slot `ReplyPool` yang bebas, packet dikirim sekali dan tidak dilacak.
 
 ---
 
@@ -684,7 +697,7 @@ pub fn sweepMaintenance(table, tx, fd, config, now_us) void
 
 - `applyAcks`: menelusuri payload untuk ACK frame dan menerapkan masing-masing lewat `Connection.onAckFrame`. CONNECTION_CLOSE memindahkan koneksi ke draining. Frame cacat menghentikan penelusuran.
 - `applyStreamCredit`: menaikkan limit MAX_DATA dan MAX_STREAM_DATA client, tidak pernah menurunkannya. `sendResponse` mem-pump setiap send stream aktif setelahnya, jadi limit yang naik langsung terpakai.
-- `sweepMaintenance`: menjalankan `onMaintenance` per koneksi, mengirim ulang packet terkoalesi yang hilang dan melanjutkan stream yang di-rewind setelah PTO, dan menghapus koneksi idle atau tertutup setelah `releaseAllStaticPins` dan `releaseAllReplies`. Loop dispatch memanggilnya setiap `MAINTENANCE_INTERVAL_US`.
+- `sweepMaintenance`: menjalankan `onMaintenance` per koneksi, mengirim ulang packet terkoalesi yang hilang dan melanjutkan stream yang di-rewind setelah PTO, mengirim ulang packet handshake yang jatuh tempo (`flightDue`), dan menghapus koneksi idle atau tertutup setelah `releaseAllStaticPins` dan `releaseAllReplies`. Loop dispatch memanggilnya setiap `MAINTENANCE_INTERVAL_US`.
 
 ---
 
