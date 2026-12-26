@@ -154,7 +154,7 @@ Sejak 0.6.x pengujian ini ada di setiap berkas sumber di bawah `src/zix/tcp/fix/
 | `tcp/fix/ring.zig` (Linux) | processRing menjawab satu batch ke sink, menyimpan ekor parsial, menutup setelah Logout dan pada checksum salah, merutekan setelah Logon, tidak memakai apa pun tanpa pesan utuh, heartbeatTick mengirim TestRequest lalu Logout, no-op sebelum Logon dan dengan hb_ms 0 |
 | `tcp/fix/log.zig` | logSystem menulis ke logger yang terpasang, fallback ke std.log |
 | `tcp/fix/ConnArgs.zig` | menyimpan koneksi dan comp_id |
-| `tcp/fix/connection.zig` | dispatchConn melayani Logon dan Logout, menelan error sesi |
+| `tcp/fix/connection.zig` | dispatchConn melayani Logon dan Logout, menelan error sesi, setNoDelay menyalakan opsinya |
 | `tcp/fix/dispatch/async.zig` | melayani satu sesi (loopback, lalu cancel), ResolveFailed, ListenFailed |
 | `tcp/fix/dispatch/epoll.zig` (Linux) | workerCount, setNonBlock pada fd buruk, ResolveFailed, ListenFailed, failSetup, workerMain melayani satu sesi, melayani sesi satu per satu, kembali setelah stop diisi |
 | `tcp/fix/dispatch/UringWorker.zig` (Linux) | round trip user_data (setiap field, fd negatif), heartbeatTimespec, dispatch (men-stage satu batch, menyimpan pesan parsial, menutup setelah Logout, mengosongkan sink), init dan deinit, service lewat listener loopback, timer heartbeat mengirim TestRequest lalu Logout (dilewati tanpa io_uring) |
@@ -315,14 +315,14 @@ Sejak 0.6.x pengujian ini ada di setiap berkas sumber di bawah `src/zix/udp/http
 | `udp/http3/quic/close_state.zig` | daftar state, urutan |
 | `udp/http3/quic/CongestionController.zig` | window awal, slow start, congestion avoidance, onCongestionEvent memotong separuh, ssthresh, persistent congestion ke minimum, onAckedBytes dengan window penuh, tidak pernah di bawah minimum |
 | `udp/http3/quic/ConnClose.zig` | error code, frame type, alasan |
-| `udp/http3/quic/Connection.zig` | init menurunkan Initial key dari DCID, anti-amplification 3x, sendDatagramSize di-clamp config, klien, dan ceiling, replenishBidiStreams melewati separuh window, replenishMaxData, reserveSendStream menghormati batas 64, releaseStaticPin idempoten, releaseAllStaticPins, AckTracker lubang, onAckFrame mengambil sampel RTT, onAckFrame menyelesaikan stream dan melepas pin, loss me-rewind stream, PTO tidak memotong window, onMaintenance melaporkan idle, close state draining, recordSentRange menimpa tertua, packet number u32 max berhenti, window saturating |
+| `udp/http3/quic/Connection.zig` | init menurunkan Initial key dari DCID, anti-amplification 3x, sendDatagramSize di-clamp config, klien, dan ceiling, replenishBidiStreams melewati separuh window, replenishMaxData, reserveSendStream menghormati batas 128, releaseStaticPin idempoten, releaseAllStaticPins, AckTracker lubang, onAckFrame mengambil sampel RTT, onAckFrame menyelesaikan stream dan melepas pin, loss me-rewind stream, PTO tidak memotong window, onMaintenance melaporkan idle, close state draining, recordSentRange menimpa tertua, packet number u32 max berhenti, window saturating, stream yang dijawab atau dirakit menahan kreditnya, window satu memberi stream berikutnya sekali, sendStreams menyusut saat stream terakhir selesai, hasRangeRoom melewati slot terlacak dan false di ring penuh, packet yang di-ack mengembalikan salinannya, packet hilang menyimpan salinannya, PTO menandai packet tak terjawab hilang, releaseAllReplies mengosongkan ring |
 | `udp/http3/quic/ConnId.zig` | fromSlice memotong ke 20, eql, panjang nol, CID acak |
 | `udp/http3/quic/ConnIdPool.zig` | tambah dan ambil, batas active_connection_id_limit, retire, duplikat |
 | `udp/http3/quic/crypto.zig` | Initial secret RFC 9001 A.1, expandLabel, key dan iv dan hp, nonce, mask header AES, retry tag, ratchet key update, batas pemakaian AEAD, salt standar |
 | `udp/http3/quic/CryptoStream.zig` | insert berurutan, duplikat idempoten, overlap, frame melewati 4096 ditolak, readableLen hanya prefix kontigu, offset besar tidak menulis, reset |
 | `udp/http3/quic/demux.zig` | put dan find, addAlias, remove menombstone, tabel penuh mengembalikan null, addAlias pada tabel penuh tidak berputar selamanya, banyak key, CID berbeda, kapasitas 256, find pada tabel kosong |
 | `udp/http3/quic/endpoint.zig` | client dan server |
-| `udp/http3/quic/flight.zig` | transport parameter byte-exact, EncryptedExtensions dengan ALPN dan parameter, sertifikat, CertificateVerify, Finished, DER melewati 2035 byte null, satu CRYPTO frame, transcript diperbarui |
+| `udp/http3/quic/flight.zig` | transport parameter byte-exact, EncryptedExtensions dengan ALPN dan parameter, sertifikat, CertificateVerify, Finished, flight melewati buffer null, rantai terpanjang dari tlz muat, transcript diperbarui |
 | `udp/http3/quic/flow.zig` | FlowLimit consume dan advertise, parseAck terbesar dan range, ack delay exponent, lebih dari 16 range menyimpan 16 terbesar, range relatif, ECN, truncation, frame encoding error, path challenge dan response, max data |
 | `udp/http3/quic/FlowLimit.zig` | consume dalam batas, melewati limit FlowControlError, advertise hanya menaikkan, limit awal |
 | `udp/http3/quic/frame.zig` | padding, ping, crypto, new token, stream dengan bit OFF LEN FIN, tipe tak dikenal FrameEncodingError, truncation, beberapa frame berurutan, padding panjang |
@@ -344,12 +344,13 @@ Sejak 0.6.x pengujian ini ada di setiap berkas sumber di bawah `src/zix/udp/http
 | `udp/http3/quic/recovery.zig` | RTT EWMA, packet lost berdasarkan threshold packet, packet lost berdasarkan waktu, PTO, backoff PTO dibatasi, persistent congestion, granularity, loss time threshold, ack delay, nowUs |
 | `udp/http3/quic/recv_event.zig` | daftar event, nilai |
 | `udp/http3/quic/recv_state.zig` | daftar state, urutan |
+| `udp/http3/quic/ReplyPool.zig` | hold menyalin payload, pool penuh tidak menahan lagi, slot yang dilepas dipakai ulang, payload melewati ukuran slot ditolak, setiap alokasi gagal adalah OutOfMemory |
 | `udp/http3/quic/RetryKeyNonce.zig` | key dan nonce retry |
 | `udp/http3/quic/RttEstimator.zig` | sampel pertama, EWMA, ack delay di-clamp, rttvar, nilai awal |
 | `udp/http3/quic/send_event.zig` | daftar event, nilai |
 | `udp/http3/quic/send_state.zig` | daftar state, urutan |
 | `udp/http3/quic/SendStream.zig` | default, field response besar termasuk static_slot |
-| `udp/http3/quic/SentRange.zig` | field range yang dikirim |
+| `udp/http3/quic/SentRange.zig` | field range yang dikirim, entri hilang tetap sibuk |
 | `udp/http3/quic/SentRangeInfo.zig` | field info range |
 | `udp/http3/quic/serverhello.zig` | ServerHello Initial terbangun, shared secret, Handshake key diturunkan, transcript memuat ClientHello dan ServerHello, ALPN h3, packet ter-seal, group salah ditolak |
 | `udp/http3/quic/ServerInitial.zig` | byte packet, shared secret, key, transcript |
@@ -395,21 +396,21 @@ Sejak 0.6.x pengujian ini ada di setiap berkas sumber di bawah `src/zix/udp/http
 | `udp/http3/h3/qpack/StreamRegistry.zig` | encoder stream pertama diterima, encoder kedua ditolak, decoder stream, retire |
 | `udp/http3/h3/reassembly/feed.zig` | hasil feed, field |
 | `udp/http3/h3/reassembly/PendingStream.zig` | insert berurutan, duplikat, offset tidak berurutan ditahan, complete, clear, replenishStreamData menaikkan kredit |
-| `udp/http3/h3/reassembly/Pool.zig` | feed utuh langsung ready, feed terpecah waiting lalu ready saat FIN, alokasi OutOfMemory, streams 0 tidak menahan apa pun, slot kedaluwarsa direklamasi, body melewati kapasitas ditandai pendek, head tanpa slot refused, slot berurutan, release, reset |
+| `udp/http3/h3/reassembly/Pool.zig` | feed utuh langsung ready, feed terpecah waiting lalu ready saat FIN, alokasi OutOfMemory, streams 0 tidak menahan apa pun, slot kedaluwarsa direklamasi, body melewati kapasitas ditandai pendek, head tanpa slot refused, slot berurutan, release, reset, heldBy menghitung stream satu koneksi |
 | `udp/http3/h3/reassembly/reassembly.zig` | default dan minimum, konstanta |
 | `udp/http3/serve/event.zig` | delapan hasil, field |
-| `udp/http3/serve/handshake.zig` | ServerHello terkirim sekali, Initial ulang menyegarkan peer, batch penuh di-flush dulu, tanpa entropy ServerHello di-skip, tanpa TLS hanya ServerHello, flight mengikuti ServerHello |
+| `udp/http3/serve/handshake.zig` | ServerHello terkirim sekali, Initial ulang menyegarkan peer, batch penuh di-flush dulu, tanpa entropy ServerHello di-skip, tanpa TLS hanya ServerHello, flight mengikuti ServerHello, flight melewati budget 3x ditahan lalu dilanjutkan, menghapus koneksi mengembalikan flight yang ditahan |
 | `udp/http3/serve/maintenance.zig` | applyAcks menerapkan ACK, CONNECTION_CLOSE ke draining, frame cacat menghentikan walk, applyStreamCredit menaikkan limit tanpa menurunkan, sweepMaintenance me-resend setelah PTO, koneksi idle dihapus dan pin dilepas |
-| `udp/http3/serve/pump.zig` | copyStreamSlice melintasi prefix dan body, hanya prefix, pumpLimit di-cap window dan flow control, in-flight melebihi window tidak menambah, streamContentLen menambah prefix, windowCap saturating, sealAndQueue meng-queue dan mencatat range, packet number terakhir tidak mengirim, pumpStream lintas packet, berhenti di kredit stream, tanpa kredit tidak mengirim, packStreamFrame memulai packet baru |
+| `udp/http3/serve/pump.zig` | copyStreamSlice melintasi prefix dan body, hanya prefix, pumpLimit di-cap window dan flow control, in-flight melebihi window tidak menambah, streamContentLen menambah prefix, windowCap saturating, sealAndQueue meng-queue dan mencatat range, packet number terakhir tidak mengirim, pumpStream lintas packet, berhenti di kredit stream, tanpa kredit tidak mengirim, packStreamFrame memulai packet baru, ring penuh menghentikan pump sebelum ada range hilang, reply hilang dikirim lagi dengan nomor baru, packet berisi ACK saja tidak dilacak, reply tanpa salinan bebas tetap dikirim |
 | `udp/http3/serve/ready.zig` | serve, hold, dan overloaded |
 | `udp/http3/serve/respond.zig` | request utuh dilayani tanpa salinan, body terpecah ditahan lalu dilayani, body melewati slot dilayani terpotong, slot lebih besar mengirim utuh, 503 tanpa slot, pin dilepas saat response muat satu packet, pin dipindah ke SendStream, access record ditulis, packet tanpa request tetap di-ack, HANDSHAKE_DONE dan SETTINGS pada packet pertama |
-| `udp/http3/serve/serve.zig` | processDatagram membuat koneksi dari Initial, DCID tak dikenal lainnya di-drop, CRYPTO melewati 4096 menghentikan walk, short header mendemux, request terbaca, sendSlotSize memakai cast dan cap, sendBufBytes, openReassemblyPool OutOfMemory |
+| `udp/http3/serve/serve.zig` | processDatagram membuat koneksi dari Initial, DCID tak dikenal lainnya di-drop, CRYPTO melewati 4096 menghentikan walk, short header mendemux, request terbaca, sendSlotSize memakai cast dan cap, sendBufBytes, openReassemblyPool OutOfMemory, streamWindow dibatasi slot kirim |
 | `udp/http3/dispatch/async.zig` | BUSY_WAKE_MS sama dengan interval maintenance, IDLE_WAKE_MS, run mengembalikan error setup, loop berhenti saat cancel, hitungan dilayani |
 | `udp/http3/dispatch/epoll.zig` (Linux) | workerCount 0 berarti per CPU, IDLE_WAIT_MS 1000, BUSY_WAIT_MS, bind dalam urutan worker, SetupFailed saat worker gagal, steering cbpf ditolak tetap jalan, fd ditutup saat stop |
 | `udp/http3/dispatch/uring.zig` (Linux) | RING_ENTRIES 256, RECV_SLOTS 192, fallback ke epoll saat ring gagal, multishot menerima, wait dibatasi 1 s, SetupFailed saat worker gagal, bind dalam urutan worker, hitungan dilayani |
 | `udp/http3/dispatch/UringTx.zig` (Linux) | dua buffer, buffer aktif tidak di-reset saat in-flight, tag di atas indeks slot recv, kapasitas send_batch |
 | `udp/http3/dispatch/WorkerCtx.zig` | failSetup menyetel failed dan stop, stopped membaca flag, worker_id |
-| `udp/http3/dispatch/WorkerState.zig` | open mengalokasikan tabel dan pool, OutOfMemory, close melepas pin dan membebaskan, open dengan streams 0 |
+| `udp/http3/dispatch/WorkerState.zig` | open mengalokasikan tabel dan pool, OutOfMemory, close melepas pin dan membebaskan, open dengan streams 0, reply pool gagal membebaskan semua sebelumnya |
 
 ### zix.Webrtc
 
