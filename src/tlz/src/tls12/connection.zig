@@ -34,6 +34,7 @@
 //!
 
 const std = @import("std");
+const cert_list = @import("../crypto/cert_list.zig");
 const Reader = @import("../wire/Reader.zig");
 const Writer = @import("../wire/Writer.zig");
 const handshake = @import("../handshake.zig");
@@ -159,16 +160,25 @@ fn writeServerHello(
     writer.patchU24(header);
 }
 
-/// TLS 1.2 Certificate (RFC 5246 7.4.2): no request context, one entry.
-fn writeCertificate(writer: *Writer, der: []const u8) void {
+fn writeCertificateEntry(writer: *Writer, der: []const u8) void {
+    const cert = writer.placeU24();
+    writer.writeBytes(der);
+    writer.patchU24(cert);
+}
+
+/// TLS 1.2 Certificate (RFC 5246 7.4.2): no request context, the end-entity first,
+/// then its intermediates.
+fn writeCertificate(writer: *Writer, der: []const u8, intermediates_der: []const u8) void {
     writer.writeU8(@intFromEnum(HandshakeType.CERTIFICATE));
     const header = writer.placeU24();
     const list = writer.placeU24();
-    const cert = writer.placeU24();
 
-    writer.writeBytes(der);
+    writeCertificateEntry(writer, der);
+    var pos: usize = 0;
+    while (cert_list.next(intermediates_der, &pos)) |intermediate| {
+        writeCertificateEntry(writer, intermediate);
+    }
 
-    writer.patchU24(cert);
     writer.patchU24(list);
     writer.patchU24(header);
 }
@@ -329,7 +339,7 @@ pub const Error = error{
 /// Param:
 /// opts - HandshakeOptions (identity and randomness)
 /// client_hello - []const u8 (the ClientHello handshake message, header included)
-/// out - []u8 (where the flight is written, sized for the certificate plus about 300)
+/// out - []u8 (where the flight is written, sized for the certificate chain plus about 300)
 ///
 /// Return:
 /// - Flight1 (`to_send` is a view into `out`)
@@ -371,7 +381,7 @@ pub fn serverFlight1(opts: HandshakeOptions, client_hello: []const u8, out: []u8
     const body_start = writer.len;
 
     writeServerHello(&writer, state.server_random, hello.session_id, state.alpn);
-    writeCertificate(&writer, opts.certificate_der);
+    writeCertificate(&writer, opts.certificate_der, opts.intermediates_der);
     try writeServerKeyExchange(
         &writer,
         opts.signing_key,
@@ -794,5 +804,19 @@ test "tlz tls12: connection, serverFinish on wrong verify_data is a mismatch" {
         Error.Tlz_Tls12Connection_ClientFinishedMismatch,
         serverFinish(&state, &side.cke, cf_rec, &out_buf),
     );
+}
+
+test "tlz tls12 connection: writeCertificate, the intermediates follow the end-entity" {
+    const leaf = [_]u8{ 0x30, 0x01, 0xaa };
+    const intermediate = [_]u8{ 0x30, 0x01, 0xbb };
+    var buf: [64]u8 = undefined;
+    var writer: Writer = .{ .buf = &buf };
+
+    writeCertificate(&writer, &leaf, &intermediate);
+
+    const head = [_]u8{ 11, 0, 0, 15, 0, 0, 12 };
+    const entry_len = [_]u8{ 0, 0, 3 };
+    const want = head ++ entry_len ++ leaf ++ entry_len ++ intermediate;
+    try std.testing.expectEqualSlices(u8, &want, writer.slice());
 }
 

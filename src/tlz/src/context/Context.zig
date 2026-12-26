@@ -34,6 +34,7 @@
 
 const std = @import("std");
 const pem = @import("../crypto/pem.zig");
+const cert_list = @import("../crypto/cert_list.zig");
 const der_guard = @import("../crypto/der_guard.zig");
 const rsa = @import("../crypto/rsa.zig");
 const RsaPrivateKey = @import("../crypto/rsa/PrivateKey.zig");
@@ -56,6 +57,9 @@ const Ed25519 = std.crypto.sign.Ed25519;
 allocator: std.mem.Allocator,
 /// The end-entity certificate DER, owned and freed by deinit.
 cert_der: []u8,
+/// The intermediates of the certificate file, back to back DER, owned and freed by
+/// deinit. Empty when the file holds one certificate.
+intermediates_der: []u8 = &.{},
 /// The signing key matching the certificate key type.
 signing_key: SigningKey,
 alpn: []const Alpn,
@@ -109,6 +113,31 @@ fn decodeError(err: pem.DecodeError) Error {
         error.Tlz_Pem_Invalid => error.Tlz_Context_InvalidPem,
         error.Tlz_Pem_BufferTooSmall => error.Tlz_Context_PemTooLarge,
     };
+}
+
+/// Decode every certificate of a PEM file back to back into `out`: the end-entity
+/// first, then its intermediates, as certbot writes fullchain.pem.
+///
+/// Return:
+/// - []const u8 (the certificates, a view into `out`)
+/// - Error.Tlz_Context_InvalidPem without a CERTIFICATE block or on bad base64
+/// - Error.Tlz_Context_CertificateChainTooLarge past `out`
+/// - Error.Tlz_Context_CertificateMalformed when a certificate is not sound DER
+fn decodeChain(out: []u8, cert_pem: []const u8) Error![]const u8 {
+    var len: usize = 0;
+    var pos: usize = 0;
+    while (pem.nextBlock(cert_pem, "CERTIFICATE", &pos)) |block| {
+        const der = pem.pemToDer(out[len..], block) catch |err| switch (err) {
+            error.Tlz_Pem_Invalid => return Error.Tlz_Context_InvalidPem,
+            error.Tlz_Pem_BufferTooSmall => return Error.Tlz_Context_CertificateChainTooLarge,
+        };
+        if (!der_guard.isSafeCertificate(der)) return Error.Tlz_Context_CertificateMalformed;
+
+        len += der.len;
+    }
+    if (len == 0) return Error.Tlz_Context_InvalidPem;
+
+    return out[0..len];
 }
 
 /// Read one PEM file. Four causes get four names, so a permission problem and a
@@ -250,6 +279,7 @@ pub const Error = error{
     Tlz_Context_MissingCurveForTls12,
     Tlz_Context_UnsupportedCertificateKey,
     Tlz_Context_CertificateMalformed,
+    Tlz_Context_CertificateChainTooLarge,
     Tlz_Context_CertFileNotFound,
     Tlz_Context_CertFileTooLarge,
     Tlz_Context_CertFileUnreadable,
@@ -285,8 +315,12 @@ pub const Error = error{
 
 /// Load the certificate and key, detect the key type, and check the policy.
 ///
+/// Note:
+/// - The certificate file may hold the whole chain (fullchain.pem): the end-entity
+///   first, then the intermediates. All of it is sent in the handshake.
+///
 /// Param:
-/// allocator - std.mem.Allocator (owns the certificate DER copy)
+/// allocator - std.mem.Allocator (owns the certificate DER copies)
 /// io - std.Io (reads the PEM files)
 /// config - Config (the settings, checked here)
 ///
@@ -298,20 +332,28 @@ pub const Error = error{
 /// - Error.Tlz_Context_CertPathIsDirectory or KeyPathIsDirectory for a directory
 /// - Error.Tlz_Context_CertFileTooLarge or KeyFileTooLarge past 1 MiB
 /// - Error.Tlz_Context_UnsupportedCertificateKey for another key type
+/// - Error.Tlz_Context_CertificateChainTooLarge past `cert_list.MAX_CHAIN_DER`
 pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Config) Error!Self {
     config.validate() catch |err| return configError(err);
 
     const cert_pem = try readPem(allocator, io, config.cert_path, .CERT);
     defer allocator.free(cert_pem);
 
-    var cert_der_buf: [DER_BUF]u8 = undefined;
-    const cert_der_view = pem.pemToDer(&cert_der_buf, cert_pem) catch |err| {
-        return decodeError(err);
+    var chain_buf: [cert_list.MAX_CHAIN_DER]u8 = undefined;
+    const chain = try decodeChain(&chain_buf, cert_pem);
+    var chain_pos: usize = 0;
+    const leaf_view = cert_list.next(chain, &chain_pos) orelse {
+        return Error.Tlz_Context_CertificateMalformed;
     };
-    const cert_der = allocator.dupe(u8, cert_der_view) catch |err| switch (err) {
+    const cert_der = allocator.dupe(u8, leaf_view) catch |err| switch (err) {
         error.OutOfMemory => return Error.Tlz_Context_OutOfMemory,
     };
     errdefer allocator.free(cert_der);
+
+    const intermediates_der = allocator.dupe(u8, chain[chain_pos..]) catch |err| switch (err) {
+        error.OutOfMemory => return Error.Tlz_Context_OutOfMemory,
+    };
+    errdefer allocator.free(intermediates_der);
 
     const key_pem = try readPem(allocator, io, config.key_path, .KEY);
     defer allocator.free(key_pem);
@@ -323,6 +365,7 @@ pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Config) Error!Self
     return .{
         .allocator = allocator,
         .cert_der = cert_der,
+        .intermediates_der = intermediates_der,
         .signing_key = signing_key,
         .alpn = config.alpn,
         .curves = config.curves,
@@ -395,6 +438,7 @@ pub fn initWith(
 /// - void
 pub fn deinit(self: *Self) void {
     self.allocator.free(self.cert_der);
+    self.allocator.free(self.intermediates_der);
 }
 
 /// The per-connection handshake options: the context supplies the identity and
@@ -415,6 +459,7 @@ pub fn handshakeOptions(
 ) HandshakeOptions {
     return .{
         .certificate_der = self.cert_der,
+        .intermediates_der = self.intermediates_der,
         .signing_key = self.signing_key,
         .ephemeral_secret = ephemeral_secret,
         .server_random = server_random,
@@ -586,6 +631,56 @@ test "tlz context: Context, init loads an ECDSA P-256 certificate and key" {
 
     try std.testing.expect(ctx.signing_key == .ecdsa_p256);
     try std.testing.expectEqual(@as(usize, 472), ctx.cert_der.len);
+}
+
+test "tlz context: Context, init splits a fullchain into leaf and intermediates" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeEcFiles(&tmp);
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "fullchain.pem",
+        .data = EC_CERT_PEM ++ EC_CERT_PEM ++ EC_CERT_PEM,
+    });
+    var cert_path_buf: [128]u8 = undefined;
+    var key_path_buf: [128]u8 = undefined;
+
+    var ctx = try init(std.testing.allocator, std.testing.io, .{
+        .cert_path = try tmpPath(&cert_path_buf, &tmp, "fullchain.pem"),
+        .key_path = try tmpPath(&key_path_buf, &tmp, "key.pem"),
+    });
+    defer ctx.deinit();
+    const opts = ctx.handshakeOptions(@splat(0), @splat(0), @splat(0));
+
+    try std.testing.expectEqual(@as(usize, 472), ctx.cert_der.len);
+    try std.testing.expectEqual(@as(usize, 2 * 472), opts.intermediates_der.len);
+}
+
+test "tlz context: Context, init with a chain past the limit is too large" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeEcFiles(&tmp);
+    const copies = comptime cert_list.MAX_CHAIN_DER / 472 + 1;
+    const long_chain = comptime blk: {
+        var text: []const u8 = "";
+        for (0..copies) |_| text = text ++ EC_CERT_PEM;
+
+        break :blk text;
+    };
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "fullchain.pem",
+        .data = long_chain,
+    });
+    var cert_path_buf: [128]u8 = undefined;
+    var key_path_buf: [128]u8 = undefined;
+
+    try std.testing.expectError(Error.Tlz_Context_CertificateChainTooLarge, init(
+        std.testing.allocator,
+        std.testing.io,
+        .{
+            .cert_path = try tmpPath(&cert_path_buf, &tmp, "fullchain.pem"),
+            .key_path = try tmpPath(&key_path_buf, &tmp, "key.pem"),
+        },
+    ));
 }
 
 test "tlz context: Context, init with a missing key is not found" {

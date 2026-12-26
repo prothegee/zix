@@ -40,6 +40,8 @@ const EcdsaP256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 
 /// The end-entity certificate DER, borrowed.
 certificate_der: []const u8,
+/// The intermediates sent after it, back to back DER, borrowed. Empty for none.
+intermediates_der: []const u8 = "",
 /// The ServerKeyExchange signing key (ECDSA P-256).
 signing_key: EcdsaP256.KeyPair,
 /// The secp256r1 ephemeral seed, reduced to a scalar internally.

@@ -40,6 +40,7 @@ const alert = @import("alert.zig");
 const handshake = @import("handshake.zig");
 const extensions = @import("extensions.zig");
 const key_schedule = @import("key_schedule.zig");
+const cert_list = @import("crypto/cert_list.zig");
 const certificate = @import("crypto/certificate.zig");
 const Transcript = @import("key_schedule/Transcript.zig");
 const ClientHello = @import("handshake/ClientHello.zig");
@@ -57,8 +58,12 @@ const HASH_LENGTH = key_schedule.HASH_LENGTH;
 // --------------------------------------------------------- //
 // Private:
 
-/// Server flight build buffer: caps the server certificate plus the flight messages.
-const SERVER_FLIGHT_BUF: usize = 4096;
+/// Flight bytes besides the Certificate: EncryptedExtensions, CertificateRequest, an
+/// RSA-4096 CertificateVerify, and Finished.
+const FLIGHT_MESSAGES_MAX: usize = 1024;
+
+/// Server flight build buffer: the certificate chain plus the other messages.
+const SERVER_FLIGHT_BUF: usize = cert_list.MAX_CHAIN_DER + 2 * FLIGHT_MESSAGES_MAX;
 
 /// HelloRetryRequest build buffer.
 const HELLO_RETRY_BUF: usize = 256;
@@ -235,9 +240,10 @@ fn buildFlight(
         appendMessage(flight, transcript, cert_request);
     }
 
-    const cert_msg = certificate.buildCertificate(
+    const cert_msg = certificate.buildCertificateChain(
         flight.buf[flight.len..],
         opts.certificate_der,
+        opts.intermediates_der,
     );
     appendMessage(flight, transcript, cert_msg);
 
@@ -268,6 +274,14 @@ fn completeHandshake(
 ) Inner!HandshakeResult {
     // The key schedule is SHA-256 / AES-128-GCM only, negotiate never picks another
     if (negotiated.cipher != .AES_128_GCM_SHA256) return Error.Tlz_Connection_UnsupportedCipher;
+
+    const cert_len = certificate.certificateMessageLen(
+        opts.certificate_der,
+        opts.intermediates_der,
+    );
+    if (cert_len + FLIGHT_MESSAGES_MAX > SERVER_FLIGHT_BUF) {
+        return Error.Tlz_Connection_MessageTooLong;
+    }
 
     // The client must have offered the key's scheme (RFC 8446 4.4.2.2, 4.4.3)
     if (!hello.offersSignatureScheme(opts.signing_key.scheme())) {
@@ -339,6 +353,9 @@ fn completeHandshake(
     const master = key_schedule.HkdfSha256.extract(&derived_master, &zero);
     const server_ap = key_schedule.deriveSecret(master, "s ap traffic", through_finished);
     const client_ap = key_schedule.deriveSecret(master, "c ap traffic", through_finished);
+    connection.server_app_secret = server_ap;
+    connection.client_app_secret = client_ap;
+    connection.key_update_due = .init(false);
     key_schedule.expandLabel(&connection.server_app_key, server_ap, "key", "");
     key_schedule.expandLabel(&connection.server_app_iv, server_ap, "iv", "");
     key_schedule.expandLabel(&connection.client_app_key, client_ap, "key", "");
@@ -1150,5 +1167,36 @@ test "tlz: connection, serverHandshake that needs a retry is refused" {
         Error.Tlz_Connection_HelloRetryRequestUnsupported,
         serverHandshake(try traceOptions(&DUMMY_DER, false), client_hello, &out),
     );
+}
+
+test "tlz connection: serverHandshake, a chain past the flight buffer is refused" {
+    var hello_buf: [512]u8 = undefined;
+    const public = X25519.recoverPublicKey(@splat(0x42));
+    const client_hello = buildHrrClientHello(&hello_buf, &public, null);
+    const long_leaf: [SERVER_FLIGHT_BUF]u8 = @splat(0x30);
+    var out: [SERVER_FLIGHT_BUF + 1024]u8 = undefined;
+
+    try std.testing.expectError(
+        Error.Tlz_Connection_MessageTooLong,
+        serverHandshake(try traceOptions(&long_leaf, false), client_hello, &out),
+    );
+}
+
+test "tlz connection: serverHandshake, the longest chain fits the flight" {
+    var hello_buf: [512]u8 = undefined;
+    const public = X25519.recoverPublicKey(@splat(0x42));
+    const client_hello = buildHrrClientHello(&hello_buf, &public, null);
+    const leaf: [cert_list.MAX_CHAIN_DER / 2]u8 = @splat(0x30);
+    var intermediate: [cert_list.MAX_CHAIN_DER / 2]u8 = @splat(0);
+    intermediate[0] = 0x30;
+    intermediate[1] = 0x82;
+    std.mem.writeInt(u16, intermediate[2..4], intermediate.len - 4, .big);
+    var opts = try traceOptions(&leaf, true);
+    opts.intermediates_der = &intermediate;
+    var out: [SERVER_FLIGHT_BUF + 1024]u8 = undefined;
+
+    const result = try serverHandshake(opts, client_hello, &out);
+
+    try std.testing.expect(result.to_send.len > cert_list.MAX_CHAIN_DER);
 }
 

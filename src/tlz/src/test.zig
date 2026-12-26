@@ -91,6 +91,7 @@ test {
     _ = @import("crypto/rsa/crt.zig");
     _ = @import("crypto/certificate.zig");
     _ = @import("crypto/certificate/signing_key.zig");
+    _ = @import("crypto/cert_list.zig");
     _ = @import("crypto/cert_verify.zig");
     _ = @import("crypto/cert_verify/PathConstraints.zig");
 

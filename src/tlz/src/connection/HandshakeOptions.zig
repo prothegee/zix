@@ -43,6 +43,8 @@ const NamedGroup = @import("../named_group.zig").NamedGroup;
 
 /// The end-entity certificate DER, borrowed.
 certificate_der: []const u8,
+/// The intermediates sent after it, back to back DER, borrowed. Empty for none.
+intermediates_der: []const u8 = "",
 /// The CertificateVerify signing key. Its scheme must be one the client offered.
 signing_key: SigningKey,
 /// The ephemeral ECDHE private key.

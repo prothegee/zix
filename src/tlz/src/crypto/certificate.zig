@@ -36,6 +36,7 @@ const std = @import("std");
 const Reader = @import("../wire/Reader.zig");
 const Writer = @import("../wire/Writer.zig");
 const key_schedule = @import("../key_schedule.zig");
+const cert_list = @import("cert_list.zig");
 const rsa = @import("rsa.zig");
 const RsaPrivateKey = @import("rsa/PrivateKey.zig");
 const SigningKey = @import("certificate/signing_key.zig").SigningKey;
@@ -164,6 +165,21 @@ fn verifyClientInner(
     };
 }
 
+/// Certificate message bytes before the first entry: type, length, empty request
+/// context, list length.
+const CERTIFICATE_HEADER_LEN: usize = 1 + 3 + 1 + 3;
+
+/// What one certificate_list entry adds to its DER: length and empty extensions.
+const ENTRY_OVERHEAD: usize = 3 + 2;
+
+/// One certificate_list entry: the DER with empty entry extensions.
+fn writeCertificateEntry(writer: *Writer, der: []const u8) void {
+    const entry = writer.placeU24();
+    writer.writeBytes(der);
+    writer.patchU24(entry);
+    writer.writeU16(0);
+}
+
 // --------------------------------------------------------- //
 // Public:
 
@@ -212,6 +228,24 @@ pub const CLIENT_CERTIFICATE_VERIFY_CONTEXT = "TLS 1.3, client CertificateVerify
 /// Return:
 /// - []const u8 (the wire message, a view into `buf`)
 pub fn buildCertificate(buf: []u8, der: []const u8) []const u8 {
+    return buildCertificateChain(buf, der, "");
+}
+
+/// Build the Certificate message with the intermediates after the end-entity
+/// (RFC 8446 4.4.2), so a client that knows only the root can build the path.
+///
+/// Param:
+/// buf - []u8 (the destination, at least `certificateMessageLen` bytes)
+/// der - []const u8 (the end-entity certificate DER)
+/// intermediates_der - []const u8 (certificates back to back, empty for none)
+///
+/// Return:
+/// - []const u8 (the wire message, a view into `buf`)
+pub fn buildCertificateChain(
+    buf: []u8,
+    der: []const u8,
+    intermediates_der: []const u8,
+) []const u8 {
     var writer: Writer = .{ .buf = buf };
 
     writer.writeU8(@intFromEnum(HandshakeType.CERTIFICATE));
@@ -220,15 +254,36 @@ pub fn buildCertificate(buf: []u8, der: []const u8) []const u8 {
     writer.writeU8(0);
 
     const list = writer.placeU24();
-    const entry = writer.placeU24();
-    writer.writeBytes(der);
-    writer.patchU24(entry);
-    writer.writeU16(0);
+    writeCertificateEntry(&writer, der);
+
+    var pos: usize = 0;
+    while (cert_list.next(intermediates_der, &pos)) |intermediate| {
+        writeCertificateEntry(&writer, intermediate);
+    }
     writer.patchU24(list);
 
     writer.patchU24(header);
 
     return writer.slice();
+}
+
+/// The bytes `buildCertificateChain` writes for the same certificates.
+///
+/// Param:
+/// der - []const u8 (the end-entity certificate DER)
+/// intermediates_der - []const u8 (certificates back to back, empty for none)
+///
+/// Return:
+/// - usize
+pub fn certificateMessageLen(der: []const u8, intermediates_der: []const u8) usize {
+    var total = CERTIFICATE_HEADER_LEN + ENTRY_OVERHEAD + der.len;
+
+    var pos: usize = 0;
+    while (cert_list.next(intermediates_der, &pos)) |intermediate| {
+        total += ENTRY_OVERHEAD + intermediate.len;
+    }
+
+    return total;
 }
 
 /// Build the CertificateRequest message (RFC 8446 4.3.2): an empty request context
@@ -514,6 +569,26 @@ test "tlz crypto: certificate, Certificate message wraps the DER" {
     const entry_len = try reader.readU24();
     try std.testing.expectEqualSlices(u8, &der, try reader.readBytes(entry_len));
     try std.testing.expectEqual(@as(u16, 0), try reader.readU16());
+}
+
+test "tlz crypto: certificate, the intermediates follow the end-entity" {
+    const leaf = [_]u8{ 0x30, 0x01, 0xaa };
+    const intermediates = [_]u8{ 0x30, 0x01, 0xbb, 0x30, 0x02, 0xcc, 0xdd };
+    var buf: [64]u8 = undefined;
+
+    const message = buildCertificateChain(&buf, &leaf, &intermediates);
+
+    var reader: Reader = .{ .buf = message };
+    _ = try reader.readU8();
+    try std.testing.expectEqual(message.len - 4, try reader.readU24());
+    _ = try reader.readU8();
+    try std.testing.expectEqual(message.len - 8, try reader.readU24());
+    for ([_][]const u8{ &leaf, intermediates[0..3], intermediates[3..] }) |want| {
+        try std.testing.expectEqualSlices(u8, want, try reader.readBytes(try reader.readU24()));
+        try std.testing.expectEqual(@as(u16, 0), try reader.readU16());
+    }
+    try std.testing.expectEqual(@as(usize, 0), reader.remaining());
+    try std.testing.expectEqual(message.len, certificateMessageLen(&leaf, &intermediates));
 }
 
 test "tlz crypto: certificate, CertificateVerify content has the RFC framing" {

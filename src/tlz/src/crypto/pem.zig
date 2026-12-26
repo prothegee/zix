@@ -37,6 +37,11 @@ const DerReader = @import("DerReader.zig");
 // --------------------------------------------------------- //
 // Private:
 
+/// The armor of a PEM block (RFC 7468 2).
+const ARMOR_BEGIN = "-----BEGIN ";
+const ARMOR_END = "-----END ";
+const ARMOR_DASHES = "-----";
+
 /// The key parse path: the DER cursor plus this module's own key error.
 const KeyInner = KeyError || DerReader.Error;
 
@@ -117,6 +122,33 @@ pub const KeyError = error{
 
 /// Base64 accumulation cap: the largest PEM certificate or key body accepted.
 pub const MAX_PEM_BYTES: usize = 16384;
+
+/// Find the next PEM block with a label, e.g. each CERTIFICATE of a fullchain.pem.
+///
+/// Note:
+/// - Text around the blocks and blocks with another label are skipped.
+///
+/// Param:
+/// pem - []const u8 (the PEM text)
+/// label - []const u8 (the armor label, e.g. "CERTIFICATE")
+/// pos - *usize (where to search from, moved past the block)
+///
+/// Return:
+/// - ?[]const u8 (the block with its armor lines, for `pemToDer`)
+/// - null when no whole block is left
+pub fn nextBlock(pem: []const u8, label: []const u8, pos: *usize) ?[]const u8 {
+    while (std.mem.findPos(u8, pem, pos.*, ARMOR_BEGIN)) |begin| {
+        const label_start = begin + ARMOR_BEGIN.len;
+        const label_end = std.mem.findPos(u8, pem, label_start, ARMOR_DASHES) orelse return null;
+        const end = std.mem.findPos(u8, pem, label_end, ARMOR_END) orelse return null;
+        const line_end = std.mem.findScalarPos(u8, pem, end, '\n') orelse pem.len;
+        pos.* = line_end;
+
+        if (std.mem.eql(u8, pem[label_start..label_end], label)) return pem[begin..line_end];
+    }
+
+    return null;
+}
 
 /// Decode a PEM document body to DER.
 ///
@@ -199,6 +231,19 @@ const ED25519_KEY_PEM =
 ;
 
 const ED25519_SEED_HEX = "5c292539bab77c312014c656a943d76b5202109a8ee0f39d620dc934165a288c";
+
+const TWO_BLOCKS_PEM =
+    \\subject=leaf
+    \\-----BEGIN CERTIFICATE-----
+    \\MAGq
+    \\-----END CERTIFICATE-----
+    \\-----BEGIN EC PARAMETERS-----
+    \\MAG7
+    \\-----END EC PARAMETERS-----
+    \\-----BEGIN CERTIFICATE-----
+    \\MALMAA==
+    \\-----END CERTIFICATE-----
+;
 
 test "tlz crypto: pem, SEC1 ECDSA key gives the 32-byte scalar" {
     var der_buf: [256]u8 = undefined;
@@ -290,5 +335,24 @@ test "tlz crypto: pem, ed25519SeedFromPkcs8 on a SEC1 key is an invalid key" {
     const der = try pemToDer(&der_buf, EC_KEY_PEM);
 
     try std.testing.expectError(Error.Tlz_Pem_InvalidKey, ed25519SeedFromPkcs8(der));
+}
+
+test "tlz crypto: pem, nextBlock walks the blocks of one label" {
+    var pos: usize = 0;
+    var out: [8]u8 = undefined;
+
+    const first = nextBlock(TWO_BLOCKS_PEM, "CERTIFICATE", &pos).?;
+    try std.testing.expectEqualSlices(u8, "\x30\x01\xaa", try pemToDer(&out, first));
+
+    const second = nextBlock(TWO_BLOCKS_PEM, "CERTIFICATE", &pos).?;
+    try std.testing.expectEqualSlices(u8, "\x30\x02\xcc\x00", try pemToDer(&out, second));
+    try std.testing.expect(nextBlock(TWO_BLOCKS_PEM, "CERTIFICATE", &pos) == null);
+}
+
+test "tlz crypto: pem, nextBlock on a cut block is null" {
+    var pos: usize = 0;
+
+    const cut = "-----BEGIN CERTIFICATE-----\nMAGq\n";
+    try std.testing.expect(nextBlock(cut, "CERTIFICATE", &pos) == null);
 }
 
