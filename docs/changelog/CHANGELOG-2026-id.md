@@ -661,6 +661,20 @@ __**Fix:**__
 - Logon `zix.Fix`: SenderCompID yang lebih dari 64 byte ditulis melewati buffer sesi.
   Logon itu sekarang ditolak dan koneksi ditutup.
 
+- TLS 1.3 `tlz` (keamanan, keduanya sebelum klien membuktikan kunci apa pun):
+    - `legacy_session_id` ClientHello yang lebih dari 32 byte (sampai 255) di-echo ke
+      buffer HelloRetryRequest 256 byte dan ditulis melewati ujungnya: crash di
+      ReleaseSafe, out-of-bounds write di ReleaseFast. Sekarang ditolak dengan alert
+      `illegal_parameter` (RFC 8446 4.1.2). `serializeServerHello` dan
+      `serializeHelloRetryRequest` mengembalikan hasil kosong untuk id seperti itu.
+    - Record Finished klien yang lebih besar dari buffer 512 byte-nya didekripsi melewati
+      ujung buffer. `record.deprotect` sekarang memeriksa ciphertext terhadap `out` dan
+      mengembalikan `Tlz_Record_OutputTooSmall`, yang juga mencakup record Certificate,
+      CertificateVerify, dan auth flight klien.
+    - Member error baru: `Tlz_Record_OutputTooSmall`, `Tlz_ServerConnection_OutputTooSmall`,
+      `Tlz_ClientConnection_OutputTooSmall`, `Tlz_Client_OutputTooSmall`,
+      `ZixTls_H2Terminator_OutputTooSmall`, dan `ZixHttp1_TlsServe_OutputTooSmall`.
+
 <br>
 
 ## 0.5.0 (2026-08-26)

@@ -640,6 +640,20 @@ __**Fix:**__
 - `zix.Fix` Logon: a SenderCompID longer than 64 bytes was written past the session
   buffer. The Logon is now refused and the connection closes.
 
+- `tlz` TLS 1.3 (security, both before the client proves any key):
+    - A ClientHello `legacy_session_id` longer than 32 bytes (up to 255) was echoed into
+      the 256-byte HelloRetryRequest buffer and written past its end: a crash in
+      ReleaseSafe, an out-of-bounds write in ReleaseFast. It is now refused with an
+      `illegal_parameter` alert (RFC 8446 4.1.2). `serializeServerHello` and
+      `serializeHelloRetryRequest` return empty for such an id.
+    - A client Finished record larger than its 512-byte buffer was decrypted past the
+      buffer end. `record.deprotect` now checks the ciphertext against `out` and returns
+      `Tlz_Record_OutputTooSmall`, which also covers the client Certificate,
+      CertificateVerify, and auth flight records.
+    - New error members: `Tlz_Record_OutputTooSmall`, `Tlz_ServerConnection_OutputTooSmall`,
+      `Tlz_ClientConnection_OutputTooSmall`, `Tlz_Client_OutputTooSmall`,
+      `ZixTls_H2Terminator_OutputTooSmall`, and `ZixHttp1_TlsServe_OutputTooSmall`.
+
 <br>
 
 ## 0.5.0 (2026-08-26)
