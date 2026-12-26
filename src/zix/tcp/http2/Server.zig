@@ -40,7 +40,6 @@ const dispatch_epoll = @import("dispatch/epoll.zig");
 const dispatch_uring = @import("dispatch/uring.zig");
 const log = @import("log.zig");
 const tls_mux = @import("tls_mux.zig");
-const tls_serve = @import("tls_serve.zig");
 const StaticCacheRegistry = @import("../../utils/static/StaticCacheRegistry.zig");
 const ignoreSigpipe = @import("../../utils/ignore_sigpipe.zig").ignoreSigpipe;
 const OS = @import("builtin").target.os.tag;
@@ -179,17 +178,6 @@ fn dispatchUringError(err: dispatch_uring.Error) Error {
     };
 }
 
-fn dispatchTlsServeError(err: tls_serve.Error) Error {
-    return switch (err) {
-        error.ZixHttp2_TlsServe_ResolveFailed
-            => Error.ZixHttp2_Server_ResolveFailed,
-        error.ZixHttp2_TlsServe_ListenFailed
-            => Error.ZixHttp2_Server_ListenFailed,
-        error.ZixHttp2_TlsServe_AcceptFailed
-            => Error.ZixHttp2_Server_AcceptFailed,
-    };
-}
-
 fn dispatchTlsMuxError(err: tls_mux.Error) Error {
     return switch (err) {
         error.ZixHttp2_TlsMux_ResolveFailed
@@ -207,7 +195,7 @@ fn dispatchTlsMuxError(err: tls_mux.Error) Error {
 /// Thread body for the .ASYNC dual listener: h2 over TLS on tls_port while the
 /// cleartext model serves port. A failure is logged, cleartext keeps serving.
 fn serveTlsThread(config: Config, handler: HandlerFn, ctx: *const tlz.Context) void {
-    tls_serve.runTls(config, handler, ctx) catch |err| {
+    dispatch_async.runTls(config, handler, ctx) catch |err| {
         log.logSystem(
             config,
             .ERROR,
@@ -220,12 +208,12 @@ fn serveTlsThread(config: Config, handler: HandlerFn, ctx: *const tlz.Context) v
 /// Serve h2 over TLS only, on config.port.
 ///
 /// Note:
-/// - .ASYNC runs one task per connection and also serves TLS 1.2.
-/// - .EPOLL and .URING run the multiplexed TLS workers (TLS 1.3).
+/// - .ASYNC runs its fixed workers and park, the same as for cleartext.
+/// - .EPOLL and .URING run the multiplexed TLS workers.
 fn runTlsOnly(self: *const Self, ctx: *const tlz.Context) Error!void {
     return switch (self.config.dispatch_model) {
-        .ASYNC => tls_serve.runTls(self.config, self.handler, ctx) catch |err| {
-            return dispatchTlsServeError(err);
+        .ASYNC => dispatch_async.runTls(self.config, self.handler, ctx) catch |err| {
+            return dispatchError(err);
         },
         .EPOLL,
         .URING,
@@ -242,7 +230,7 @@ fn runTlsOnly(self: *const Self, ctx: *const tlz.Context) Error!void {
 /// Start the TLS side of the dual listener (config.tls_port).
 ///
 /// Note:
-/// - .ASYNC: one extra accept thread serves h2 over TLS on tls_port.
+/// - .ASYNC: a second set of config.workers serves h2 over TLS on tls_port.
 /// - .EPOLL and .URING host the TLS connections in the cleartext workers, so
 ///   their dispatch binds tls_port itself. Nothing starts here.
 fn startTlsSide(self: *const Self, ctx: *const tlz.Context) Error!void {
@@ -291,7 +279,7 @@ pub const Error = error {
     ZixHttp2_Server_ResolveFailed,
     /// E.Q.: error.ZixHttp2_Async_ListenFailed
     ZixHttp2_Server_ListenFailed,
-    /// E.Q.: error.ZixHttp2_TlsServe_AcceptFailed
+    /// Not returned: a failed accept never ends the server
     ZixHttp2_Server_AcceptFailed,
     /// E.Q.: error.ZixHttp2_Async_SetupFailed
     ZixHttp2_Server_AsyncSetupFailed,
@@ -354,7 +342,6 @@ pub fn deinit(self: *Self) void {
 /// - Error.ZixHttp2_Server_DispatchModel_NotSupported when the model cannot run
 /// - Error.ZixHttp2_Server_PublicDir* when config.public_dir cannot be entered
 /// - Error.ZixHttp2_Server_ResolveFailed or ListenFailed from any model
-/// - Error.ZixHttp2_Server_AcceptFailed from the TLS accept loop
 /// - Error.ZixHttp2_Server_AsyncSetupFailed when .ASYNC cannot watch connections
 /// - Error.ZixHttp2_Server_EpollSetupFailed or UringSetupFailed when a Linux
 ///   model could not start its workers
@@ -576,13 +563,6 @@ test "zix http2: Server, dispatchError maps SetupFailed" {
     );
 }
 
-test "zix http2: Server, dispatchTlsServeError maps AcceptFailed" {
-    try std.testing.expectEqual(
-        Error.ZixHttp2_Server_AcceptFailed,
-        dispatchTlsServeError(error.ZixHttp2_TlsServe_AcceptFailed),
-    );
-}
-
 test "zix http2: Server, ASYNC with an unresolvable ip is ResolveFailed" {
     var server = testServer(.ASYNC);
     server.config.ip = "not-an-ip";
@@ -696,7 +676,7 @@ test "zix http2: Server, TLS with an unresolvable ip is ResolveFailed" {
 test "zix http2: Server, maps a TLS bind failure" {
     try std.testing.expectEqual(
         Error.ZixHttp2_Server_ListenFailed,
-        dispatchTlsServeError(error.ZixHttp2_TlsServe_ListenFailed),
+        dispatchError(error.ZixHttp2_Async_ListenFailed),
     );
     try std.testing.expectEqual(
         Error.ZixHttp2_Server_ResolveFailed,
