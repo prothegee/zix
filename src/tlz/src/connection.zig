@@ -290,6 +290,8 @@ fn completeHandshake(
             .key_exchange = kex.serverPublic(),
         },
     );
+    if (server_hello.len == 0) return Error.Tlz_Connection_IllegalParameter;
+
     transcript.update(server_hello);
     writeRecordHeader(&writer, CONTENT_TYPE_HANDSHAKE, server_hello.len);
     writer.len += server_hello.len;
@@ -452,6 +454,7 @@ pub fn serverHelloRetry(
         .AES_128_GCM_SHA256,
         group,
     );
+    if (hrr.len == 0) return Error.Tlz_Connection_IllegalParameter;
 
     var writer: Writer = .{ .buf = out };
     writeRecordHeader(&writer, CONTENT_TYPE_HANDSHAKE, hrr.len);
@@ -690,10 +693,10 @@ fn sealClientHandshake(
     return record.protect(out, message, .HANDSHAKE, conn.client_hs_key, conn.client_hs_iv, seq);
 }
 
-/// A ClientHello offering X25519 and secp256r1, with key shares only for the groups
-/// passed in. A null share is offered without a key share, the HRR trigger.
-fn buildHrrClientHello(
+/// buildHrrClientHello with a chosen legacy_session_id, at most 255 bytes.
+fn buildHrrClientHelloWithSessionId(
     buf: []u8,
+    session_id: []const u8,
     x25519_share: ?[]const u8,
     secp_share: ?[]const u8,
 ) []const u8 {
@@ -702,7 +705,8 @@ fn buildHrrClientHello(
     const header = writer.placeU24();
     writer.writeU16(handshake.VERSION_TLS_1_2);
     writer.writeBytes(&std.mem.zeroes([32]u8));
-    writer.writeU8(0);
+    writer.writeU8(@intCast(session_id.len));
+    writer.writeBytes(session_id);
     writer.writeU16(2);
     writer.writeU16(@intFromEnum(CipherSuite.AES_128_GCM_SHA256));
     writer.writeU8(1);
@@ -744,6 +748,16 @@ fn buildHrrClientHello(
     writer.patchU24(header);
 
     return writer.slice();
+}
+
+/// A ClientHello offering X25519 and secp256r1, with key shares only for the groups
+/// passed in. A null share is offered without a key share, the HRR trigger.
+fn buildHrrClientHello(
+    buf: []u8,
+    x25519_share: ?[]const u8,
+    secp_share: ?[]const u8,
+) []const u8 {
+    return buildHrrClientHelloWithSessionId(buf, "", x25519_share, secp_share);
 }
 
 test "tlz: connection, RFC 8448 ServerHello record is byte exact" {
@@ -1054,6 +1068,27 @@ test "tlz: connection, HelloRetryRequest carries the HRR random" {
         retry.to_send[11..43],
     );
     try std.testing.expectEqual(NamedGroup.X25519, retry.state.group);
+}
+
+test "tlz: connection, serverHelloRetry on a 255-byte session id is illegal_parameter" {
+    var dummy_secp: [65]u8 = @splat(0xAB);
+    dummy_secp[0] = 0x04;
+    const session_id: [255]u8 = @splat(0x5A);
+    var hello_buf: [1024]u8 = undefined;
+    const client_hello1 = buildHrrClientHelloWithSessionId(
+        &hello_buf,
+        &session_id,
+        null,
+        &dummy_secp,
+    );
+    var out: [1024]u8 = undefined;
+
+    const opts = try traceOptions(&DUMMY_DER, false);
+
+    try std.testing.expectError(
+        Error.Tlz_Connection_IllegalParameter,
+        serverHelloRetry(opts, client_hello1, &out),
+    );
 }
 
 test "tlz: connection, second ClientHello after the retry completes" {
