@@ -135,9 +135,10 @@ __**Update:**__
     - Default `max_request_body` adalah 2 MiB (sebelumnya 8 MiB).
     - `large_body_rcvbuf` di-rename menjadi `large_body_recv_buf`.
     - `worker_stack_compress_bytes` di-rename menjadi `compress_worker_stack_size_bytes`.
-      Field ini sudah diterima tetapi belum diterapkan.
-    - Default `worker_stack_size_bytes` adalah 1 MiB (sebelumnya 512 KiB). Field ini
-      sudah diterima tetapi belum diterapkan.
+      Saat `compress` aktif, ini batas bawah stack worker.
+    - Default `worker_stack_size_bytes` adalah 1 MiB (sebelumnya 512 KiB), diterapkan ke worker
+      `.EPOLL` dan `.URING`, dengan maupun tanpa TLS. Handler dengan local lebih besar dari itu
+      harus menaikkannya.
     - `max_entries` dan `max_value_bytes` diganti dengan `cache_max_entries` dan
       `cache_max_value_bytes`.
     - `.ASYNC` melayani di grup tetap `workers` thread (0 = cpu_count, dulu diabaikan) dan
@@ -616,8 +617,20 @@ __**Fix:**__
       pemeriksaan batas: satu Initial client yang dibuat khusus mem-panic worker (Debug,
       ReleaseSafe) atau merusak memori (ReleaseFast). Frame yang berakhir melewati buffer
       sekarang tidak menulis apa pun (RFC 9000 7.5).
+    - Response yang lebih besar dari satu packet bisa macet selamanya saat packet hilang, atau
+      dengan banyak response besar sekaligus: ring sent-range menimpa range yang belum di-ack,
+      dan range yang tertimpa tidak pernah dikirim ulang. Pump sekarang menunggu slot bebas.
+    - Packet hilang yang berisi response kecil, SETTINGS, atau kredit stream tidak pernah
+      dikirim ulang. Sekarang disimpan di pool per worker (1024 packet, 1,1 MiB, hanya disentuh
+      saat dipakai) sampai di-ack.
+    - Lebih dari 64 response besar sekaligus dijawab 500 padahal 128 stream diberikan. Sekarang
+      ada 128 slot kirim, `max_streams` di atas itu dibatasi, dan stream yang masih dijawab
+      menahan kreditnya.
+    - Rantai sertifikat dikirim. Handshake flight dipecah ke beberapa packet, dan yang belum
+      diizinkan budget 3x milik alamat yang belum tervalidasi menunggu client.
     - `flight.buildHandshakeFlight` menulis melewati buffer 2048 byte-nya untuk DER
-      sertifikat melewati 2035 byte. Sekarang mengembalikan null sebelum ada tulisan.
+      sertifikat melewati 2035 byte. Flight yang melewati buffer sekarang mengembalikan null sebelum ada
+      tulisan.
     - `demux.Table` berputar selamanya saat setiap bucket indeks terpakai (`addAlias`
       kedua pada tabel penuh). Probe sekarang berhenti setelah satu putaran.
     - `qpack.decodePrefixedInt` overflow shift-nya setelah 10 byte kelanjutan, panic dari
@@ -680,6 +693,19 @@ __**Fix:**__
   `BufferFull`, `UnexpectedEOF`, dan `FieldNumberTooLarge`.
 
 - `grpc-timeout` panic pada nilai di luar jangkauan (`99999999H`). Sekarang `Overflow`.
+
+- `zix.Fix` di `.ASYNC` dan `.EPOLL` tidak memasang `TCP_NODELAY`: balasan untuk satu batch
+  pipelined menunggu ACK client sekitar 40 ms.
+
+- Test packet `zix.Udp` membandingkan padding struct dan gagal di ReleaseSafe. Konversi urutan
+  byte-nya sendiri tidak berubah.
+
+- Sertifikat server `tlz`:
+    - `cert_path` menerima rantai (`fullchain.pem`), sebelumnya gagal dengan
+      `Tlz_Context_InvalidPem`. Intermediate dikirim di TLS 1.3, TLS 1.2, dan HTTP/3, total
+      paling banyak 8 KiB DER. Member error baru: `Tlz_Context_CertificateChainTooLarge`.
+    - KeyUpdate dari klien menutup koneksi dengan `unexpected_message`. Sekarang diterima, dan
+      dijawab sebelum record berikutnya saat klien memintanya (RFC 8446 4.6.3).
 
 - Logon `zix.Fix`: SenderCompID yang lebih dari 64 byte ditulis melewati buffer sesi.
   Logon itu sekarang ditolak dan koneksi ditutup.
