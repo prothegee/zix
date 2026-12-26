@@ -62,7 +62,7 @@ pub const SigningKey = union(enum) {
 };
 ```
 
-Builders for Certificate, CertificateRequest, CertificateVerify, and Finished. CertificateVerify signs `0x20 * 64 || context string || 0x00 || transcript hash` (RFC 8446 4.4.3) with the key's scheme: ECDSA gives a DER signature, Ed25519 the raw 64 bytes, RSA the `rsa_pss_rsae_sha256` signature. `buildCertificateVerify` takes the PSS salt, the ECDSA and Ed25519 paths ignore it. Finished `verify_data` is `HMAC(finished_key, transcript hash)`, checked byte for byte against the RFC 8448 trace in the file's tests. `verifyClientCertificateVerify` is the mTLS side.
+Builders for Certificate (`buildCertificateChain` adds the intermediates), CertificateRequest, CertificateVerify, and Finished. CertificateVerify signs `0x20 * 64 || context string || 0x00 || transcript hash` (RFC 8446 4.4.3) with the key's scheme: ECDSA gives a DER signature, Ed25519 the raw 64 bytes, RSA the `rsa_pss_rsae_sha256` signature. `buildCertificateVerify` takes the PSS salt, the ECDSA and Ed25519 paths ignore it. Finished `verify_data` is `HMAC(finished_key, transcript hash)`, checked byte for byte against the RFC 8448 trace in the file's tests. `verifyClientCertificateVerify` is the mTLS side.
 
 ## connection.zig
 
@@ -70,6 +70,7 @@ Builders for Certificate, CertificateRequest, CertificateVerify, and Finished. C
 
 ```zig
 certificate_der: []const u8,
+intermediates_der: []const u8 = "", // back to back DER, sent after it
 signing_key: SigningKey,
 ephemeral_secret: [32]u8, // fresh per connection
 server_random: [32]u8, // fresh per connection
@@ -92,7 +93,8 @@ Parse the ClientHello, `negotiate`, seed the transcript with the ClientHello, th
 Holds the application keys, the client handshake keys, the client Finished key, and three sequence numbers (`server_app_seq`, `client_app_seq`, `client_hs_seq`).
 
 - `writeAppData` and `writeAppData2` seal and bump `server_app_seq`. They return an empty slice when `out` is too small.
-- `readAppData` opens and classifies the inner type (RFC 8446 5.1): application_data gives the plaintext, an alert gives `PeerClosed`, a post-handshake handshake message gives `UnexpectedMessage`.
+- `readAppData` opens and classifies the inner type (RFC 8446 5.1): application_data gives the plaintext, an alert gives `PeerClosed`, a KeyUpdate moves the client keys and gives an empty slice, any other post-handshake handshake message gives `UnexpectedMessage`.
+- `keyUpdateDue` is true once the client asked for a KeyUpdate back. `keyUpdate(out)` seals it under the current server key and moves to the next one (RFC 8446 4.6.3). Send it before the next record. This side never starts an update by itself.
 - `verifyClientFinished` checks the client Finished against the transcript. `verifyClientCertFlight` and `verifyClientAuthFlight` check the client Certificate and CertificateVerify when `request_client_cert` is on.
 - `closeNotify` and `encryptedAlert` build outbound alerts.
 
@@ -106,10 +108,10 @@ Holds the application keys, the client handshake keys, the client Finished key, 
 
 1. `config.validate()`, with no I/O.
 2. Read both PEM files (`std.Io.Dir.cwd().readFileAlloc`, capped at 1 MiB). A missing file, a directory, a file too large, and an unreadable file each get their own error, for the cert and for the key.
-3. `pemToDer`, duplicate the certificate DER into an owned slice.
+3. Decode every `CERTIFICATE` block (`pem.nextBlock`, `pemToDer`): the first is the end-entity, the rest are its intermediates. Both are kept as owned slices. More than `cert_list.MAX_CHAIN_DER` (8 KiB) in total is `Tlz_Context_CertificateChainTooLarge`.
 4. Pass the certificate through `der_guard.isSafeCertificate`, parse it, and pick the key loader from `pub_key_algo`: ECDSA through `ecdsaScalarFromSec1`, Ed25519 through `ed25519SeedFromPkcs8`, RSA through `RsaPrivateKey.fromDer` (PKCS#1 or PKCS#8 by the PEM label), refused below RSA-2048 with `Tlz_Context_RsaKeyTooSmall`.
 
-`handshakeOptions(ephemeral_secret, server_random, pss_salt)` fills a `HandshakeOptions` from the context and the per-connection randoms. `allowsTls13` and `allowsTls12` read the version range. `deinit` frees the certificate DER.
+`handshakeOptions(ephemeral_secret, server_random, pss_salt)` fills a `HandshakeOptions` from the context and the per-connection randoms. `allowsTls13` and `allowsTls12` read the version range. `deinit` frees the certificate DER and the intermediates.
 
 ### validate
 
@@ -117,11 +119,15 @@ Refuses an empty curve or cipher list, a curve outside {X25519, SECP256R1}, a ci
 
 ## crypto/pem.zig
 
-`pemToDer(out, pem)` base64-decodes one PEM block (at most `MAX_PEM_BYTES` of base64). `ecdsaScalarFromSec1` pulls the 32 byte private scalar from a SEC1 EC key. `ed25519SeedFromPkcs8` pulls the 32 byte seed after the `04 22 04 20` PKCS#8 prefix.
+`nextBlock(pem, label, pos)` walks the blocks of one label. `pemToDer(out, pem)` base64-decodes one PEM block (at most `MAX_PEM_BYTES` of base64). `ecdsaScalarFromSec1` pulls the 32 byte private scalar from a SEC1 EC key. `ed25519SeedFromPkcs8` pulls the 32 byte seed after the `04 22 04 20` PKCS#8 prefix.
 
 ## crypto/der_guard.zig and crypto/DerReader.zig
 
 std's certificate DER reader does no bounds check, so a truncated certificate from a peer could make it read past the end. `isSafeCertificate` walks every element std later reads and refuses the certificate first if any is out of bounds. Every certificate from a peer or a file passes through it before std parses it. `DerReader.zig` is a small cursor for private key documents (tags, short and two byte lengths, INTEGER magnitudes).
+
+## crypto/cert_list.zig
+
+`next(list, pos)` walks certificates stored back to back as DER, the form the intermediates are kept in. `MAX_CHAIN_DER` (8 KiB) bounds the end-entity plus its intermediates.
 
 ## crypto/rsa.zig, crypto/rsa/
 
@@ -252,7 +258,7 @@ A resumable TLS server session that one worker drives for many connections. `Ses
 - TLS 1.3: `hello` calls `serverHandshake` and emits the flight, `finished` verifies the client Finished, `established` opens application data. A hello without a usable key share gets a HelloRetryRequest first (`retry`), and a ChangeCipherSpec before the second hello is skipped (RFC 8446 D.4).
 - TLS 1.2: for a 1.2-only client, or a context capped at 1.2, `hello` calls `Server12.serverFlight1`, `key_exchange` keeps the ClientKeyExchange, `finished_12` calls `Server12.serverFinish`. It needs an ECDSA P-256 key and a context that allows 1.2.
 
-A refused hello gets the alert its condition asks for (`alertRecordForError`). `outcome` is `PEER_CLOSED` when the peer sent an alert, so plaintext before it is still served. `Session.sealedLen` sizes a buffer for either version: a TLS 1.2 record costs 29 bytes, a TLS 1.3 one 22.
+A refused hello gets the alert its condition asks for (`alertRecordForError`). `outcome` is `PEER_CLOSED` when the peer sent an alert, so plaintext before it is still served. `Session.sealedLen` sizes a buffer for either version: a TLS 1.2 record costs 29 bytes, a TLS 1.3 one 22, plus one KeyUpdate record that may go ahead of the data.
 
 ### src/zix/multiplexers/tls_conn.zig
 
