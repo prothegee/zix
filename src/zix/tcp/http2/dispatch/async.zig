@@ -8,11 +8,14 @@
 //!
 //! ### brief:
 //!
-//! Async model: accept loop handing each h2c connection to a pool thread.
+//! Async model: a fixed group of workers serves readable h2c connections,
+//! idle ones wait in a ConnPark without a thread.
 //!
 //! ### note:
 //!
-//! n/a
+//! A handler runs on its worker, so a slow handler holds that worker and the
+//! other streams of its connection until it returns. The listener sits in the
+//! park too, whichever worker sees it accepts.
 //!
 //! ---------------------------------------------------------
 //!
@@ -30,85 +33,286 @@
 //!
 
 const std = @import("std");
-const async_cache = @import("../../../utils/cache/async.zig");
 const cache = @import("../cache.zig");
+const coalesce = @import("../coalesce.zig");
+const cpu_affinity = @import("../../../multiplexers/cpu_affinity.zig");
 const handler = @import("../handler.zig");
 const log = @import("../log.zig");
-const serve = @import("../serve.zig");
-const CacheSize = @import("../../../utils/cache/CacheSize.zig");
+const process = @import("../mux/process.zig");
 const Config = @import("../Config.zig");
+const ConnEntry = @import("../ConnEntry.zig");
+const ConnPark = @import("../../../multiplexers/ConnPark.zig");
+const ConnRegistry = @import("../ConnRegistry.zig");
+const MuxConn = @import("../mux/MuxConn.zig");
+const ResponseCache = @import("../../../utils/cache/ResponseCache.zig");
 const ServeOpts = @import("../ServeOpts.zig");
 const HandlerFn = handler.HandlerFn;
 
 // --------------------------------------------------------- //
 // Private:
 
-/// Install this pool thread's response cache, or clear it when caching is off
-/// or the cache could not be built.
-///
-/// Note:
-/// - A held cache is kept from being freed until releaseCache() runs.
-///
-/// Param:
-/// opts - ServeOpts (cache knobs of this connection)
-///
-/// Return:
-/// - bool (true when the connection holds the cache and must call releaseCache)
-fn installCache(opts: ServeOpts) bool {
-    if (!opts.response_cache) {
-        cache.setCache(null, 0);
+/// How often an idle worker wakes to check for a stop, in milliseconds.
+const WAKE_INTERVAL_MS: u31 = 250;
 
-        return false;
-    }
+/// Pause before the next accept when descriptors or memory ran out.
+const ACCEPT_PAUSE_MS: u32 = 10;
 
-    const size: CacheSize = .{
-        .max_entries = cache.effectiveCacheEntries(
-            opts.cache_max_entries,
-            opts.cache_max_value_bytes,
-            opts.cache_max_total_bytes,
-        ),
-        .max_value_bytes = opts.cache_max_value_bytes,
-    };
+/// Park token of the listener. A connection uses the address of its entry.
+const LISTENER_TOKEN: usize = 0;
 
-    if (async_cache.acquire(size)) |resp_cache| {
-        cache.setCache(resp_cache, opts.cache_ttl_ms);
-    } else {
-        cache.setCache(null, 0);
-    }
+/// What the accept path does after a failed accept.
+const AcceptAction = enum {
+    /// The server is stopping
+    STOP,
+    /// Out of descriptors or memory, wait before the next accept
+    PAUSE,
+    /// This connection is gone, the next one may work
+    RETRY,
+};
 
-    return true;
-}
-
-/// Clear this thread's cache pointer and end the connection's hold.
-fn releaseCache() void {
-    cache.setCache(null, 0);
-    async_cache.release();
-}
-
-/// Serve one accepted connection on a pool thread, then close it.
-///
-/// Param:
-/// stream - std.Io.net.Stream (the accepted connection, closed on return)
-/// opts - ServeOpts (per-connection serve knobs)
-/// handler_fn - HandlerFn (top-level handler)
-/// io - std.Io (the worker io)
-///
-/// Return:
-/// - void
-fn connEntry(
-    stream: std.Io.net.Stream,
+/// What every worker of one run() shares.
+const Shared = struct {
+    config: Config,
     opts: ServeOpts,
     handler_fn: HandlerFn,
-    io: std.Io,
-) void {
-    handler.setAccessLogger(opts.logger);
+    listener: *std.Io.net.Server,
+    park: ConnPark,
+    registry: ConnRegistry = .{},
+    stopping: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+    /// Set when a worker ends the server on its own.
+    ended: std.Io.Event = .unset,
+};
 
-    const cache_held = installCache(opts);
-    defer if (cache_held) releaseCache();
+fn acceptAction(err: std.Io.net.Server.AcceptError) AcceptAction {
+    return switch (err) {
+        error.Canceled,
+        error.SocketNotListening,
+        => .STOP,
+        error.ProcessFdQuotaExceeded,
+        error.SystemFdQuotaExceeded,
+        error.SystemResources,
+        => .PAUSE,
+        else => .RETRY,
+    };
+}
 
-    defer stream.close(io);
+/// Worker count: config.workers, or one per usable CPU when 0.
+fn workerCount(workers: usize) usize {
+    if (workers != 0) return workers;
 
-    serve.serveConn(handler_fn, stream.socket.handle, opts, io);
+    return cpu_affinity.availableCpuCount();
+}
+
+/// Best effort: a kernel that rejects TCP_NODELAY still serves the request.
+fn setNoDelay(fd: std.posix.fd_t) void {
+    // std.posix.TCP is void on the BSDs: TCP_NODELAY is 1 there.
+    const nodelay: u32 = if (comptime std.posix.TCP != void) std.posix.TCP.NODELAY else 1;
+
+    std.posix.setsockopt(
+        fd,
+        std.posix.IPPROTO.TCP,
+        nodelay,
+        std.mem.asBytes(&@as(c_int, 1)),
+    ) catch |err| switch (err) {
+        else => {},
+    };
+}
+
+/// Make fd non-blocking, as the mux reads until the socket would block.
+///
+/// Return:
+/// - bool (false when the kernel refused)
+fn setNonBlock(fd: std.posix.fd_t) bool {
+    const rc = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(u32, 0));
+    switch (std.posix.errno(rc)) {
+        .SUCCESS => {},
+        else => return false,
+    }
+
+    const nonblock: usize = 1 << @bitOffsetOf(std.posix.O, "NONBLOCK");
+    const flags: usize = @as(usize, @intCast(rc)) | nonblock;
+
+    return switch (std.posix.errno(std.posix.system.fcntl(fd, std.posix.F.SETFL, flags))) {
+        .SUCCESS => true,
+        else => false,
+    };
+}
+
+/// End the server from inside a worker.
+fn endServer(shared: *Shared) void {
+    shared.stopping.store(true, .release);
+    shared.ended.set(shared.config.io);
+}
+
+fn failServer(shared: *Shared, comptime what: []const u8, err: ConnPark.Error) void {
+    log.logSystem(shared.config, .ERROR, what ++ " ({s})", .{@errorName(err)});
+
+    shared.failed.store(true, .release);
+    endServer(shared);
+}
+
+/// Free a connection that is in no registry, then close its socket.
+fn freeEntry(entry: *ConnEntry) void {
+    const fd = entry.fd;
+
+    entry.conn.deinit();
+    std.heap.smp_allocator.destroy(entry);
+    _ = std.posix.system.close(fd);
+}
+
+/// Close a connection this worker holds.
+fn closeEntry(shared: *Shared, entry: *ConnEntry) void {
+    shared.registry.deregister(entry, shared.config.io);
+    freeEntry(entry);
+}
+
+/// Register an accepted connection and park it until its first byte.
+fn admit(shared: *Shared, stream: std.Io.net.Stream) void {
+    const io = shared.config.io;
+    const fd = stream.socket.handle;
+
+    if (!setNonBlock(fd)) {
+        log.logSystem(shared.config, .WARN, "connection dropped: not non-blocking", .{});
+        stream.close(io);
+
+        return;
+    }
+
+    setNoDelay(fd);
+
+    const conn = MuxConn.init(fd, shared.opts, io) catch |err| switch (err) {
+        error.ZixHttp2_MuxConn_OutOfMemory => {
+            stream.close(io);
+
+            return;
+        },
+    };
+
+    const entry = std.heap.smp_allocator.create(ConnEntry) catch |err| switch (err) {
+        error.OutOfMemory => {
+            conn.deinit();
+            stream.close(io);
+
+            return;
+        },
+    };
+    entry.* = .{
+        .fd = fd,
+        .conn = conn,
+    };
+
+    shared.registry.register(entry, io) catch |err| switch (err) {
+        error.ZixHttp2_ConnRegistry_Closed => return freeEntry(entry),
+    };
+
+    // Past a successful watch another worker may already own the entry.
+    shared.park.watch(fd, @intFromPtr(entry)) catch |err| {
+        log.logSystem(shared.config, .WARN, "connection dropped: {s}", .{@errorName(err)});
+        closeEntry(shared, entry);
+    };
+}
+
+/// Accept one connection, then hand the listener back to the park.
+fn acceptOne(shared: *Shared) void {
+    const io = shared.config.io;
+
+    if (shared.listener.accept(io)) |stream| {
+        admit(shared, stream);
+    } else |err| {
+        const action = acceptAction(err);
+        if (action == .STOP) return endServer(shared);
+
+        log.logSystem(shared.config, .WARN, "accept error: {s}", .{@errorName(err)});
+
+        // The other workers keep serving during the pause.
+        if (action == .PAUSE) {
+            const pause: std.Io.Duration = .fromMilliseconds(ACCEPT_PAUSE_MS);
+            io.sleep(pause, .awake) catch |sleep_err| switch (sleep_err) {
+                error.Canceled => return endServer(shared),
+            };
+        }
+    }
+
+    shared.park.rearm(shared.listener.socket.handle, LISTENER_TOKEN) catch |err| {
+        failServer(shared, "the listener could not be watched", err);
+    };
+}
+
+/// Serve what a readable connection sent, then park or close it. The frames
+/// written meanwhile leave as one batch.
+fn serveOne(shared: *Shared, entry: *ConnEntry) void {
+    coalesce.beginCoalesce(entry.fd);
+    var outcome = process.onReadable(shared.handler_fn, entry.conn);
+    if (coalesce.endCoalesce()) outcome = .close;
+
+    switch (outcome) {
+        .close => closeEntry(shared, entry),
+        .keep_alive => shared.park.rearm(entry.fd, @intFromPtr(entry)) catch |err| {
+            log.logSystem(shared.config, .WARN, "connection dropped: {s}", .{@errorName(err)});
+            closeEntry(shared, entry);
+        },
+    }
+}
+
+fn workerMain(shared: *Shared) void {
+    handler.setAccessLogger(shared.opts.logger);
+
+    // Per-worker response cache. It lives on the worker stack, so the pointer
+    // installed for this thread stays valid until this worker returns.
+    var resp_cache: ?ResponseCache = null;
+    cache.installWorker(&resp_cache, std.heap.smp_allocator, shared.opts);
+    defer cache.uninstallWorker(&resp_cache);
+
+    while (!shared.stopping.load(.acquire)) {
+        const token = shared.park.wait(WAKE_INTERVAL_MS) catch |err| {
+            return failServer(shared, "waiting for connections failed", err);
+        } orelse {
+            shared.config.io.checkCancel() catch |err| switch (err) {
+                error.Canceled => return endServer(shared),
+            };
+
+            continue;
+        };
+
+        if (token == LISTENER_TOKEN) {
+            acceptOne(shared);
+        } else {
+            serveOne(shared, @ptrFromInt(token));
+        }
+    }
+}
+
+/// Start the workers and wait until the server ends.
+fn runWorkers(shared: *Shared) void {
+    const io = shared.config.io;
+
+    var group: std.Io.Group = .init;
+    const wanted = workerCount(shared.config.workers);
+    var spawned: usize = 0;
+    while (spawned < wanted) : (spawned += 1) {
+        group.concurrent(io, workerMain, .{shared}) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => break,
+        };
+    }
+
+    if (spawned == 0) {
+        // An io without concurrency: this thread is the only worker.
+        workerMain(shared);
+    } else {
+        shared.ended.wait(io) catch |err| switch (err) {
+            // The caller cancels run(): the normal way to stop the server.
+            error.Canceled => {},
+        };
+    }
+
+    // A worker in the middle of a connection sees EOF, one blocked in accept is
+    // canceled, an idle one sees the flag at its next wake.
+    shared.stopping.store(true, .release);
+    shared.registry.shutdownAll(io);
+    group.cancel(io);
+
+    while (shared.registry.pop(io)) |entry| freeEntry(entry);
 }
 
 // --------------------------------------------------------- //
@@ -118,27 +322,31 @@ fn connEntry(
 pub const Error = error {
     ZixHttp2_Async_ResolveFailed,
     ZixHttp2_Async_ListenFailed,
-    ZixHttp2_Async_AcceptFailed,
+    /// The park could not be created or failed, or the target has none
+    ZixHttp2_Async_SetupFailed,
 };
 
-/// Listen and hand every accepted connection to io.async.
+/// Listen on config.ip:config.port and serve until the io cancels run().
 ///
 /// Note:
-/// - A peer that drops before accept (ConnectionAborted) is skipped. Any
-///   other accept failure ends the loop.
+/// - A fixed group of config.workers serves readable connections. An idle
+///   connection waits in the park and holds no thread.
+/// - Every open connection is shut down before run() returns, also one in the
+///   middle of a request.
+/// - A failed accept is logged and never ends the server. Out of descriptors
+///   or memory, the next accept waits ACCEPT_PAUSE_MS.
 ///
 /// Param:
 /// config - Config (server configuration)
 /// handler_fn - HandlerFn (top-level handler)
 ///
 /// Return:
-/// - void
+/// - void when the io cancels run() or the listener is shut down
 /// - Error.ZixHttp2_Async_ResolveFailed when config.ip does not resolve
 /// - Error.ZixHttp2_Async_ListenFailed when the address cannot be bound
-/// - Error.ZixHttp2_Async_AcceptFailed when accept fails for good
+/// - Error.ZixHttp2_Async_SetupFailed when connections cannot be watched
 pub fn run(config: Config, handler_fn: HandlerFn) Error!void {
     const io = config.io;
-    const opts = config.serveOpts();
     const address = std.Io.net.IpAddress.resolve(
         io,
         config.ip,
@@ -155,24 +363,42 @@ pub fn run(config: Config, handler_fn: HandlerFn) Error!void {
     };
     defer server.deinit(io);
 
-    // Frees the per-thread response caches, now or when the last open
-    // connection ends.
-    defer _ = async_cache.reclaim();
+    const park = ConnPark.init() catch |err| {
+        log.logSystem(config, .ERROR, "connections cannot be watched ({s})", .{@errorName(err)});
+
+        return Error.ZixHttp2_Async_SetupFailed;
+    };
+
+    var shared: Shared = .{
+        .config = config,
+        .opts = config.serveOpts(),
+        .handler_fn = handler_fn,
+        .listener = &server,
+        .park = park,
+    };
+    defer shared.park.deinit();
+
+    shared.park.watch(server.socket.handle, LISTENER_TOKEN) catch |err| {
+        log.logSystem(
+            config,
+            .ERROR,
+            "the listener cannot be watched ({s})",
+            .{@errorName(err)},
+        );
+
+        return Error.ZixHttp2_Async_SetupFailed;
+    };
 
     log.logSystem(
         config,
         .INFO,
-        "listening on {s}:{d} (io.async)",
+        "listening on {s}:{d} (async)",
         .{ config.ip, config.port },
     );
 
-    while (true) {
-        const stream = server.accept(io) catch |err| switch (err) {
-            error.ConnectionAborted => continue,
-            else => return Error.ZixHttp2_Async_AcceptFailed,
-        };
-        _ = io.async(connEntry, .{ stream, opts, handler_fn, io });
-    }
+    runWorkers(&shared);
+
+    if (shared.failed.load(.acquire)) return Error.ZixHttp2_Async_SetupFailed;
 }
 
 // --------------------------------------------------------- //
@@ -182,6 +408,8 @@ pub fn run(config: Config, handler_fn: HandlerFn) Error!void {
 const builtin = @import("builtin");
 const frame = @import("../frame.zig");
 const pair = @import("../../../utils/socket/pair.zig");
+const socket_poll = @import("../../../utils/socket/poll.zig");
+const Logger = @import("../../../logger/Logger.zig");
 const writer = @import("../writer.zig");
 const Context = @import("../Context.zig");
 const Header = @import("../hpack/Header.zig");
@@ -248,6 +476,13 @@ fn countStatus200(fd: std.posix.fd_t, buf: []u8) usize {
         total += got;
     }
 
+    return statusCount(buf[0..total]);
+}
+
+/// Count the :status 200 answers on stream 1 in the bytes read so far.
+fn statusCount(buf: []const u8) usize {
+    const total = buf.len;
+
     var decoder = HpackDecoder.init();
     var count: usize = 0;
     var pos: usize = 0;
@@ -277,56 +512,44 @@ fn countStatus200(fd: std.posix.fd_t, buf: []u8) usize {
     return count;
 }
 
-/// Runs installCache on its own thread, so the threadlocal cache slots die
-/// with that thread instead of leaking into later tests.
-const InstallProbe = struct {
-    installed: bool = false,
-    held: bool = false,
-    ttl_ms: u32 = 0,
+const posix_only = builtin.target.os.tag != .windows;
 
-    fn run(self: *InstallProbe, opts: ServeOpts) void {
-        self.held = installCache(opts);
-        self.installed = cache.tl_cache != null;
-        self.ttl_ms = cache.cacheTtl();
+/// Most descriptors FdFiller takes, so the fill stays bounded.
+const FILL_MAX: usize = 1024;
 
-        if (self.held) releaseCache();
+/// Workers of a TestServer, fewer than the busy connections some tests open.
+const TEST_WORKERS: usize = 2;
+
+/// A loopback port that was free a moment ago.
+fn testFreePort() !u16 {
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var probe = try address.listen(std.testing.io, .{});
+    defer probe.deinit(std.testing.io);
+
+    return probe.socket.address.getPort();
+}
+
+/// Connect to 127.0.0.1:port, retrying while the server is still starting.
+fn testConnect(port: u16) !std.Io.net.Stream {
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+
+    var attempt: usize = 0;
+    while (attempt < 200) : (attempt += 1) {
+        if (address.connect(std.testing.io, .{ .mode = .stream })) |stream| {
+            return stream;
+        } else |err| switch (err) {
+            error.ConnectionRefused => try std.testing.io.sleep(.fromMilliseconds(5), .awake),
+            else => return err,
+        }
     }
-};
 
-test "zix http2: async, installCache off clears the cache" {
-    var probe: InstallProbe = .{};
-    const thread = try std.Thread.spawn(.{}, InstallProbe.run, .{ &probe, ServeOpts{} });
-    thread.join();
-
-    try std.testing.expect(!probe.held);
-    try std.testing.expect(!probe.installed);
-    try std.testing.expectEqual(@as(u32, 0), probe.ttl_ms);
+    return error.TestConnectTimedOut;
 }
 
-test "zix http2: async, installCache on installs the cache" {
-    const opts: ServeOpts = .{
-        .response_cache = true,
-        .cache_max_entries = 8,
-        .cache_max_value_bytes = 1024,
-        .cache_ttl_ms = 2500,
-    };
-
-    var probe: InstallProbe = .{};
-    const thread = try std.Thread.spawn(.{}, InstallProbe.run, .{ &probe, opts });
-    thread.join();
-    _ = async_cache.reclaim();
-
-    try std.testing.expect(probe.held);
-    try std.testing.expect(probe.installed);
-    try std.testing.expectEqual(@as(u32, 2500), probe.ttl_ms);
-}
-
-test "zix http2: async, connEntry serves one connection end to end" {
-    if (!isLinux()) return;
-
-    var fds: [2]std.posix.fd_t = undefined;
-    try pair.open(std.testing.io, &fds);
-    defer _ = std.posix.system.close(fds[0]);
+/// Send the preface, SETTINGS, and GET / on stream 1, then expect one
+/// :status 200 inside three seconds.
+fn testExchange(client: std.Io.net.Stream) !void {
+    const fd = client.socket.handle;
 
     var block: [128]u8 = undefined;
     var encoder = HpackEncoder.init(&block);
@@ -335,26 +558,207 @@ test "zix http2: async, connEntry serves one connection end to end" {
 
     const flags = frame.FLAG_END_HEADERS | frame.FLAG_END_STREAM;
 
-    try writer.writeAllDirectFD(fds[0], frame.PREFACE);
-    try writeFrameTo(fds[0], frame.FRAME_TYPE_SETTINGS, 0, 0, "");
-    try writeFrameTo(fds[0], frame.FRAME_TYPE_HEADERS, flags, 1, encoder.encoded());
-    _ = std.os.linux.shutdown(fds[0], std.os.linux.SHUT.WR);
-
-    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
-    const stream: std.Io.net.Stream = .{
-        .socket = .{
-            .handle = fds[1],
-            .address = address,
-        },
-    };
-
-    ok_calls = 0;
-    connEntry(stream, .{}, okHandler, std.testing.io);
+    try writer.writeAllDirectFD(fd, frame.PREFACE);
+    try writeFrameTo(fd, frame.FRAME_TYPE_SETTINGS, 0, 0, "");
+    try writeFrameTo(fd, frame.FRAME_TYPE_HEADERS, flags, 1, encoder.encoded());
 
     var buf: [8192]u8 = undefined;
+    var total: usize = 0;
+    var round: usize = 0;
 
-    try std.testing.expectEqual(@as(usize, 1), countStatus200(fds[0], &buf));
-    try std.testing.expectEqual(@as(usize, 1), ok_calls);
+    while (round < 30) : (round += 1) {
+        if (!try socket_poll.waitReady(fd, socket_poll.READABLE, 100)) continue;
+
+        const got = try std.posix.read(fd, buf[total..]);
+        if (got == 0) return error.TestClosed;
+
+        total += got;
+        if (statusCount(buf[0..total]) >= 1) return;
+        if (total == buf.len) return error.TestNoRoom;
+    }
+
+    return error.TestNoAnswer;
+}
+
+/// One server on its own io, so a limit or a leak stays inside the test.
+const TestServer = struct {
+    threaded: std.Io.Threaded,
+    logger: Logger,
+    port: u16,
+    future: std.Io.Future(Error!void),
+
+    fn start(self: *TestServer) !void {
+        self.threaded = .init(std.testing.allocator, .{
+            .async_limit = .limited(2),
+        });
+        self.logger = try Logger.init(std.testing.allocator, .{});
+        self.port = try testFreePort();
+
+        var config = testConfig();
+        config.io = self.threaded.io();
+        config.port = self.port;
+        config.logger = &self.logger;
+        config.workers = TEST_WORKERS;
+
+        self.future = try self.threaded.io().concurrent(run, .{ config, okHandler });
+    }
+
+    fn stop(self: *TestServer) Error!void {
+        defer {
+            self.threaded.deinit();
+            self.logger.deinit();
+        }
+
+        return self.future.cancel(self.threaded.io());
+    }
+};
+
+/// Takes every free descriptor of this process but one, under a lowered
+/// soft limit, so the next accept runs out of descriptors.
+const FdFiller = struct {
+    fds: [FILL_MAX]std.posix.fd_t = undefined,
+    count: usize = 0,
+    saved: std.posix.rlimit = undefined,
+
+    fn fill(self: *FdFiller, source: std.posix.fd_t) !void {
+        self.saved = try std.posix.getrlimit(.NOFILE);
+
+        var lowered = self.saved;
+        lowered.cur = @min(self.saved.cur, FILL_MAX);
+        try std.posix.setrlimit(.NOFILE, lowered);
+
+        while (self.count < FILL_MAX) {
+            const rc = std.posix.system.dup(source);
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => {},
+                .MFILE => break,
+                else => return error.TestDupFailed,
+            }
+
+            self.fds[self.count] = @intCast(rc);
+            self.count += 1;
+        }
+
+        if (self.count == 0) return error.TestNoRoom;
+
+        // One slot back, for the client that runs into the limit.
+        self.count -= 1;
+        _ = std.posix.system.close(self.fds[self.count]);
+    }
+
+    fn release(self: *FdFiller) void {
+        for (self.fds[0..self.count]) |fd| {
+            _ = std.posix.system.close(fd);
+        }
+        self.count = 0;
+
+        // Best effort: a failed restore only keeps the lowered limit.
+        std.posix.setrlimit(.NOFILE, self.saved) catch |err| switch (err) {
+            else => {},
+        };
+    }
+};
+
+/// Send the preface, SETTINGS, and GET / on stream 1 to the server end.
+fn writeGetRequest(fd: std.posix.fd_t) !void {
+    var block: [128]u8 = undefined;
+    var encoder = HpackEncoder.init(&block);
+    try encoder.writeHeader(":method", "GET");
+    try encoder.writeHeader(":path", "/");
+
+    const flags = frame.FLAG_END_HEADERS | frame.FLAG_END_STREAM;
+
+    try writer.writeAllDirectFD(fd, frame.PREFACE);
+    try writeFrameTo(fd, frame.FRAME_TYPE_SETTINGS, 0, 0, "");
+    try writeFrameTo(fd, frame.FRAME_TYPE_HEADERS, flags, 1, encoder.encoded());
+}
+
+/// Read until one :status 200 arrived, inside three seconds.
+fn expectStatus200(fd: std.posix.fd_t) !void {
+    var buf: [8192]u8 = undefined;
+    var total: usize = 0;
+    var round: usize = 0;
+
+    while (round < 30) : (round += 1) {
+        if (!try socket_poll.waitReady(fd, socket_poll.READABLE, 100)) continue;
+
+        const got = try std.posix.read(fd, buf[total..]);
+        if (got == 0) return error.TestClosed;
+
+        total += got;
+        if (statusCount(buf[0..total]) >= 1) return;
+        if (total == buf.len) return error.TestNoRoom;
+    }
+
+    return error.TestNoAnswer;
+}
+
+/// A Shared for serveOne alone: no listener, no workers.
+fn testShared(park: ConnPark) Shared {
+    return .{
+        .config = testConfig(),
+        .opts = .{},
+        .handler_fn = okHandler,
+        .listener = undefined,
+        .park = park,
+    };
+}
+
+/// A registered, parked connection on the server end of a socket pair.
+fn testEntry(shared: *Shared, fd: std.posix.fd_t) !*ConnEntry {
+    if (!setNonBlock(fd)) return error.TestNotNonBlocking;
+
+    const entry = try std.heap.smp_allocator.create(ConnEntry);
+    errdefer std.heap.smp_allocator.destroy(entry);
+
+    entry.* = .{
+        .fd = fd,
+        .conn = try MuxConn.init(fd, .{}, std.testing.io),
+    };
+
+    try shared.registry.register(entry, std.testing.io);
+    try shared.park.watch(fd, @intFromPtr(entry));
+
+    return entry;
+}
+
+/// Stops a TestServer on its own thread, so a stop that hangs fails the test
+/// instead of blocking it.
+const StopProbe = struct {
+    done: std.atomic.Value(bool) = .init(false),
+    result: Error!void = {},
+
+    fn run(self: *StopProbe, server: *TestServer) void {
+        self.result = server.stop();
+        self.done.store(true, .release);
+    }
+
+    /// Whether the stop returned inside timeout_ms.
+    fn doneWithin(self: *const StopProbe, timeout_ms: u32) !bool {
+        var waited: u32 = 0;
+        while (waited < timeout_ms) : (waited += 10) {
+            if (self.done.load(.acquire)) return true;
+
+            try std.testing.io.sleep(.fromMilliseconds(10), .awake);
+        }
+
+        return self.done.load(.acquire);
+    }
+};
+
+test "zix http2: async, acceptAction stops on cancel and a closed listener" {
+    try std.testing.expectEqual(AcceptAction.STOP, acceptAction(error.Canceled));
+    try std.testing.expectEqual(AcceptAction.STOP, acceptAction(error.SocketNotListening));
+}
+
+test "zix http2: async, acceptAction pauses when descriptors or memory run out" {
+    try std.testing.expectEqual(AcceptAction.PAUSE, acceptAction(error.ProcessFdQuotaExceeded));
+    try std.testing.expectEqual(AcceptAction.PAUSE, acceptAction(error.SystemFdQuotaExceeded));
+    try std.testing.expectEqual(AcceptAction.PAUSE, acceptAction(error.SystemResources));
+}
+
+test "zix http2: async, acceptAction retries after an aborted connection" {
+    try std.testing.expectEqual(AcceptAction.RETRY, acceptAction(error.ConnectionAborted));
 }
 
 test "zix http2: async, run has the dispatch signature" {
@@ -374,5 +778,187 @@ test "zix http2: async, run with an unresolvable ip is ResolveFailed" {
     config.ip = "not-an-ip";
 
     try std.testing.expectError(Error.ZixHttp2_Async_ResolveFailed, run(config, mockHandler));
+}
+
+test "zix http2: async, run frees the task of a served connection" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    var server: TestServer = undefined;
+    try server.start();
+
+    const client = try testConnect(server.port);
+    const answer = testExchange(client);
+    client.close(std.testing.io);
+
+    // This test checks memory only. The stop result has its own test.
+    server.stop() catch |err| switch (err) {
+        else => {},
+    };
+
+    try answer;
+}
+
+test "zix http2: async, busy connections do not hold a new one" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    var server: TestServer = undefined;
+    try server.start();
+
+    // More live connections than the two async slots of the test io.
+    var busy: [4]std.Io.net.Stream = undefined;
+    for (&busy) |*stream| stream.* = try testConnect(server.port);
+    const client = try testConnect(server.port);
+    const answer = testExchange(client);
+
+    // The clients leave first, so a server that waits on them can stop too.
+    for (&busy) |stream| stream.close(std.testing.io);
+    client.close(std.testing.io);
+    const stopped = server.stop();
+
+    try answer;
+    try stopped;
+}
+
+test "zix http2: async, run returns cleanly on cancel" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    var server: TestServer = undefined;
+    try server.start();
+
+    const client = try testConnect(server.port);
+    const answer = testExchange(client);
+    client.close(std.testing.io);
+
+    const stopped = server.stop();
+
+    try answer;
+    try stopped;
+}
+
+test "zix http2: async, run keeps accepting after running out of descriptors" {
+    if (!isLinux()) return;
+
+    var server: TestServer = undefined;
+    try server.start();
+
+    const first = try testConnect(server.port);
+    const served = testExchange(first);
+    first.close(std.testing.io);
+    try std.testing.io.sleep(.fromMilliseconds(20), .awake);
+
+    var filler: FdFiller = .{};
+    defer filler.release();
+    try filler.fill(std.posix.STDERR_FILENO);
+
+    // This client waits in the kernel backlog: its accept finds no free
+    // descriptor, and the server pauses and tries again.
+    const pending = try testConnect(server.port);
+    try std.testing.io.sleep(.fromMilliseconds(100), .awake);
+    filler.release();
+
+    const pending_served = testExchange(pending);
+    pending.close(std.testing.io);
+
+    const later = try testConnect(server.port);
+    const answer = testExchange(later);
+
+    // The clients leave first, so a server that waits on them can stop too.
+    later.close(std.testing.io);
+    const stopped = server.stop();
+
+    try served;
+    try pending_served;
+    try answer;
+    try stopped;
+}
+
+test "zix http2: async, workerCount keeps a set count" {
+    try std.testing.expectEqual(@as(usize, 3), workerCount(3));
+}
+
+test "zix http2: async, workerCount of 0 falls back to the CPU count" {
+    try std.testing.expect(workerCount(0) >= 1);
+}
+
+test "zix http2: async, setNonBlock makes an empty read would block" {
+    if (!isLinux()) return;
+
+    var fds: [2]std.posix.fd_t = undefined;
+    try pair.open(std.testing.io, &fds);
+    defer _ = std.posix.system.close(fds[1]);
+    defer _ = std.posix.system.close(fds[0]);
+
+    try std.testing.expect(setNonBlock(fds[1]));
+
+    var buf: [1]u8 = undefined;
+
+    try std.testing.expectError(error.WouldBlock, std.posix.read(fds[1], &buf));
+}
+
+test "zix http2: async, serveOne answers a request and parks the connection" {
+    if (!isLinux()) return;
+
+    var fds: [2]std.posix.fd_t = undefined;
+    try pair.open(std.testing.io, &fds);
+    defer _ = std.posix.system.close(fds[0]);
+
+    var shared = testShared(try ConnPark.init());
+    defer shared.park.deinit();
+
+    const entry = try testEntry(&shared, fds[1]);
+    defer closeEntry(&shared, entry);
+
+    try writeGetRequest(fds[0]);
+    serveOne(&shared, entry);
+
+    try expectStatus200(fds[0]);
+    try std.testing.expectEqual(@as(?*ConnEntry, entry), shared.registry.first);
+}
+
+test "zix http2: async, serveOne closes a connection the peer hung up" {
+    if (!isLinux()) return;
+
+    var fds: [2]std.posix.fd_t = undefined;
+    try pair.open(std.testing.io, &fds);
+    defer _ = std.posix.system.close(fds[0]);
+
+    var shared = testShared(try ConnPark.init());
+    defer shared.park.deinit();
+
+    const entry = try testEntry(&shared, fds[1]);
+
+    try writeGetRequest(fds[0]);
+    _ = std.os.linux.shutdown(fds[0], std.os.linux.SHUT.WR);
+    serveOne(&shared, entry);
+
+    var buf: [8192]u8 = undefined;
+
+    try std.testing.expectEqual(@as(usize, 1), countStatus200(fds[0], &buf));
+    try std.testing.expectEqual(@as(?*ConnEntry, null), shared.registry.first);
+}
+
+test "zix http2: async, stop shuts down a connection that stays open" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    var server: TestServer = undefined;
+    try server.start();
+
+    const client = try testConnect(server.port);
+    defer client.close(std.testing.io);
+
+    try testExchange(client);
+
+    var probe: StopProbe = .{};
+    const thread = try std.Thread.spawn(.{}, StopProbe.run, .{ &probe, &server });
+    const stopped_in_time = try probe.doneWithin(2000);
+
+    // A stop that waits on the client returns once the client leaves.
+    if (!stopped_in_time) {
+        _ = std.posix.system.shutdown(client.socket.handle, std.posix.SHUT.RDWR);
+    }
+    thread.join();
+
+    try std.testing.expect(stopped_in_time);
+    try probe.result;
 }
 

@@ -145,8 +145,8 @@ fn dispatchError(err: dispatch_async.Error) Error {
             => Error.ZixHttp2_Server_ResolveFailed,
         error.ZixHttp2_Async_ListenFailed
             => Error.ZixHttp2_Server_ListenFailed,
-        error.ZixHttp2_Async_AcceptFailed
-            => Error.ZixHttp2_Server_AcceptFailed,
+        error.ZixHttp2_Async_SetupFailed
+            => Error.ZixHttp2_Server_AsyncSetupFailed,
     };
 }
 
@@ -291,8 +291,10 @@ pub const Error = error {
     ZixHttp2_Server_ResolveFailed,
     /// E.Q.: error.ZixHttp2_Async_ListenFailed
     ZixHttp2_Server_ListenFailed,
-    /// E.Q.: error.ZixHttp2_Async_AcceptFailed
+    /// E.Q.: error.ZixHttp2_TlsServe_AcceptFailed
     ZixHttp2_Server_AcceptFailed,
+    /// E.Q.: error.ZixHttp2_Async_SetupFailed
+    ZixHttp2_Server_AsyncSetupFailed,
     /// E.Q.: error.ZixHttp2_Epoll_SetupFailed
     ZixHttp2_Server_EpollSetupFailed,
     /// E.Q.: error.ZixHttp2_Uring_SetupFailed
@@ -352,7 +354,8 @@ pub fn deinit(self: *Self) void {
 /// - Error.ZixHttp2_Server_DispatchModel_NotSupported when the model cannot run
 /// - Error.ZixHttp2_Server_PublicDir* when config.public_dir cannot be entered
 /// - Error.ZixHttp2_Server_ResolveFailed or ListenFailed from any model
-/// - Error.ZixHttp2_Server_AcceptFailed from the .ASYNC model
+/// - Error.ZixHttp2_Server_AcceptFailed from the TLS accept loop
+/// - Error.ZixHttp2_Server_AsyncSetupFailed when .ASYNC cannot watch connections
 /// - Error.ZixHttp2_Server_EpollSetupFailed or UringSetupFailed when a Linux
 ///   model could not start its workers
 /// - Error.ZixHttp2_Server_TlsPortConflict when tls_port equals port
@@ -566,10 +569,17 @@ test "zix http2: Server, dispatchError maps ListenFailed" {
     );
 }
 
-test "zix http2: Server, dispatchError maps AcceptFailed" {
+test "zix http2: Server, dispatchError maps SetupFailed" {
+    try std.testing.expectEqual(
+        Error.ZixHttp2_Server_AsyncSetupFailed,
+        dispatchError(error.ZixHttp2_Async_SetupFailed),
+    );
+}
+
+test "zix http2: Server, dispatchTlsServeError maps AcceptFailed" {
     try std.testing.expectEqual(
         Error.ZixHttp2_Server_AcceptFailed,
-        dispatchError(error.ZixHttp2_Async_AcceptFailed),
+        dispatchTlsServeError(error.ZixHttp2_TlsServe_AcceptFailed),
     );
 }
 
