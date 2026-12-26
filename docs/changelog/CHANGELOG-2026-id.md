@@ -299,6 +299,16 @@ __**Update:**__
           membatasi sebuah stream.
         - `ZixHttp2_Server_AsyncSetupFailed` dan `ZixHttp2_GrpcServer_AsyncSetupFailed`
           baru.
+    - `zix.Grpc.serveConn` menjalankan setiap panggilan server-streaming di grup milik
+      koneksi:
+        - Perbaikan: memori bocor di setiap panggilan server-streaming, dan sebuah panggilan
+          bisa berjalan di read loop begitu semua thread pool terpakai.
+        - Perbaikan: `serveConn` kembali saat panggilan streaming masih menulis ke fd,
+          sehingga panggilan itu bisa menulis ke koneksi baru yang mendapat nomor fd yang
+          sama. Sekarang panggilan diakhiri (cancel, lalu tunggu) sebelum kembali.
+        - Panggilan yang tidak mendapat thread ditutup dengan UNAVAILABLE.
+        - `ServeOpts.io` null menjalankan panggilan di io worker (dulu satu thread terlepas
+          per panggilan).
     - Contoh: `http2_basic` (9065), `http2_logger` (9034), `grpc_server` (9036, dulu 9032),
       `grpc_location_server` (9038), `grpc_timeout` (9037), `grpc_multi_server` (9042), dan
       `grpc_logger` (9035).

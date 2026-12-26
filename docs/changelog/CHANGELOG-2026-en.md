@@ -294,6 +294,16 @@ __**Update:**__
           `handler_timeout_ms` to bound a stream.
         - `ZixHttp2_Server_AsyncSetupFailed` and `ZixHttp2_GrpcServer_AsyncSetupFailed` are
           new.
+    - `zix.Grpc.serveConn` runs each server-streaming call in a group owned by the
+      connection:
+        - Fixed: memory leaked on every server-streaming call, and a call could run on the
+          read loop once every pool thread was taken.
+        - Fixed: `serveConn` returned while a streaming call still wrote to the fd, so the
+          call could write to a new connection that got the same fd number. It now ends the
+          calls (cancel, then wait) before it returns.
+        - A call with no thread to run on is closed with UNAVAILABLE.
+        - `ServeOpts.io` null runs the calls on the worker io (was one detached thread per
+          call).
     - Examples: `http2_basic` (9065), `http2_logger` (9034), `grpc_server` (9036, was 9032),
       `grpc_location_server` (9038), `grpc_timeout` (9037), `grpc_multi_server` (9042), and
       `grpc_logger` (9035).
