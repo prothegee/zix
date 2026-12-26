@@ -58,13 +58,16 @@ defer tls.deinit();
 // Per connection: fresh randoms, then the handshake on the ClientHello record.
 const opts = tls.handshakeOptions(ephemeral_secret, server_random, pss_salt);
 
-var out: [8192]u8 = undefined;
+var out: [12 * 1024]u8 = undefined; // holds the largest certificate chain
 var result = try tlz.serverHandshake(opts, client_hello, &out);
 // send result.to_send, read the client Finished, then:
 try result.connection.verifyClientFinished(client_finished);
 
 // Application data, one record at a time.
 const plaintext = try result.connection.readAppData(record, &plain_buf);
+if (result.connection.keyUpdateDue()) {
+    // send result.connection.keyUpdate(&update_buf) before the next record
+}
 const reply = result.connection.writeAppData(response, &record_buf);
 ```
 
@@ -74,7 +77,7 @@ const reply = result.connection.writeAppData(response, &record_buf);
 
 | Field | Default | Meaning |
 | :- | :- | :- |
-| `cert_path` | required | PEM certificate file |
+| `cert_path` | required | PEM certificate file, alone or followed by its intermediates (`fullchain.pem`), at most 8 KiB of DER |
 | `key_path` | required | PEM key file (SEC1 for ECDSA, PKCS#8 for Ed25519, PKCS#1 or PKCS#8 for RSA) |
 | `alpn` | `&.{}` | ALPN protocols in server preference order |
 | `min_version` | `.TLS_1_2` | lowest version served |
