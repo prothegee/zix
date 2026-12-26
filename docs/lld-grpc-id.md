@@ -74,7 +74,7 @@ Spinlock ber-ref-count di heap, dipakai bersama oleh read loop dan setiap task s
 
 ### DispatchTask
 
-`spawn` menyalin penuh header stream (di-rebase ke scratch 4 KiB miliknya) dan body (64 KiB, di-gunzip dulu bila klien mengirim `grpc-encoding: gzip`), sehingga read loop langsung membebaskan slot. Task berjalan di `opts.io` bila diset, selain itu di thread terlepas. Call yang tidak bisa diterima langsung ditutup: INTERNAL saat task tidak bisa dibuat atau ada header melewati scratch, RESOURCE_EXHAUSTED saat body melewati 64 KiB.
+`spawn` menyalin penuh header stream (di-rebase ke scratch 4 KiB miliknya) dan body (64 KiB, di-gunzip dulu bila klien mengirim `grpc-encoding: gzip`), sehingga read loop langsung membebaskan slot. Task berjalan di `std.Io.Group` milik koneksi lewat `Group.concurrent` di `groupIo` (`opts.io` bila diset, selain itu io worker), sehingga tidak pernah berjalan di read loop dan membebaskan dirinya saat handler kembali. Call yang tidak bisa diterima langsung ditutup: INTERNAL saat task tidak bisa dibuat atau ada header melewati scratch, RESOURCE_EXHAUSTED saat body melewati 64 KiB, UNAVAILABLE saat tidak ada thread yang bisa dimulai.
 
 ### Stream
 
@@ -231,7 +231,7 @@ Route server-streaming mendapat buffer coalesce per call (`ctx._coal`, `Context.
 
 ### Jalur blocking (serveConn / serveLoop)
 
-Dipakai oleh `.ASYNC`. `serveConn` mengeset `TCP_NODELAY`, lalu menangani preface h2c-direct atau upgrade h2c (`upgrade.accept` dari Http2, stream 1 dijawab inline sebelum loop), lalu `serveLoop`. Loop memakai `ConnReader` blocking dan satu switch frame. Setiap write lewat `ConnMutex` koneksi. Stream yang selesai masuk ke `stream_dispatch.dispatchWhole`: body yang kurang dari (atau melewati) content-length-nya di-reset dengan PROTOCOL_ERROR, route unary berjalan inline (`dispatchInline`, di-stage di `ReplyStage` stack), route server-streaming berjalan di `DispatchTask`. Body melewati `max_body` ditutup dengan RESOURCE_EXHAUSTED. Peer yang hang-up dengan request in flight mendapat GOAWAY PROTOCOL_ERROR, hang-up idle tidak mendapat apa pun.
+Dicapai dari `zix.Grpc.serveConn`, untuk caller dengan accept loop sendiri. `serveConn` mengeset `TCP_NODELAY`, lalu menangani preface h2c-direct atau upgrade h2c (`upgrade.accept` dari Http2, stream 1 dijawab inline sebelum loop), lalu `serveLoop`. Loop memakai `ConnReader` blocking dan satu switch frame. Setiap write lewat `ConnMutex` koneksi. Stream yang selesai masuk ke `stream_dispatch.dispatchWhole`: body yang kurang dari (atau melewati) content-length-nya di-reset dengan PROTOCOL_ERROR, route unary berjalan inline (`dispatchInline`, di-stage di `ReplyStage` stack), route server-streaming berjalan di `DispatchTask`. Body melewati `max_body` ditutup dengan RESOURCE_EXHAUSTED. Peer yang hang-up dengan request in flight mendapat GOAWAY PROTOCOL_ERROR, hang-up idle tidak mendapat apa pun. Sebelum `serveLoop` kembali, `endStreaming` men-shutdown socket bila masih ada call streaming yang berjalan (write yang terblokir bangun), lalu meng-cancel grup dan menunggu, sehingga tidak ada call yang hidup lebih lama dari fd yang ditutup caller.
 
 ---
 

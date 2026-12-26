@@ -74,7 +74,7 @@ Heap-allocated, ref-counted spinlock shared by the read loop and every streaming
 
 ### DispatchTask
 
-`spawn` deep-copies the stream's headers (rebased into its own 4 KiB scratch) and body (64 KiB, gunzipped first when the client sent `grpc-encoding: gzip`), so the read loop frees the slot at once. It runs on `opts.io` when set, on a detached thread otherwise. A call it cannot take is closed at once: INTERNAL when the task cannot be made or a header lies past the scratch, RESOURCE_EXHAUSTED when the body is past 64 KiB.
+`spawn` deep-copies the stream's headers (rebased into its own 4 KiB scratch) and body (64 KiB, gunzipped first when the client sent `grpc-encoding: gzip`), so the read loop frees the slot at once. It runs in the connection's `std.Io.Group` through `Group.concurrent` on `groupIo` (`opts.io` when set, the worker io otherwise), so it never runs on the read loop and frees itself when the handler returns. A call it cannot take is closed at once: INTERNAL when the task cannot be made or a header lies past the scratch, RESOURCE_EXHAUSTED when the body is past 64 KiB, UNAVAILABLE when no thread can start.
 
 ### Stream
 
@@ -231,7 +231,7 @@ A server-streaming route gets a per-call coalesce buffer (`ctx._coal`, `Context.
 
 ### Blocking path (serveConn / serveLoop)
 
-Used by `.ASYNC`. `serveConn` sets `TCP_NODELAY`, then handles the h2c-direct preface or the h2c upgrade (`upgrade.accept` from Http2, stream 1 is answered inline before the loop), then `serveLoop`. The loop uses a blocking `ConnReader` and one frame switch. Every write goes through the connection `ConnMutex`. A finished stream goes to `stream_dispatch.dispatchWhole`: a body short of (or past) its content-length is reset with PROTOCOL_ERROR, a unary route runs inline (`dispatchInline`, staged in a stack `ReplyStage`), a server-streaming route runs on a `DispatchTask`. A body past `max_body` is closed with RESOURCE_EXHAUSTED. A peer that hangs up with a request in flight gets GOAWAY PROTOCOL_ERROR, an idle hang-up gets nothing.
+Reached from `zix.Grpc.serveConn`, for a caller with its own accept loop. `serveConn` sets `TCP_NODELAY`, then handles the h2c-direct preface or the h2c upgrade (`upgrade.accept` from Http2, stream 1 is answered inline before the loop), then `serveLoop`. The loop uses a blocking `ConnReader` and one frame switch. Every write goes through the connection `ConnMutex`. A finished stream goes to `stream_dispatch.dispatchWhole`: a body short of (or past) its content-length is reset with PROTOCOL_ERROR, a unary route runs inline (`dispatchInline`, staged in a stack `ReplyStage`), a server-streaming route runs on a `DispatchTask`. A body past `max_body` is closed with RESOURCE_EXHAUSTED. A peer that hangs up with a request in flight gets GOAWAY PROTOCOL_ERROR, an idle hang-up gets nothing. Before `serveLoop` returns, `endStreaming` shuts the socket down when a streaming call is still running (a blocked write wakes), then cancels the group and waits, so no call outlives the fd the caller closes.
 
 ---
 
