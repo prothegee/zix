@@ -68,7 +68,7 @@ src/zix/udp/http3
 |___/dispatch
 |   |___UringTx.zig          (double-buffered send batch of one ring worker)
 |   |___WorkerCtx.zig        (config, socket, index, and stop flags of one epoll or uring worker)
-|   |___WorkerState.zig      (connection table and reassembly pool of one worker)
+|   |___WorkerState.zig      (connection table and pools of one worker)
 |   |___async.zig            (.ASYNC: one worker on the calling thread, every platform)
 |   |___epoll.zig            (.EPOLL: per-core SO_REUSEPORT workers, Linux)
 |   |___uring.zig            (.URING: per-core io_uring workers, Linux)
@@ -318,7 +318,7 @@ Penyelesaian di sini adalah pengisian struct, bukan penulisan ke socket, dan itu
 - Body auto-500 kosong. `zix.Http1` dan `zix.Http2` menulis body `text/plain` berisi `Internal Server Error`, engine ini hanya mengirim status.
 - Tidak ada kasus send yang gagal. `res.send` hanya mengisi struct dan mengembalikan `void`, jadi handler tidak bisa gagal mengirim seperti `try res.send(...)` pada engine TCP, dan setiap error yang sampai ke `invokeHandler` ditentukan murni oleh `res.sent`.
 
-Satu `500` lain datang dari engine sendiri, bukan dari handler yang error: body yang terlalu besar untuk satu paket butuh send-stream slot, dan saat koneksi tidak punya slot bebas, request dijawab `500` dengan body kosong (dipak seperti response kecil). Ada 64 slot per koneksi (`Connection.MAX_SEND_STREAMS`, tetap, bukan field config), jadi client yang menahan banyak response besar sekaligus bisa menemuinya.
+Satu `500` lain datang dari engine sendiri, bukan dari handler yang error: body yang terlalu besar untuk satu paket butuh send-stream slot, dan saat koneksi tidak punya slot bebas, request dijawab `500` dengan body kosong (dipak seperti response kecil). Ada 128 slot per koneksi (`Connection.MAX_SEND_STREAMS`, tetap, bukan field config), dan client tidak pernah diberi request konkuren lebih dari itu: `max_streams` di atas 128 dibatasi, dan stream yang masih dijawab menahan kreditnya. Jadi client yang mematuhi MAX_STREAMS tidak menemui `500` ini.
 
 ---
 
@@ -439,8 +439,9 @@ QPACK dynamic table terimplementasi penuh dan teruji tetapi belum diwire ke jalu
 Jalur kirim 1-RTT menghormati limit yang diiklankan client dan sebuah congestion controller NewReno nyata.
 
 - Flow control, sisi kirim: server membaca `initial_max_data` dan `initial_max_stream_data_bidi_local` client dari transport parameter-nya dan tidak pernah mengirim byte response melewatinya.
-- Flow control, sisi terima: kedua budget handshake sekali-pakai yang diiklankan server digulir maju saat client memakainya, MAX_STREAMS untuk jumlah bidirectional stream dan MAX_DATA untuk byte request seluruh connection. Tiap grant menumpang sebuah reply begitu konsumsi melewati separuh window-nya, sehingga connection berumur panjang tidak pernah stall pada stream credit dan tidak pernah deadlock setelah byte budget (`initial_max_data`) habis.
-- Loss recovery (RFC 9002): RTT estimator, threshold packet-reordering dan waktu, Probe Timeout dengan backoff, dan congestion window NewReno. Body response besar dipump lintas banyak packet 1-RTT dibatasi congestion window.
+- Flow control, sisi terima: kedua budget handshake sekali-pakai yang diiklankan server digulir maju saat client memakainya, MAX_STREAMS untuk jumlah bidirectional stream dan MAX_DATA untuk byte request seluruh connection. Request stream yang masih dijawab atau dirakit menahan kreditnya, sehingga client tidak pernah membuka lebih dari `max_streams` sekaligus (paling banyak 128). Tiap grant menumpang sebuah reply begitu konsumsi melewati separuh window-nya, sehingga connection berumur panjang tidak pernah stall pada stream credit dan tidak pernah deadlock setelah byte budget (`initial_max_data`) habis.
+- Loss recovery (RFC 9002): RTT estimator, threshold packet-reordering dan waktu, Probe Timeout dengan backoff, dan congestion window NewReno. Body response besar dipump lintas banyak packet 1-RTT dibatasi congestion window, dan pump berhenti selama setiap slot ring sent-range belum di-ack. Packet terkoalesi (response kecil, kredit, SETTINGS) disalin ke pool per worker sampai di-ack, dan dikirim lagi saat hilang.
+- Handshake: flight dipecah ke sebanyak packet Handshake yang dibutuhkan rantai sertifikat. Melewati budget 3x milik alamat yang belum tervalidasi (RFC 9000 8.1), sisanya menunggu sampai client mengirim lagi. Packet Handshake yang hilang tidak dikirim ulang oleh server.
 
 Detail ada di [`docs/lld-http3-id.md`](lld-http3-id.md).
 
