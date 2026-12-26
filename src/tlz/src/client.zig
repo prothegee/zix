@@ -63,8 +63,9 @@ const HASH_LENGTH = key_schedule.HASH_LENGTH;
 // --------------------------------------------------------- //
 // Private:
 
-/// Decrypt buffer for the encrypted server flight.
-const SERVER_FLIGHT_BUF: usize = 4096;
+/// Decrypt buffer for the encrypted server flight: the longest chain the tlz server
+/// sends, plus the other messages.
+const SERVER_FLIGHT_BUF: usize = 10 * 1024;
 
 /// Record content types the server flight carries.
 const CONTENT_TYPE_CCS: u8 = 20;
@@ -400,18 +401,74 @@ fn walkFlight(transcript: *Transcript, flight: []const u8) Inner!FlightMessages 
     return messages;
 }
 
+/// Whether the decrypted messages reach a whole Finished, the last of the flight.
+fn hasFinished(flight: []const u8) bool {
+    var rest = flight;
+    while (rest.len >= 4) {
+        const len = 4 + @as(usize, std.mem.readInt(u24, rest[1..4], .big));
+        if (len > rest.len) return false;
+        if (rest[0] == @intFromEnum(HandshakeType.FINISHED)) return true;
+
+        rest = rest[len..];
+    }
+
+    return false;
+}
+
+/// Decrypt records until the server Finished. A server may split the flight over
+/// any number of records, and the ChangeCipherSpec is optional (RFC 8446 5.1, D.4).
+///
+/// Return:
+/// - []const u8 (the messages back to back, a view into `out`)
+/// - error.Tlz_WireReader_Truncated when more records must come
+fn openFlight(
+    reader: *Reader,
+    out: []u8,
+    key: [record.KEY_LENGTH]u8,
+    iv: [record.IV_LENGTH]u8,
+) Inner![]const u8 {
+    var len: usize = 0;
+    var sequence: u64 = 0;
+    while (!hasFinished(out[0..len])) {
+        const record_pos = reader.pos;
+        const content_type = try reader.readU8();
+        _ = try reader.readU16();
+        _ = try reader.readBytes(try reader.readU16());
+
+        if (content_type == CONTENT_TYPE_CCS) continue;
+        if (content_type != CONTENT_TYPE_APPLICATION_DATA) {
+            return Error.Tlz_Client_UnexpectedRecord;
+        }
+
+        const rec = reader.buf[record_pos..reader.pos];
+        const opened = try record.deprotect(out[len..], rec, key, iv, sequence);
+        if (opened.inner_type != .HANDSHAKE) return Error.Tlz_Client_UnexpectedRecord;
+
+        sequence += 1;
+        len += opened.data.len;
+    }
+
+    return out[0..len];
+}
+
+/// Inside a whole message a short read is malformed, not a flight still arriving.
+fn malformed(err: Inner) Inner {
+    @branchHint(.cold);
+
+    return switch (err) {
+        error.Tlz_WireReader_Truncated => Error.Tlz_Client_Decode,
+        else => |other| other,
+    };
+}
+
 fn finishInner(state: *State, server_flight: []const u8, out: []u8) Inner!FinishResult {
     var reader: Reader = .{ .buf = server_flight };
+    // Kept apart from `state`, so a flight cut short can be tried again.
+    var transcript = state.transcript;
 
     const sh_msg = try readRecord(&reader, CONTENT_TYPE_HANDSHAKE);
-    const server_hello = try parseServerHello(sh_msg);
-    state.transcript.update(sh_msg);
-
-    _ = try readRecord(&reader, CONTENT_TYPE_CCS);
-
-    const flight_pos = reader.pos;
-    _ = try readRecord(&reader, CONTENT_TYPE_APPLICATION_DATA);
-    const flight_record = server_flight[flight_pos..reader.pos];
+    const server_hello = parseServerHello(sh_msg) catch |err| return malformed(err);
+    transcript.update(sh_msg);
 
     // Handshake key schedule from the transcript through ServerHello, as the server runs it
     const secret = state.ephemeral_secret;
@@ -426,7 +483,7 @@ fn finishInner(state: *State, server_flight: []const u8, out: []u8) Inner!Finish
     const derived = key_schedule.deriveSecret(early, "derived", empty_hash);
     const handshake_secret = key_schedule.HkdfSha256.extract(&derived, &ecdhe);
 
-    const ch_sh = state.transcript.current();
+    const ch_sh = transcript.current();
     const server_hs_traffic = key_schedule.deriveSecret(handshake_secret, "s hs traffic", ch_sh);
     const client_hs_traffic = key_schedule.deriveSecret(handshake_secret, "c hs traffic", ch_sh);
 
@@ -440,23 +497,15 @@ fn finishInner(state: *State, server_flight: []const u8, out: []u8) Inner!Finish
     key_schedule.expandLabel(&client_hs_iv, client_hs_traffic, "iv", "");
 
     var flight_plain: [SERVER_FLIGHT_BUF]u8 = undefined;
-    const opened = try record.deprotect(
-        &flight_plain,
-        flight_record,
-        server_hs_key,
-        server_hs_iv,
-        0,
-    );
-    if (opened.inner_type != .HANDSHAKE) return Error.Tlz_Client_UnexpectedRecord;
-
-    const messages = try walkFlight(&state.transcript, opened.data);
+    const flight = try openFlight(&reader, &flight_plain, server_hs_key, server_hs_iv);
+    const messages = walkFlight(&transcript, flight) catch |err| return malformed(err);
 
     // The peer signed the transcript with the leaf key (RFC 8446 4.4.3)
-    try verifyCertificateVerify(
+    verifyCertificateVerify(
         messages.cert_msg,
         messages.certverify_msg,
         messages.through_cert,
-    );
+    ) catch |err| return malformed(err);
 
     const server_finished_key = certificate.finishedKey(server_hs_traffic);
     const expected = certificate.finishedVerifyData(
@@ -468,7 +517,7 @@ fn finishInner(state: *State, server_flight: []const u8, out: []u8) Inner!Finish
     }
 
     // Application key schedule from the transcript through the server Finished
-    const full = state.transcript.current();
+    const full = transcript.current();
     const derived_master = key_schedule.deriveSecret(handshake_secret, "derived", empty_hash);
     const master = key_schedule.HkdfSha256.extract(&derived_master, &zero);
     const server_ap = key_schedule.deriveSecret(master, "s ap traffic", full);
@@ -499,7 +548,7 @@ fn finishInner(state: *State, server_flight: []const u8, out: []u8) Inner!Finish
     );
 
     // Copy the leaf out of the decrypted flight, a stack buffer that dies with finish
-    const leaf = try leafCertDer(messages.cert_msg);
+    const leaf = leafCertDer(messages.cert_msg) catch |err| return malformed(err);
     if (leaf.len > MAX_SERVER_CERT_DER) return Error.Tlz_Client_CertificateTooLarge;
 
     var result: FinishResult = .{
@@ -509,6 +558,7 @@ fn finishInner(state: *State, server_flight: []const u8, out: []u8) Inner!Finish
     };
     @memcpy(result.server_cert[0..leaf.len], leaf);
     result.server_cert_len = leaf.len;
+    state.transcript = transcript;
 
     return result;
 }
@@ -603,7 +653,8 @@ pub const MAX_SERVER_CERT_DER = FinishResult.MAX_SERVER_CERT_DER;
 /// }, &hello_buf);
 /// var state = started.state;
 ///
-/// // send started.client_hello in a handshake record, read the server flight
+/// // send started.client_hello in a handshake record, then read server records until
+/// // finish no longer returns Tlz_Client_Truncated
 ///
 /// var finished = try tlz.Client.finish(&state, server_flight, &finished_buf);
 /// try finished.verifyServerCert(anchor_der, "example.com", now_sec);
@@ -632,17 +683,24 @@ pub fn start(opts: HandshakeOptions, out: []u8) Error!StartResult {
     };
 }
 
-/// Phase 2: read the server flight (ServerHello, ChangeCipherSpec, the encrypted
-/// flight), check the server CertificateVerify and Finished, and build the client
+/// Phase 2: read the server flight (ServerHello, then the encrypted messages through
+/// Finished), check the server CertificateVerify and Finished, and build the client
 /// Finished.
 ///
+/// Note:
+/// - The number of records differs per server: tlz sends three, OpenSSL sends one per
+///   message. On Error.Tlz_Client_Truncated read one more record and call again with
+///   the longer flight, `state` is untouched.
+///
 /// Param:
-/// state - *State (from `start`, the transcript advances)
-/// server_flight - []const u8 (the three server records, back to back)
+/// state - *State (from `start`, the transcript advances on success)
+/// server_flight - []const u8 (every server record so far, back to back)
 /// out - []u8 (where the client Finished record is written)
 ///
 /// Return:
 /// - FinishResult
+/// - Error.Tlz_Client_Truncated when the flight does not reach the server Finished yet
+/// - Error.Tlz_Client_Decode on a malformed message
 /// - Error.Tlz_Client_UnexpectedRecord or NotServerHello on a wrong record
 /// - Error.Tlz_Client_SignatureFailed when the CertificateVerify fails
 /// - Error.Tlz_Client_ServerFinishedMismatch when the server Finished fails
@@ -709,6 +767,7 @@ pub fn connectWith(
 // Test:
 
 const connection = @import("connection.zig");
+const OpensslContext = @import("openssl/Context.zig");
 const builtin = @import("builtin");
 
 const EC_SCALAR_HEX =
@@ -837,6 +896,46 @@ const EC_CERT_PEM =
     \\-----END CERTIFICATE-----
     \\
 ;
+
+/// The key of EC_CERT_PEM.
+const EC_KEY_PEM =
+    \\-----BEGIN EC PRIVATE KEY-----
+    \\MHcCAQEEIAt29/HHv24gAp3bVmeV5Y2lumP/vbkUv2mb++0xR9MsoAoGCCqGSM49
+    \\AwEHoUQDQgAEwqASGymKyc04kgDnjZTnveHMfNgHR5X6tPkZeZ1A/cIxxakJkKyM
+    \\YWauRy8z90/O0Jfy7be4oZdL5mpKsH8lOw==
+    \\-----END EC PRIVATE KEY-----
+    \\
+;
+
+const TEST_KEY: [record.KEY_LENGTH]u8 = @splat(0x24);
+const TEST_IV: [record.IV_LENGTH]u8 = @splat(0x68);
+
+/// The ChangeCipherSpec record a server sends for old middleboxes.
+const CCS_RECORD = [_]u8{ CONTENT_TYPE_CCS, 3, 3, 0, 1, 1 };
+
+/// A small Certificate then a Finished, only the framing is valid.
+const TEST_MESSAGES = [_]u8{ 11, 0, 0, 3, 0xaa, 0xbb, 0xcc, 20, 0, 0, 2, 0xdd, 0xee };
+
+/// Seal `parts` as consecutive handshake records under the test key.
+fn testFlight(out: []u8, parts: []const []const u8) []const u8 {
+    var len: usize = 0;
+    for (parts, 0..) |part, sequence| {
+        const rec = record.protect(out[len..], part, .HANDSHAKE, TEST_KEY, TEST_IV, sequence);
+        len += rec.len;
+    }
+
+    return out[0..len];
+}
+
+/// Wrap a ClientHello into its plaintext record.
+fn helloRecord(out: []u8, client_hello: []const u8) []const u8 {
+    out[0] = CONTENT_TYPE_HANDSHAKE;
+    std.mem.writeInt(u16, out[1..3], handshake.VERSION_TLS_1_2, .big);
+    std.mem.writeInt(u16, out[3..5], @intCast(client_hello.len), .big);
+    @memcpy(out[5..][0..client_hello.len], client_hello);
+
+    return out[0 .. 5 + client_hello.len];
+}
 
 /// Path of a file inside a testing tmp dir, relative to the working directory.
 fn tmpPath(buf: []u8, tmp: *const std.testing.TmpDir, name: []const u8) ![]const u8 {
@@ -1044,11 +1143,7 @@ test "tlz: client, handshake over a socketpair with real fds" {
     }, &hello_buf);
     var state = started.state;
     var hello_rec: [600]u8 = undefined;
-    hello_rec[0] = CONTENT_TYPE_HANDSHAKE;
-    std.mem.writeInt(u16, hello_rec[1..3], handshake.VERSION_TLS_1_2, .big);
-    std.mem.writeInt(u16, hello_rec[3..5], @intCast(started.client_hello.len), .big);
-    @memcpy(hello_rec[5 .. 5 + started.client_hello.len], started.client_hello);
-    try writeAllFd(client_fd, hello_rec[0 .. 5 + started.client_hello.len]);
+    try writeAllFd(client_fd, helloRecord(&hello_rec, started.client_hello));
 
     var flight_buf: [4096]u8 = undefined;
     var flight_len: usize = 0;
@@ -1140,5 +1235,164 @@ test "tlz: client, innerError keeps OutputTooSmall" {
         Error.Tlz_Client_OutputTooSmall,
         innerError(error.Tlz_Record_OutputTooSmall),
     );
+}
+
+test "tlz: client, a flight cut anywhere is truncated then completes" {
+    var cert_buf: [512]u8 = undefined;
+    const cert_der = try std.fmt.hexToBytes(&cert_buf, FIXTURE_CERT_HEX);
+    var hello_buf: [512]u8 = undefined;
+    var server_out: [4096]u8 = undefined;
+    var finished_buf: [128]u8 = undefined;
+    const started = try start(.{
+        .client_random = @splat(0x11),
+        .ephemeral_secret = @splat(0x42),
+    }, &hello_buf);
+    var state = started.state;
+    var server = try connection.serverHandshake(
+        try serverOptions(cert_der, &.{}),
+        started.client_hello,
+        &server_out,
+    );
+
+    for (0..server.to_send.len) |cut| {
+        try std.testing.expectError(
+            Error.Tlz_Client_Truncated,
+            finish(&state, server.to_send[0..cut], &finished_buf),
+        );
+    }
+
+    const finished = try finish(&state, server.to_send, &finished_buf);
+    try server.connection.verifyClientFinished(finished.client_finished);
+}
+
+test "tlz: client, openFlight joins one record per message" {
+    var wire: [256]u8 = undefined;
+    var plain: [256]u8 = undefined;
+    const flight = testFlight(&wire, &.{ TEST_MESSAGES[0..7], TEST_MESSAGES[7..] });
+    var reader: Reader = .{ .buf = flight };
+
+    const messages = try openFlight(&reader, &plain, TEST_KEY, TEST_IV);
+
+    try std.testing.expectEqualSlices(u8, &TEST_MESSAGES, messages);
+}
+
+test "tlz: client, openFlight joins a message split over records" {
+    var wire: [256]u8 = undefined;
+    var plain: [256]u8 = undefined;
+    const flight = testFlight(&wire, &.{
+        TEST_MESSAGES[0..2],
+        TEST_MESSAGES[2..9],
+        TEST_MESSAGES[9..],
+    });
+    var reader: Reader = .{ .buf = flight };
+
+    const messages = try openFlight(&reader, &plain, TEST_KEY, TEST_IV);
+
+    try std.testing.expectEqualSlices(u8, &TEST_MESSAGES, messages);
+}
+
+test "tlz: client, openFlight skips a ChangeCipherSpec" {
+    var wire: [256]u8 = undefined;
+    var plain: [256]u8 = undefined;
+    @memcpy(wire[0..CCS_RECORD.len], &CCS_RECORD);
+    const flight = testFlight(wire[CCS_RECORD.len..], &.{&TEST_MESSAGES});
+    var reader: Reader = .{ .buf = wire[0 .. CCS_RECORD.len + flight.len] };
+
+    const messages = try openFlight(&reader, &plain, TEST_KEY, TEST_IV);
+
+    try std.testing.expectEqualSlices(u8, &TEST_MESSAGES, messages);
+}
+
+test "tlz: client, openFlight past the buffer is OutputTooSmall" {
+    var wire: [256]u8 = undefined;
+    var plain: [10]u8 = undefined;
+    const flight = testFlight(&wire, &.{ TEST_MESSAGES[0..7], TEST_MESSAGES[7..] });
+    var reader: Reader = .{ .buf = flight };
+
+    try std.testing.expectError(
+        error.Tlz_Record_OutputTooSmall,
+        openFlight(&reader, &plain, TEST_KEY, TEST_IV),
+    );
+}
+
+test "tlz: client, a whole but malformed ServerHello is decode" {
+    var hello_buf: [512]u8 = undefined;
+    var finished_buf: [128]u8 = undefined;
+    const started = try start(.{
+        .client_random = @splat(0x11),
+        .ephemeral_secret = @splat(0x42),
+    }, &hello_buf);
+    var state = started.state;
+    const flight = [_]u8{ CONTENT_TYPE_HANDSHAKE, 3, 3, 0, 5, 2, 0, 0, 1, 3 };
+
+    try std.testing.expectError(
+        Error.Tlz_Client_Decode,
+        finish(&state, &flight, &finished_buf),
+    );
+}
+
+test "tlz: client, handshake and data against an OpenSSL server" {
+    if (comptime binding_mod.isBuilt(.OPENSSL)) {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(std.testing.io, .{
+            .sub_path = "cert.pem",
+            .data = EC_CERT_PEM,
+        });
+        try tmp.dir.writeFile(std.testing.io, .{
+            .sub_path = "key.pem",
+            .data = EC_KEY_PEM,
+        });
+        var cert_path_buf: [128]u8 = undefined;
+        var key_path_buf: [128]u8 = undefined;
+        var ctx = try OpensslContext.init(std.testing.allocator, .{
+            .cert_path = try tmpPath(&cert_path_buf, &tmp, "cert.pem"),
+            .key_path = try tmpPath(&key_path_buf, &tmp, "key.pem"),
+        });
+        defer ctx.deinit();
+        var server = try ctx.newConnection();
+        defer server.deinit();
+
+        var hello_buf: [512]u8 = undefined;
+        var hello_rec: [600]u8 = undefined;
+        var server_out: [4096]u8 = undefined;
+        var finished_buf: [128]u8 = undefined;
+        const started = try start(.{
+            .client_random = @splat(0x11),
+            .ephemeral_secret = @splat(0x42),
+        }, &hello_buf);
+        var state = started.state;
+
+        const hello = helloRecord(&hello_rec, started.client_hello);
+        const flight = try server.handshake(hello, &server_out);
+        var finished = try finish(&state, flight, &finished_buf);
+
+        // The answer to the Finished is the session tickets, one record each.
+        const tickets = try server.handshake(finished.client_finished, &server_out);
+        try std.testing.expect(server.handshakeDone());
+
+        var plain: [4096]u8 = undefined;
+        var reader: Reader = .{ .buf = tickets };
+        while (reader.remaining() > 0) {
+            const record_pos = reader.pos;
+            _ = try readRecord(&reader, CONTENT_TYPE_APPLICATION_DATA);
+            const rec = tickets[record_pos..reader.pos];
+            const data = try finished.connection.readAppData(rec, &plain);
+            try std.testing.expectEqual(@as(usize, 0), data.len);
+        }
+
+        const reply = try server.writeAppData("pong", &server_out);
+        try std.testing.expectEqualSlices(
+            u8,
+            "pong",
+            try finished.connection.readAppData(reply, &plain),
+        );
+
+        var sealed: [128]u8 = undefined;
+        const request = finished.connection.writeAppData("ping", &sealed);
+        try std.testing.expectEqualSlices(u8, "ping", try server.readAppData(request, &plain));
+    } else {
+        return error.SkipZigTest;
+    }
 }
 
