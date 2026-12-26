@@ -13,8 +13,8 @@
 //!
 //! ### note:
 //!
-//! Only the decision lives here. Reading, decrypting, and writing stay with the
-//! two TLS paths (tls_mux for .EPOLL and .URING, tls_serve for .ASYNC).
+//! Only the decision lives here. Reading, decrypting, and writing stay with
+//! tls_mux, which every dispatch model serves its TLS connections with.
 //!
 //! ---------------------------------------------------------
 //!

@@ -30,6 +30,7 @@
 //!
 
 const std = @import("std");
+const TlsConn = @import("tls_mux/TlsConn.zig");
 
 // --------------------------------------------------------- //
 // Fields:
@@ -43,6 +44,8 @@ deadline: std.Io.Clock.Timestamp = .{
 },
 /// No request was read from the connection yet.
 fresh: bool = true,
+/// The TLS state of the connection, null for cleartext.
+tls: ?*TlsConn = null,
 /// Set while the entry is in a ConnRegistry, which owns prev and next.
 linked: bool = false,
 prev: ?*Self = null,
@@ -92,5 +95,13 @@ test "zix http1: ConnEntry, the default deadline is past now" {
     const now = std.Io.Clock.Timestamp.now(std.testing.io, .real);
 
     try std.testing.expect(!now.compare(.gte, entry.deadline));
+}
+
+test "zix http1: ConnEntry, starts as cleartext" {
+    const entry: @This() = .{
+        .fd = 5,
+    };
+
+    try std.testing.expect(entry.tls == null);
 }
 

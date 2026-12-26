@@ -41,7 +41,6 @@ const dispatch_epoll = @import("dispatch/epoll.zig");
 const dispatch_uring = @import("dispatch/uring.zig");
 const log = @import("log.zig");
 const tls_mux = @import("tls_mux.zig");
-const tls_serve = @import("tls_serve.zig");
 
 // --------------------------------------------------------- //
 // Fields:
@@ -167,69 +166,6 @@ fn dispatchUringError(err: dispatch_uring.Error) Error {
     };
 }
 
-fn dispatchTlsServeError(err: tls_serve.Error) Error {
-    return switch (err) {
-        error.ZixHttp1_TlsServe_ResolveFailed
-            => Error.ZixHttp1_Server_ResolveFailed,
-        error.ZixHttp1_TlsServe_ListenFailed
-            => Error.ZixHttp1_Server_ListenFailed,
-        error.ZixHttp1_TlsServe_EntropyUnavailable,
-        error.ZixHttp1_TlsServe_Canceled,
-        error.ZixHttp1_TlsServe_Closed,
-        error.ZixHttp1_TlsServe_HeaderTooLarge,
-        error.ZixHttp1_TlsServe_ReadFailed,
-        error.ZixHttp1_TlsServe_SetBufFailed,
-        error.ZixHttp1_TlsServe_BrokenPipe,
-        error.ZixHttp1_TlsServe_HeadBuild,
-        error.ZixHttp1_TlsServe_RecordTooLarge,
-        error.ZixHttp1_TlsServe_UnexpectedRecord,
-        error.ZixHttp1_TlsServe_PeerAlert,
-        error.ZixHttp1_TlsServe_Tls12RequiresEcdsa,
-        error.ZixHttp1_TlsServe_RecordSealFailed,
-        error.ZixHttp1_TlsServe_InvalidRequest,
-        error.ZixHttp1_TlsServe_UnknownMethod,
-        error.ZixHttp1_TlsServe_ResponseTooLarge,
-        error.ZixHttp1_TlsServe_StreamingNotSupported,
-        error.ZixHttp1_TlsServe_WsFrameTooLarge,
-        error.ZixHttp1_TlsServe_MissingKeyShare,
-        error.ZixHttp1_TlsServe_BadKeyShare,
-        error.ZixHttp1_TlsServe_UnsupportedCipher,
-        error.ZixHttp1_TlsServe_UnsupportedGroup,
-        error.ZixHttp1_TlsServe_NoCommonSignatureScheme,
-        error.ZixHttp1_TlsServe_NoApplicationProtocol,
-        error.ZixHttp1_TlsServe_HelloRetryRequestUnsupported,
-        error.ZixHttp1_TlsServe_HelloRetryGroupMismatch,
-        error.ZixHttp1_TlsServe_UnsupportedTlsVersion,
-        error.ZixHttp1_TlsServe_MissingExtension,
-        error.ZixHttp1_TlsServe_HandshakeFailure,
-        error.ZixHttp1_TlsServe_IllegalParameter,
-        error.ZixHttp1_TlsServe_DecodeError,
-        error.ZixHttp1_TlsServe_SignFailed,
-        error.ZixHttp1_TlsServe_InvalidKey,
-        error.ZixHttp1_TlsServe_MessageTooLong,
-        error.ZixHttp1_TlsServe_PeerClosed,
-        error.ZixHttp1_TlsServe_UnexpectedMessage,
-        error.ZixHttp1_TlsServe_UnexpectedHandshakeMessage,
-        error.ZixHttp1_TlsServe_Decode,
-        error.ZixHttp1_TlsServe_RecordOverflow,
-        error.ZixHttp1_TlsServe_OutputTooSmall,
-        error.ZixHttp1_TlsServe_BadRecordMac,
-        error.ZixHttp1_TlsServe_Truncated,
-        error.ZixHttp1_TlsServe_ClientFinishedMismatch,
-        error.ZixHttp1_TlsServe_ClientCertificateMissing,
-        error.ZixHttp1_TlsServe_CertificateTooLarge,
-        error.ZixHttp1_TlsServe_UnsupportedSignatureScheme,
-        error.ZixHttp1_TlsServe_SignatureFailed,
-        error.ZixHttp1_TlsServe_UnsupportedPeerKey,
-        error.ZixHttp1_TlsServe_CertificateMalformed,
-        error.ZixHttp1_TlsServe_CertificateHasUnrecognizedObjectId,
-        error.ZixHttp1_TlsServe_ClientHelloInvalid,
-        error.ZixHttp1_TlsServe_BadRecord,
-        error.ZixHttp1_TlsServe_AuthenticationFailed,
-            => Error.ZixHttp1_Server_TlsSetupFailed,
-    };
-}
-
 fn dispatchTlsMuxError(err: tls_mux.Error) Error {
     return switch (err) {
         error.ZixHttp1_TlsMux_ResolveFailed
@@ -247,7 +183,7 @@ fn dispatchTlsMuxError(err: tls_mux.Error) Error {
 /// Thread body for the .ASYNC dual listener: https on tls_port while the
 /// cleartext model serves port. A failure is logged, cleartext keeps serving.
 fn serveTlsThread(config: Config, handler: HandlerFn, ctx: *const tlz.Context) void {
-    tls_serve.runTls(config, handler, ctx) catch |err| {
+    dispatch_async.runTls(config, handler, ctx) catch |err| {
         log.logSystem(
             config,
             .ERROR,
@@ -260,8 +196,8 @@ fn serveTlsThread(config: Config, handler: HandlerFn, ctx: *const tlz.Context) v
 /// Serve TLS only on config.port.
 fn runTlsOnly(self: *const Self, ctx: *const tlz.Context) Error!void {
     return switch (self.config.dispatch_model) {
-        .ASYNC => tls_serve.runTls(self.config, self.handler, ctx) catch |err| {
-            return dispatchTlsServeError(err);
+        .ASYNC => dispatch_async.runTls(self.config, self.handler, ctx) catch |err| {
+            return dispatchError(err);
         },
         .EPOLL,
         .URING,
@@ -283,7 +219,7 @@ fn runTlsOnly(self: *const Self, ctx: *const tlz.Context) Error!void {
 /// Start the https side of the dual listener (config.tls_port).
 ///
 /// Note:
-/// - .ASYNC: one extra accept thread serves https on tls_port.
+/// - .ASYNC: a second set of config.workers serves https on tls_port.
 /// - .EPOLL and .URING host the TLS connections in the cleartext workers, so
 ///   their dispatch binds tls_port itself. Nothing starts here.
 fn startTlsSide(self: *const Self, ctx: *const tlz.Context) Error!void {
@@ -631,7 +567,7 @@ test "zix http1: Server, dual listener on KQUEUE is not supported" {
 test "zix http1: Server, maps a TLS bind failure" {
     try std.testing.expectEqual(
         Error.ZixHttp1_Server_ListenFailed,
-        dispatchTlsServeError(error.ZixHttp1_TlsServe_ListenFailed),
+        dispatchError(error.ZixHttp1_Async_ListenFailed),
     );
     try std.testing.expectEqual(
         Error.ZixHttp1_Server_ResolveFailed,
@@ -643,13 +579,6 @@ test "zix http1: Server, maps TLS mux setup failures" {
     try std.testing.expectEqual(
         Error.ZixHttp1_Server_TlsSetupFailed,
         dispatchTlsMuxError(error.ZixHttp1_TlsMux_SpawnFailed),
-    );
-}
-
-test "zix http1: Server, maps a TLS OutputTooSmall to TlsSetupFailed" {
-    try std.testing.expectEqual(
-        Error.ZixHttp1_Server_TlsSetupFailed,
-        dispatchTlsServeError(error.ZixHttp1_TlsServe_OutputTooSmall),
     );
 }
 
