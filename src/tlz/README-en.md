@@ -99,7 +99,8 @@ const started = try tlz.Client.start(.{
     .alpn = &.{.H2},
 }, &hello_buf);
 var state = started.state;
-// send started.client_hello, read the server flight, then:
+// send started.client_hello, then read server records into server_flight and call
+// finish again while it returns error.Tlz_Client_Truncated
 
 var finished_buf: [256]u8 = undefined;
 var client = try tlz.Client.finish(&state, server_flight, &finished_buf);
