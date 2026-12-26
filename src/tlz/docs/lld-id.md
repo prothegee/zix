@@ -152,6 +152,10 @@ Aritmetika Montgomery constant-time untuk sign CRT: perkalian, square khusus, re
 
 `start(opts, out)` membangun ClientHello dari `client_random`, `ephemeral_secret`, dan penawaran ALPN, lalu mengembalikan byte-nya ditambah `State`. `finish(state, server_flight, out)` membaca flight server, memverifikasi CertificateVerify terhadap sertifikat server, mengecek Finished server, dan mengembalikan `FinishResult { connection, client_finished, alpn, ... }`. `verifyServerCert` pada hasil itu menjalankan cek rantai dan hostname. `ClientConnection` adalah cermin `Connection` server (`writeAppData`, `readAppData`, `closeNotify`).
 
+Flight boleh tersebar di berapa pun record, dengan atau tanpa ChangeCipherSpec (RFC 8446 5.1, D.4): tlz mengirim tiga, OpenSSL satu per message. `finish` mendekripsi sampai Finished server. Flight yang belum mencapainya adalah `Tlz_Client_Truncated` tanpa mengubah `state`, jadi pemanggil membaca satu record lagi lalu memanggil ulang. Message cacat di dalam record utuh adalah `Tlz_Client_Decode`. Flight terdekripsi paling besar 10 KiB.
+
+`readAppData` mengembalikan slice kosong untuk message NewSessionTicket, yang dikirim OpenSSL tepat setelah handshake. Client ini tidak pernah melakukan resumption.
+
 ## tls12/
 
 Jalur 1.2 mencerminkan layer 1.3:
