@@ -338,6 +338,8 @@ test {
     _ = @import("tcp/http1/tls_serve/Record.zig");
     _ = @import("tcp/http2/CoalesceSink.zig");
     _ = @import("tcp/http2/Config.zig");
+    _ = @import("tcp/http2/ConnEntry.zig");
+    _ = @import("tcp/http2/ConnRegistry.zig");
     _ = @import("tcp/http2/Context.zig");
     _ = @import("tcp/http2/FrameHeader.zig");
     _ = @import("tcp/http2/Http2.zig");
@@ -355,8 +357,10 @@ test {
     _ = @import("tcp/http2/dispatch/epoll.zig");
     _ = @import("tcp/http2/dispatch/uring.zig");
     _ = @import("tcp/http2/grpc/Config.zig");
+    _ = @import("tcp/http2/grpc/ConnEntry.zig");
     _ = @import("tcp/http2/grpc/ConnMutex.zig");
     _ = @import("tcp/http2/grpc/ConnReader.zig");
+    _ = @import("tcp/http2/grpc/ConnRegistry.zig");
     _ = @import("tcp/http2/grpc/Context.zig");
     _ = @import("tcp/http2/grpc/DispatchTask.zig");
     _ = @import("tcp/http2/grpc/GrpcPath.zig");
