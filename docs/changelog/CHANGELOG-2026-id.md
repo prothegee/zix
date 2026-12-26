@@ -140,6 +140,9 @@ __**Update:**__
       sudah diterima tetapi belum diterapkan.
     - `max_entries` dan `max_value_bytes` diganti dengan `cache_max_entries` dan
       `cache_max_value_bytes`.
+    - Default `worker_stack_size_bytes` adalah 1 MiB (sebelumnya 512 KiB). Perbaikan: server
+      dengan `tls` di `.EPOLL` atau `.URING` melewati batas stack worker-nya dan crash saat
+      beban tinggi. Config yang menyetel 512 KiB sendiri masih bisa mengalaminya.
     - `.ASYNC` melayani di grup tetap `workers` thread (0 = cpu_count, dulu diabaikan) dan
       memarkir koneksi keep-alive idle di `epoll` atau `kqueue`, tanpa memegang thread:
         - Perbaikan: memori bocor di setiap koneksi yang diterima, dan koneksi idle bisa

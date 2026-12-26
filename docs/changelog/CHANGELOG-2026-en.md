@@ -278,6 +278,9 @@ __**Update:**__
       to `.EPOLL`).
     - `.EPOLL` and `.URING` bind every worker listener before any worker starts, so a bind
       failure returns from `run()`.
+    - `worker_stack_size_bytes` defaults to 1 MiB (was 512 KiB). Fixed: a server with `tls`
+      set on `.EPOLL` or `.URING` overflowed its worker stack and crashed under load. A
+      config that sets 512 KiB itself still can.
     - `.ASYNC` serves on a fixed group of `workers` threads (0 = cpu_count, was ignored)
       through the same connection state as `.EPOLL`, and parks idle connections in `epoll`
       or `kqueue`, where they hold no thread:
