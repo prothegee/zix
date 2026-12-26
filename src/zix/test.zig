@@ -217,6 +217,7 @@ test {
     _ = @import("udp/http3/quic/NewConnId.zig");
     _ = @import("udp/http3/quic/Opened.zig");
     _ = @import("udp/http3/quic/ParsedFrame.zig");
+    _ = @import("udp/http3/quic/ReplyPool.zig");
     _ = @import("udp/http3/quic/RetryKeyNonce.zig");
     _ = @import("udp/http3/quic/RttEstimator.zig");
     _ = @import("udp/http3/quic/SendStream.zig");

@@ -44,6 +44,7 @@ const keyschedule = @import("keyschedule.zig");
 const transport_params = @import("transport_params.zig");
 const ConnId = @import("ConnId.zig");
 const SendStream = @import("SendStream.zig");
+const ReplyPool = @import("ReplyPool.zig");
 const SentRange = @import("SentRange.zig");
 const SentRangeInfo = @import("SentRangeInfo.zig");
 const AckTracker = @import("AckTracker.zig");
@@ -88,6 +89,12 @@ handshake_shared: [32]u8 = undefined,
 handshake_ready: bool = false,
 /// Handshake packet keys.
 hs_keys: keyschedule.HandshakeKeys = undefined,
+/// The next Handshake packet number.
+hs_pn: u32 = 0,
+/// Handshake packets waiting for send budget (RFC 9000 8.1), slots of `replies`.
+held_flight: [MAX_HELD_FLIGHT]u16 = undefined,
+/// How many of `held_flight` are in use.
+held_flight_len: usize = 0,
 /// The TLS transcript through ServerHello.
 handshake_transcript: tlz.key_schedule.Transcript = undefined,
 /// True once the 1-RTT keys are set.
@@ -126,10 +133,14 @@ data_granted: u64 = 0,
 data_consumed: u64 = 0,
 /// Large responses still being sent across packets.
 send_streams: [MAX_SEND_STREAMS]SendStream = @splat(.{}),
+/// Slots of `send_streams` a walk must look at, the last one in use plus one.
+send_streams_end: usize = 0,
 /// The client's ack_delay_exponent (RFC 9000 18.2), 3 by default.
 ack_delay_exponent: u6 = 3,
 /// Every sent 1-RTT packet that carried a stream range, a ring.
 sent_ranges: [MAX_SENT_RANGES]SentRange = @splat(.{}),
+/// The worker's held packet copies, null keeps coalesced packets untracked.
+replies: ?*ReplyPool = null,
 /// The next ring slot.
 sent_ranges_cursor: usize = 0,
 /// Stream bytes sent and not yet acknowledged, bounded by the window.
@@ -153,14 +164,30 @@ const APP_PAYLOAD_BUF: usize = 2048;
 const PATH_SCRATCH: usize = 1024;
 
 /// Drop an in-flight entry from both in-flight tallies. With `rewind`, the
-/// stream is rewound so the pump resends the range.
+/// stream is rewound so the pump resends the range, and a coalesced packet is
+/// marked lost so it goes out again. Without it the held copy is given back.
 fn dropInFlight(self: *Self, entry: *SentRange, rewind: bool) void {
     entry.in_flight = false;
     self.bytes_in_flight -|= entry.length;
 
+    if (entry.reply_slot != null) {
+        if (rewind) entry.lost = true else self.releaseReply(entry);
+
+        return;
+    }
+
     const stream = self.findSendStream(entry.stream_id) orelse return;
     stream.unacked -|= entry.length;
     if (rewind and entry.offset < stream.sent) stream.sent = entry.offset;
+}
+
+/// Give the held copy of a coalesced packet back.
+fn releaseReply(self: *Self, entry: *SentRange) void {
+    const slot = entry.reply_slot orelse return;
+    entry.reply_slot = null;
+    entry.lost = false;
+
+    if (self.replies) |pool| pool.release(slot);
 }
 
 // --------------------------------------------------------- //
@@ -169,10 +196,13 @@ fn dropInFlight(self: *Self, entry: *SentRange, rewind: bool) void {
 /// The most concurrent multi-packet response streams one connection tracks.
 /// Embedded in every eagerly allocated connection, so each slot is paid many
 /// times over.
-pub const MAX_SEND_STREAMS = 64;
+pub const MAX_SEND_STREAMS = 128;
+
+/// The most Handshake packets one flight is split into.
+pub const MAX_HELD_FLIGHT = 12;
 
 /// The sent-range ring size, the ceiling of the in-flight window. Once full the
-/// oldest entry is overwritten. 128 at 1200 bytes is 153.6 KiB in flight.
+/// pump waits for an ACK. 128 at 1200 bytes is 153.6 KiB in flight.
 pub const MAX_SENT_RANGES = 128;
 
 /// Cap on the Probe Timeout backoff shift (RFC 9002 6.2.1), 64x the base PTO.
@@ -228,6 +258,15 @@ pub fn maySend(self: *const Self, bytes: u64) bool {
     return self.anti_amplification.maySend(bytes);
 }
 
+/// The part of `send_streams` that may hold an active stream. A connection with
+/// small responses only walks none.
+///
+/// Return:
+/// - []SendStream (check `active` on each)
+pub fn sendStreams(self: *Self) []SendStream {
+    return self.send_streams[0..self.send_streams_end];
+}
+
 /// The tracked send stream for `stream_id`.
 ///
 /// Param:
@@ -236,7 +275,7 @@ pub fn maySend(self: *const Self, bytes: u64) bool {
 /// Return:
 /// - ?*SendStream (null when none is tracked)
 pub fn findSendStream(self: *Self, stream_id: u64) ?*SendStream {
-    for (&self.send_streams) |*stream| {
+    for (self.sendStreams()) |*stream| {
         if (stream.active and stream.stream_id == stream_id) return stream;
     }
 
@@ -253,8 +292,12 @@ pub fn findSendStream(self: *Self, stream_id: u64) ?*SendStream {
 pub fn reserveSendStream(self: *Self, stream_id: u64) ?*SendStream {
     if (self.findSendStream(stream_id)) |stream| return stream;
 
-    for (&self.send_streams) |*stream| {
-        if (!stream.active) return stream;
+    for (&self.send_streams, 1..) |*stream, end| {
+        if (stream.active) continue;
+
+        self.send_streams_end = @max(self.send_streams_end, end);
+
+        return stream;
     }
 
     return null;
@@ -290,12 +333,44 @@ pub fn releaseAllStaticPins(self: *Self) void {
     }
 }
 
+/// Give back every held packet copy, when the connection is dropped.
+///
+/// Return:
+/// - void
+pub fn releaseAllReplies(self: *Self) void {
+    for (&self.sent_ranges) |*entry| self.releaseReply(entry);
+
+    if (self.replies) |pool| {
+        for (self.held_flight[0..self.held_flight_len]) |slot| pool.release(slot);
+    }
+    self.held_flight_len = 0;
+}
+
+/// Move the ring cursor to a free slot, so the next record overwrites nothing
+/// still tracked.
+///
+/// Note:
+/// - Without room the caller waits: an overwritten range is never resent.
+///
+/// Return:
+/// - bool (false when every slot is still tracked)
+pub fn hasRangeRoom(self: *Self) bool {
+    for (0..MAX_SENT_RANGES) |_| {
+        if (!self.sent_ranges[self.sent_ranges_cursor % MAX_SENT_RANGES].busy()) return true;
+
+        self.sent_ranges_cursor +%= 1;
+    }
+
+    return false;
+}
+
 /// Record that a sent 1-RTT packet carried `info`, for loss detection (RFC
 /// 9002 6.1).
 ///
 /// Note:
 /// - Overwriting a live ring slot drops it from loss tracking, so its bytes
-///   leave both in-flight tallies, or the stream's unacked would leak.
+///   leave both in-flight tallies, or the stream's unacked would leak. The pump
+///   asks hasRangeRoom first, so it never happens to a range it sends.
 ///
 /// Param:
 /// packet_number - u64 (the 1-RTT packet number)
@@ -312,6 +387,7 @@ pub fn recordSentRange(
 ) void {
     const slot = &self.sent_ranges[self.sent_ranges_cursor % MAX_SENT_RANGES];
     if (slot.in_flight) self.dropInFlight(slot, false);
+    self.releaseReply(slot);
 
     slot.* = .{
         .packet_number = packet_number,
@@ -323,6 +399,35 @@ pub fn recordSentRange(
     };
     self.sent_ranges_cursor +%= 1;
     self.bytes_in_flight += info.length;
+}
+
+/// Record a sent coalesced packet with the copy held in `reply_slot`.
+///
+/// Param:
+/// entry - *SentRange (a free ring slot, or the lost entry being sent again)
+/// packet_number - u64 (the 1-RTT packet number)
+/// send_time_us - u64 (recovery.nowUs() at send)
+/// reply_slot - u16 (the held copy)
+/// length - u32 (the payload bytes)
+///
+/// Return:
+/// - void
+pub fn recordReply(
+    self: *Self,
+    entry: *SentRange,
+    packet_number: u64,
+    send_time_us: u64,
+    reply_slot: u16,
+    length: u32,
+) void {
+    entry.* = .{
+        .packet_number = packet_number,
+        .send_time_us = send_time_us,
+        .length = length,
+        .in_flight = true,
+        .reply_slot = reply_slot,
+    };
+    self.bytes_in_flight += length;
 }
 
 /// Apply a client ACK frame (RFC 9000 19.3): sample RTT, retire acknowledged
@@ -389,7 +494,7 @@ pub fn onAckFrame(self: *Self, ack: flow.Ack, now_us: u64) void {
     }
     if (lost_any) self.cc.onCongestionEvent();
 
-    for (&self.send_streams) |*stream| {
+    for (self.sendStreams()) |*stream| {
         const retire =
             stream.active and
             stream.unacked == 0 and
@@ -399,6 +504,10 @@ pub fn onAckFrame(self: *Self, ack: flow.Ack, now_us: u64) void {
             stream.active = false;
             self.releaseStaticPin(stream);
         }
+    }
+
+    while (self.send_streams_end > 0) : (self.send_streams_end -= 1) {
+        if (self.send_streams[self.send_streams_end - 1].active) break;
     }
 }
 
@@ -425,12 +534,18 @@ pub fn onMaintenance(self: *Self, now_us: u64, max_idle_us: u64) Maintenance {
     }
 
     var oldest_send: ?u64 = null;
+    var unsent_loss = false;
     for (&self.sent_ranges) |*entry| {
+        if (entry.lost) unsent_loss = true;
         if (!entry.in_flight) continue;
         if (oldest_send == null or entry.send_time_us < oldest_send.?) {
             oldest_send = entry.send_time_us;
         }
     }
+    if (unsent_loss) return .{
+        .resend = true,
+    };
+
     const oldest = oldest_send orelse return .{};
 
     const smoothed = if (self.rtt.has_sample) self.rtt.smoothed_rtt else recovery.INITIAL_RTT_US;
@@ -453,22 +568,54 @@ pub fn onMaintenance(self: *Self, now_us: u64, max_idle_us: u64) Maintenance {
     };
 }
 
+/// Track the client's highest request stream and tell whether half of the granted
+/// credit is spent. The common packet stops here.
+///
+/// Param:
+/// highest_bidi_id - ?u64 (largest client bidi stream ID of the packet, null when none)
+/// window - u64 (concurrent streams granted)
+///
+/// Return:
+/// - bool (true when replenishBidiStreams may grant more)
+pub fn bidiCreditLow(self: *Self, highest_bidi_id: ?u64, window: u64) bool {
+    if (highest_bidi_id) |highest| {
+        self.bidi_stream_high_water = @max(self.bidi_stream_high_water, highest / 4 + 1);
+    }
+    if (self.bidi_streams_granted == 0) self.bidi_streams_granted = window;
+
+    return self.bidi_stream_high_water + window / 2 >= self.bidi_streams_granted;
+}
+
 /// Track the client's highest request stream and extend its bidi stream credit
 /// before the allowance runs out (RFC 9000 4.6, 19.11).
 ///
+/// Note:
+/// - A stream still being answered or assembled holds its credit, so the client
+///   never has more than `window` requests open and each finds a send slot.
+///
 /// Param:
-/// highest_bidi_id - u64 (largest client bidi stream ID seen)
-/// window - u64 (streams kept available ahead, config.max_streams)
+/// highest_bidi_id - ?u64 (largest client bidi stream ID of the packet, null when none)
+/// window - u64 (concurrent streams granted, at most MAX_SEND_STREAMS)
+/// assembling - u64 (request streams of this connection not complete yet)
 ///
 /// Return:
 /// - ?u64 (the new cumulative MAX_STREAMS, null while the grant has room)
-pub fn replenishBidiStreams(self: *Self, highest_bidi_id: u64, window: u64) ?u64 {
-    const opened = highest_bidi_id / 4 + 1;
-    if (opened > self.bidi_stream_high_water) self.bidi_stream_high_water = opened;
-    if (self.bidi_streams_granted == 0) self.bidi_streams_granted = window;
-    if (self.bidi_stream_high_water + window / 2 < self.bidi_streams_granted) return null;
+pub fn replenishBidiStreams(
+    self: *Self,
+    highest_bidi_id: ?u64,
+    window: u64,
+    assembling: u64,
+) ?u64 {
+    if (!self.bidiCreditLow(highest_bidi_id, window)) return null;
 
-    self.bidi_streams_granted = self.bidi_stream_high_water + window;
+    var unfinished = assembling;
+    for (self.sendStreams()) |*stream| unfinished += @intFromBool(stream.active);
+
+    const finished = self.bidi_stream_high_water -| unfinished;
+    const target = finished + window;
+    if (target < self.bidi_streams_granted + @max(1, window / 2)) return null;
+
+    self.bidi_streams_granted = target;
 
     return self.bidi_streams_granted;
 }
@@ -620,13 +767,128 @@ test "zix http3 quic: Connection, replenishBidiStreams keeps the grant ahead" {
     var conn = testConn();
     const window: u64 = 128;
 
-    try std.testing.expect(conn.replenishBidiStreams(0, window) == null);
+    try std.testing.expect(conn.replenishBidiStreams(0, window, 0) == null);
     try std.testing.expectEqual(@as(u64, 128), conn.bidi_streams_granted);
-    try std.testing.expectEqual(@as(u64, 192), conn.replenishBidiStreams(4 * 63, window).?);
-    try std.testing.expectEqual(@as(u64, 256), conn.replenishBidiStreams(4 * 127, window).?);
-    try std.testing.expectEqual(@as(u64, 384), conn.replenishBidiStreams(4 * 255, window).?);
-    try std.testing.expect(conn.replenishBidiStreams(0, window) == null);
+    try std.testing.expectEqual(@as(u64, 192), conn.replenishBidiStreams(4 * 63, window, 0).?);
+    try std.testing.expectEqual(@as(u64, 256), conn.replenishBidiStreams(4 * 127, window, 0).?);
+    try std.testing.expectEqual(@as(u64, 384), conn.replenishBidiStreams(4 * 255, window, 0).?);
+    try std.testing.expect(conn.replenishBidiStreams(0, window, 0) == null);
     try std.testing.expectEqual(@as(u64, 384), conn.bidi_streams_granted);
+}
+
+test "zix http3 quic: Connection, a stream being answered holds its credit" {
+    var conn = testConn();
+    const window: u64 = 4;
+    for (0..4) |index| {
+        const slot = conn.reserveSendStream(index * 4).?;
+        slot.* = .{
+            .active = true,
+            .stream_id = index * 4,
+        };
+    }
+    try std.testing.expect(conn.replenishBidiStreams(12, window, 0) == null);
+    try std.testing.expectEqual(@as(u64, 4), conn.bidi_streams_granted);
+
+    conn.send_streams[0].active = false;
+    conn.send_streams[1].active = false;
+
+    try std.testing.expectEqual(@as(u64, 6), conn.replenishBidiStreams(null, window, 0).?);
+}
+
+test "zix http3 quic: Connection, a stream being assembled holds its credit" {
+    var conn = testConn();
+
+    try std.testing.expect(conn.replenishBidiStreams(4, 2, 2) == null);
+    try std.testing.expectEqual(@as(u64, 4), conn.replenishBidiStreams(null, 2, 0).?);
+}
+
+test "zix http3 quic: Connection, sendStreams shrinks once the last stream retires" {
+    var conn = testConn();
+    try std.testing.expectEqual(@as(usize, 0), conn.sendStreams().len);
+
+    _ = testStream(&conn, 100, 100, 100);
+    try std.testing.expectEqual(@as(usize, 1), conn.sendStreams().len);
+
+    conn.recordSentRange(1, 1000, testRange(4, 0, 100));
+    conn.onAckFrame(testAck(1, 1), 1010);
+    try std.testing.expectEqual(@as(usize, 0), conn.sendStreams().len);
+}
+
+test "zix http3 quic: Connection, a window of one grants the next stream once" {
+    var conn = testConn();
+
+    try std.testing.expectEqual(@as(u64, 2), conn.replenishBidiStreams(0, 1, 0).?);
+    try std.testing.expect(conn.replenishBidiStreams(null, 1, 0) == null);
+}
+
+test "zix http3 quic: Connection, hasRangeRoom skips a slot still tracked" {
+    var conn = testConn();
+    conn.sent_ranges[0].in_flight = true;
+    conn.sent_ranges[1].lost = true;
+
+    try std.testing.expect(conn.hasRangeRoom());
+    try std.testing.expectEqual(@as(usize, 2), conn.sent_ranges_cursor);
+}
+
+test "zix http3 quic: Connection, hasRangeRoom is false on a full ring" {
+    var conn = testConn();
+    for (&conn.sent_ranges) |*entry| entry.in_flight = true;
+
+    try std.testing.expect(!conn.hasRangeRoom());
+}
+
+test "zix http3 quic: Connection, an acked packet gives its copy back" {
+    var pool = try ReplyPool.init(std.testing.allocator, 2, 16);
+    defer pool.deinit(std.testing.allocator);
+    var conn = testConn();
+    conn.replies = &pool;
+    conn.recordReply(&conn.sent_ranges[0], 1, 1000, pool.hold("reply").?, 5);
+
+    conn.onAckFrame(testAck(1, 1), 1010);
+
+    try std.testing.expectEqual(@as(usize, 2), pool.free_count);
+    try std.testing.expectEqual(@as(u64, 0), conn.bytes_in_flight);
+    try std.testing.expect(!conn.sent_ranges[0].busy());
+}
+
+test "zix http3 quic: Connection, a lost packet keeps its copy" {
+    var pool = try ReplyPool.init(std.testing.allocator, 2, 16);
+    defer pool.deinit(std.testing.allocator);
+    var conn = testConn();
+    conn.replies = &pool;
+    conn.recordReply(&conn.sent_ranges[0], 1, 1000, pool.hold("reply").?, 5);
+
+    conn.onAckFrame(testAck(4, 4), 1010);
+
+    try std.testing.expect(conn.sent_ranges[0].lost);
+    try std.testing.expectEqual(@as(usize, 1), pool.free_count);
+    try std.testing.expectEqual(@as(u64, 0), conn.bytes_in_flight);
+}
+
+test "zix http3 quic: Connection, a PTO marks an unanswered packet lost" {
+    var pool = try ReplyPool.init(std.testing.allocator, 2, 16);
+    defer pool.deinit(std.testing.allocator);
+    var conn = testConn();
+    conn.replies = &pool;
+    conn.recordReply(&conn.sent_ranges[0], 1, 1000, pool.hold("reply").?, 5);
+
+    const fired = conn.onMaintenance(1000 + 2_000_000, 30_000_000);
+
+    try std.testing.expect(fired.resend);
+    try std.testing.expect(conn.sent_ranges[0].lost);
+}
+
+test "zix http3 quic: Connection, releaseAllReplies empties the ring" {
+    var pool = try ReplyPool.init(std.testing.allocator, 2, 16);
+    defer pool.deinit(std.testing.allocator);
+    var conn = testConn();
+    conn.replies = &pool;
+    conn.recordReply(&conn.sent_ranges[0], 1, 1000, pool.hold("a").?, 1);
+    conn.recordReply(&conn.sent_ranges[1], 2, 1000, pool.hold("b").?, 1);
+
+    conn.releaseAllReplies();
+
+    try std.testing.expectEqual(@as(usize, 2), pool.free_count);
 }
 
 test "zix http3 quic: Connection, replenishMaxData keeps the grant ahead" {

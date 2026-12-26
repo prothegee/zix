@@ -422,6 +422,7 @@ fn runMultishot(
                         handler,
                         state.table,
                         &state.pool,
+                        &state.replies,
                         datagram,
                         tx.active(),
                         ctx.fd,
@@ -513,7 +514,7 @@ fn runOneShot(
             // res <= 0 is an empty datagram or an error, re-armed either way.
             if (cqe.res > 0) {
                 const len = @min(@as(usize, @intCast(cqe.res)), slots.slot_size);
-                serve.serveDatagram(handler, state.table, &state.pool, .{
+                serve.serveDatagram(handler, state.table, &state.pool, &state.replies, .{
                     .data = slots.data[slot * slots.slot_size ..][0..len],
                     .from = slots.names[slot],
                 }, tx.active(), ctx.fd, config);

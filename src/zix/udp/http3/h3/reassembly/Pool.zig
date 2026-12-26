@@ -218,6 +218,20 @@ pub fn feed(
     };
 }
 
+/// How many streams of a connection are still being assembled.
+///
+/// Param:
+/// cid - *const ConnId (the connection)
+///
+/// Return:
+/// - u64
+pub fn heldBy(self: *const Self, cid: *const ConnId) u64 {
+    var held: u64 = 0;
+    for (self.slots) |*slot| held += @intFromBool(slot.active and slot.cid.eql(cid));
+
+    return held;
+}
+
 /// Give a served stream's slot back.
 ///
 /// Param:
@@ -415,5 +429,19 @@ test "zix http3 h3 reassembly: Pool, a failed allocation frees what was opened" 
         Error.ZixHttp3_Pool_OutOfMemory,
         init(failing.allocator(), 4, reassembly.DEFAULT_STREAM_BYTES),
     );
+}
+
+test "zix http3 h3 reassembly: Pool, heldBy counts the streams of one connection" {
+    var pool = try init(std.testing.allocator, 4, 1024);
+    defer pool.deinit(std.testing.allocator);
+    const first = ConnId.fromSlice("client01");
+    const second = ConnId.fromSlice("client02");
+
+    _ = pool.feed(1, &first, 0, 0, "a", false);
+    _ = pool.feed(1, &first, 4, 0, "b", false);
+    _ = pool.feed(1, &second, 0, 0, "c", false);
+
+    try std.testing.expectEqual(@as(u64, 2), pool.heldBy(&first));
+    try std.testing.expectEqual(@as(u64, 1), pool.heldBy(&second));
 }
 

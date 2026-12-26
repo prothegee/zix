@@ -163,6 +163,7 @@ fn drain(
                 handler,
                 state.table,
                 &state.pool,
+                &state.replies,
                 rx.get(index),
                 tx,
                 ctx.fd,

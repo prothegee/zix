@@ -45,19 +45,21 @@ const varint = @import("../quic/varint.zig");
 // --------------------------------------------------------- //
 // Private:
 
-/// Pump every active send stream of `conn` after a PTO rewound it, with no
-/// ACK, MAX_STREAMS, or MAX_DATA to piggyback.
+/// Send the lost coalesced packets of `conn` again, then pump every active send
+/// stream after a PTO rewound it, with no ACK, MAX_STREAMS, or MAX_DATA to piggyback.
 fn resumeStreams(
     conn: *Connection,
     tx: *SendBatch,
     fd: std.posix.socket_t,
     config: Config,
 ) void {
+    pump.resendReplies(conn, tx, fd, conn.peer_addr);
+
     var ack_pending: ?u64 = null;
     var max_streams_pending: ?u64 = null;
     var max_data_pending: ?u64 = null;
 
-    for (&conn.send_streams) |*stream| {
+    for (conn.sendStreams()) |*stream| {
         if (!stream.active) continue;
 
         _ = pump.pumpStream(
@@ -195,7 +197,7 @@ pub fn applyStreamCredit(conn: *Connection, payload: []const u8) void {
 }
 
 /// Run the time-driven maintenance of every connection: resend after a PTO,
-/// remove an idle or closed connection and hand back its static pins.
+/// remove an idle or closed connection and hand back its static pins and copies.
 ///
 /// Param:
 /// table - *serve.ConnTable (the worker's connections)
@@ -222,6 +224,7 @@ pub fn sweepMaintenance(
         if (result.resend) resumeStreams(conn, tx, fd, config);
         if (result.idle) {
             conn.releaseAllStaticPins();
+            conn.releaseAllReplies();
             _ = table.remove(&conn.dcid);
         }
     }
@@ -250,7 +253,7 @@ else
 
 test "zix http3 serve: maintenance, applyStreamCredit raises both limits" {
     var conn = Connection.init(&TEST_DCID, 1200, 10);
-    conn.send_streams[0] = .{
+    conn.reserveSendStream(0).?.* = .{
         .active = true,
         .stream_id = 0,
         .stream_limit = 1000,
@@ -265,7 +268,7 @@ test "zix http3 serve: maintenance, applyStreamCredit raises both limits" {
 
 test "zix http3 serve: maintenance, a smaller MAX_STREAM_DATA never lowers the limit" {
     var conn = Connection.init(&TEST_DCID, 1200, 10);
-    conn.send_streams[0] = .{
+    conn.reserveSendStream(0).?.* = .{
         .active = true,
         .stream_id = 0,
         .stream_limit = 9000,

@@ -33,19 +33,22 @@
 
 const std = @import("std");
 const tlz = @import("tlz");
-const protection = @import("protection.zig");
 const varint = @import("varint.zig");
 const crypto = @import("crypto.zig");
-const AesKeys = @import("AesKeys.zig");
 
 // --------------------------------------------------------- //
 // Private:
 
 const certificate = tlz.certificate;
 
-/// Room `buildCertificate` adds around the DER: type, three u24 lengths, the empty
-/// request context, and the empty entry extensions.
-const CERTIFICATE_OVERHEAD: usize = 1 + 3 + 1 + 3 + 3 + 2;
+/// Room for EncryptedExtensions with two 20-byte connection IDs.
+const ENCRYPTED_EXTENSIONS_MAX: usize = 512;
+
+/// Room for a CertificateVerify signed by an RSA-4096 key.
+const CERTIFICATE_VERIFY_MAX: usize = 600;
+
+/// Room for a Finished message.
+const FINISHED_MAX: usize = 64;
 
 /// Append one integer transport parameter (RFC 9000 18.1).
 fn putIntParam(buf: []u8, pos: *usize, id: u64, value: u64) void {
@@ -86,18 +89,6 @@ fn encodeTransportParams(
     return pos;
 }
 
-/// Append one handshake message to the flight and the transcript.
-fn appendMessage(
-    flight: []u8,
-    len: *usize,
-    transcript: *tlz.key_schedule.Transcript,
-    message: []const u8,
-) void {
-    @memcpy(flight[len.*..][0..message.len], message);
-    len.* += message.len;
-    transcript.update(message);
-}
-
 // --------------------------------------------------------- //
 // Public:
 
@@ -108,6 +99,9 @@ pub const INITIAL_MAX_DATA: u64 = 1048576;
 /// The per stream byte budget sent as initial_max_stream_data_* (RFC 9000 18.2),
 /// also the window a held request stream is extended by.
 pub const INITIAL_MAX_STREAM_DATA: u64 = 262144;
+
+/// The largest flight of a chain tlz accepts.
+pub const MAX_FLIGHT_BYTES: usize = 10 * 1024;
 
 /// Build EncryptedExtensions (RFC 8446 4.3.1) with ALPN "h3" and the
 /// quic_transport_parameters extension (RFC 9001 8.2).
@@ -172,22 +166,19 @@ pub fn buildEncryptedExtensions(
     return buf[0..pos];
 }
 
-/// Build the server Handshake flight and seal it into one Handshake packet
-/// (RFC 9001 4): EncryptedExtensions, Certificate, CertificateVerify, Finished.
+/// Build the server Handshake flight: EncryptedExtensions, Certificate,
+/// CertificateVerify, Finished, back to back as the CRYPTO stream carries them.
 ///
 /// Note:
 /// - Each message is fed to `transcript`, it ends through the server Finished.
-/// - The whole flight rides one packet, a certificate DER past 2035 bytes is null.
 /// - The RSA PSS salt is all zero, as in the old tree. ECDSA and Ed25519 ignore it.
 ///
 /// Param:
-/// out - []u8 (receives the sealed packet)
-/// server_keys - AesKeys (the server Handshake keys)
+/// out - []u8 (receives the messages, MAX_FLIGHT_BYTES hold every accepted chain)
 /// server_traffic - crypto.Secret (the server handshake traffic secret)
-/// dcid - []const u8 (the client's SCID, our reply DCID)
-/// scid - []const u8 (our SCID)
 /// transcript - *tlz.key_schedule.Transcript (through ClientHello and ServerHello)
 /// cert_der - []const u8 (the server certificate DER)
+/// intermediates_der - []const u8 (the chain after it, back to back DER)
 /// signing_key - tlz.SigningKey (the certificate key)
 /// original_dcid - []const u8 (the first client Initial DCID)
 /// source_cid - []const u8 (our SCID, for the transport parameter)
@@ -195,82 +186,57 @@ pub fn buildEncryptedExtensions(
 /// max_streams - u64 (the stream limits)
 ///
 /// Return:
-/// - ?[]const u8 (the sealed packet, null on a size or signing failure)
+/// - ?[]const u8 (the messages, null on a size or signing failure)
 pub fn buildHandshakeFlight(
     out: []u8,
-    server_keys: AesKeys,
     server_traffic: crypto.Secret,
-    dcid: []const u8,
-    scid: []const u8,
     transcript: *tlz.key_schedule.Transcript,
     cert_der: []const u8,
+    intermediates_der: []const u8,
     signing_key: tlz.SigningKey,
     original_dcid: []const u8,
     source_cid: []const u8,
     max_idle_ms: u64,
     max_streams: u64,
 ) ?[]const u8 {
-    var cert_buf: [2048]u8 = undefined;
-    if (cert_der.len > cert_buf.len - CERTIFICATE_OVERHEAD) return null;
+    const cert_len = certificate.certificateMessageLen(cert_der, intermediates_der);
+    const others = ENCRYPTED_EXTENSIONS_MAX + CERTIFICATE_VERIFY_MAX + FINISHED_MAX;
+    if (cert_len + others > out.len) return null;
 
-    var flight: [4096]u8 = undefined;
     var len: usize = 0;
-
-    var ee_buf: [512]u8 = undefined;
     const ee =
-        buildEncryptedExtensions(&ee_buf, original_dcid, source_cid, max_idle_ms, max_streams);
-    appendMessage(&flight, &len, transcript, ee);
+        buildEncryptedExtensions(out, original_dcid, source_cid, max_idle_ms, max_streams);
+    transcript.update(ee);
+    len += ee.len;
 
-    appendMessage(&flight, &len, transcript, certificate.buildCertificate(&cert_buf, cert_der));
+    const cert = certificate.buildCertificateChain(out[len..], cert_der, intermediates_der);
+    transcript.update(cert);
+    len += cert.len;
 
-    var cv_buf: [600]u8 = undefined;
     const pss_salt: [tlz.key_schedule.HASH_LENGTH]u8 = @splat(0);
     const hash = transcript.current();
-    const signed = certificate.buildCertificateVerify(&cv_buf, signing_key, hash, pss_salt);
+    const signed = certificate.buildCertificateVerify(out[len..], signing_key, hash, pss_salt);
     const cert_verify = signed catch |err| switch (err) {
         error.Tlz_Certificate_SignFailed,
         error.Tlz_Certificate_InvalidKey,
         error.Tlz_Certificate_MessageTooLong,
         => return null,
     };
-    appendMessage(&flight, &len, transcript, cert_verify);
+    transcript.update(cert_verify);
+    len += cert_verify.len;
 
-    var fin_buf: [128]u8 = undefined;
     const finished_key = certificate.finishedKey(server_traffic);
-    const finished = certificate.buildFinished(&fin_buf, finished_key, transcript.current());
-    appendMessage(&flight, &len, transcript, finished);
+    const hash_through_verify = transcript.current();
+    const finished = certificate.buildFinished(out[len..], finished_key, hash_through_verify);
+    transcript.update(finished);
+    len += finished.len;
 
-    var frame_buf: [4200]u8 = undefined;
-    var pos: usize = 0;
-    frame_buf[pos] = 0x06;
-    pos += 1;
-    pos += varint.write(frame_buf[pos..], 0);
-    pos += varint.write(frame_buf[pos..], len);
-    @memcpy(frame_buf[pos..][0..len], flight[0..len]);
-    pos += len;
-
-    const frames = frame_buf[0..pos];
-    const sealed = protection.sealHandshake(out, server_keys, dcid, scid, 0, frames);
-
-    return sealed catch |err| switch (err) {
-        error.ZixHttp3_Protection_Truncated,
-        error.ZixHttp3_Protection_WrongHeaderForm,
-        error.ZixHttp3_Protection_FixedBitZero,
-        error.ZixHttp3_Protection_ConnectionIdTooLong,
-        error.ZixHttp3_Protection_NotInitial,
-        error.ZixHttp3_Protection_NotHandshake,
-        error.ZixHttp3_Protection_NotShort,
-        error.ZixHttp3_Protection_HeaderTooLong,
-        error.ZixHttp3_Protection_Decrypt,
-        => null,
-    };
+    return out[0..len];
 }
 
 // --------------------------------------------------------- //
 // --------------------------------------------------------- //
 // Test:
-
-const frame = @import("frame.zig");
 
 fn testHex(comptime text: []const u8) [text.len / 2]u8 {
     const bytes = comptime blk: {
@@ -303,12 +269,10 @@ fn testFlight(
 ) !?[]const u8 {
     return buildHandshakeFlight(
         out,
-        AesKeys.fromSecret(@splat(0x01)),
         @splat(0x02),
-        "client01",
-        "server01",
         transcript,
         cert_der,
+        "",
         try testSigningKey(),
         "origdcid",
         "server01",
@@ -362,50 +326,40 @@ test "zix http3 quic: flight, EncryptedExtensions carries ALPN h3 and the parame
     try std.testing.expect(std.mem.indexOf(u8, ee, &[_]u8{ 0x00, 0x39 }) != null);
 }
 
-test "zix http3 quic: flight, the packet opens to the four messages in order" {
+test "zix http3 quic: flight, holds the four messages in order" {
     var out: [1500]u8 = undefined;
     var transcript = tlz.key_schedule.Transcript.init();
-    const sealed = (try testFlight(&out, &transcript, "fake-der")).?;
-
-    var plain: [1500]u8 = undefined;
-    const keys = AesKeys.fromSecret(@splat(0x01));
-    const opened = try protection.openHandshake(sealed, keys, &plain);
-    const parsed = try frame.parseFrame(opened.payload);
+    const flight = (try testFlight(&out, &transcript, "fake-der")).?;
 
     var types: [8]u8 = undefined;
-    const count = testMessageTypes(parsed.frame.crypto.data, &types);
+    const count = testMessageTypes(flight, &types);
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0x08, 0x0b, 0x0f, 0x14 }, types[0..count]);
 }
 
 test "zix http3 quic: flight, the transcript ends through the server Finished" {
     var out: [1500]u8 = undefined;
     var transcript = tlz.key_schedule.Transcript.init();
-    const sealed = (try testFlight(&out, &transcript, "fake-der")).?;
-
-    var plain: [1500]u8 = undefined;
-    const keys = AesKeys.fromSecret(@splat(0x01));
-    const opened = try protection.openHandshake(sealed, keys, &plain);
-    const parsed = try frame.parseFrame(opened.payload);
+    const flight = (try testFlight(&out, &transcript, "fake-der")).?;
 
     var replay = tlz.key_schedule.Transcript.init();
-    replay.update(parsed.frame.crypto.data);
+    replay.update(flight);
     try std.testing.expectEqualSlices(u8, &replay.current(), &transcript.current());
 }
 
 test "zix http3 quic: flight, a certificate past the buffer is null" {
     var out: [1500]u8 = undefined;
     var transcript = tlz.key_schedule.Transcript.init();
-    const big: [2048]u8 = @splat(0x30);
+    const big: [1024]u8 = @splat(0x30);
 
     try std.testing.expect((try testFlight(&out, &transcript, &big)) == null);
 }
 
-test "zix http3 quic: flight, a certificate at the buffer limit is built" {
-    var out: [4500]u8 = undefined;
+test "zix http3 quic: flight, the longest chain tlz accepts is built" {
+    var out: [MAX_FLIGHT_BYTES]u8 = undefined;
     var transcript = tlz.key_schedule.Transcript.init();
-    const limit: [2048 - CERTIFICATE_OVERHEAD]u8 = @splat(0x30);
+    const chain: [8192]u8 = @splat(0x30);
 
-    try std.testing.expect((try testFlight(&out, &transcript, &limit)) != null);
+    try std.testing.expect((try testFlight(&out, &transcript, &chain)) != null);
 }
 
 test "zix http3 quic: flight, a small output buffer is null" {

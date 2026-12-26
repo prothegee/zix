@@ -41,6 +41,7 @@ const SendBatch = @import("../../datagram/SendBatch.zig");
 const log = @import("../log.zig");
 const protection = @import("../quic/protection.zig");
 const recovery = @import("../quic/recovery.zig");
+const request = @import("../h3/request.zig");
 const response = @import("../h3/response.zig");
 const varint = @import("../quic/varint.zig");
 
@@ -65,6 +66,62 @@ fn windowCap(config: Config) u64 {
     const packets: u64 = @min(config.max_inflight_packets, Connection.MAX_SENT_RANGES);
 
     return packets *| config.max_datagram_size;
+}
+
+/// Whether the client must acknowledge the payload (RFC 9000 13.2): it carries
+/// a frame besides the leading ACK. An ACK alone is never tracked, nothing would
+/// ever retire it.
+fn ackEliciting(payload: []const u8) bool {
+    if (payload.len == 0) return false;
+    if (payload[0] != 0x02 and payload[0] != 0x03) return true;
+
+    const ack_len = request.skipFrame(payload) orelse return false;
+
+    return ack_len < payload.len;
+}
+
+/// Seal a 1-RTT payload into a short packet straight in the send batch slot,
+/// flushing first when the batch has no room.
+///
+/// Return:
+/// - ?u32 (the packet number, null when nothing was queued)
+fn seal(
+    conn: *Connection,
+    tx: *SendBatch,
+    fd: std.posix.socket_t,
+    peer: std.posix.sockaddr.in6,
+    payload: []const u8,
+) ?u32 {
+    if (conn.app_pn == std.math.maxInt(u32)) return null;
+
+    const needed = payload.len + protection.SHORT_SEAL_OVERHEAD_MAX;
+    const slot = tx.reserve(needed) orelse blk: {
+        tx.flush(fd) catch |err| switch (err) {
+            // Best effort: the batch stays queued for the loop's next flush.
+            error.ZixUdp_SendBatch_SendFailed,
+            error.ZixUdp_SendBatch_OutOfMemory,
+            => return null,
+        };
+        break :blk tx.reserve(needed) orelse return null;
+    };
+
+    const sealed = protection.sealShort(
+        slot,
+        conn.app_keys.server,
+        conn.peer_scid.slice(),
+        conn.app_pn,
+        payload,
+    );
+    const reply = sealed catch |err| switch (err) {
+        // A payload past the slot is dropped, nothing partial goes out.
+        else => return null,
+    };
+    const packet_number = conn.app_pn;
+    conn.app_pn += 1;
+
+    tx.commit(peer, reply.len);
+
+    return packet_number;
 }
 
 // --------------------------------------------------------- //
@@ -178,36 +235,73 @@ pub fn sealAndQueue(
     payload: []const u8,
     retransmit: ?SentRangeInfo,
 ) void {
-    if (conn.app_pn == std.math.maxInt(u32)) return;
-
-    const needed = payload.len + protection.SHORT_SEAL_OVERHEAD_MAX;
-    const slot = tx.reserve(needed) orelse blk: {
-        tx.flush(fd) catch |err| switch (err) {
-            // Best effort: the batch stays queued for the loop's next flush.
-            error.ZixUdp_SendBatch_SendFailed,
-            error.ZixUdp_SendBatch_OutOfMemory,
-            => return,
-        };
-        break :blk tx.reserve(needed) orelse return;
-    };
-
-    const sealed = protection.sealShort(
-        slot,
-        conn.app_keys.server,
-        conn.peer_scid.slice(),
-        conn.app_pn,
-        payload,
-    );
-    const reply = sealed catch |err| switch (err) {
-        // A payload past the slot is dropped, nothing partial goes out.
-        else => return,
-    };
-    const packet_number = conn.app_pn;
-    conn.app_pn += 1;
+    const packet_number = seal(conn, tx, fd, peer, payload) orelse return;
 
     if (retransmit) |info| conn.recordSentRange(packet_number, recovery.nowUs(), info);
+}
 
-    tx.commit(peer, reply.len);
+/// Seal a coalesced packet (small responses, credit, SETTINGS) and hold a copy
+/// until the client acknowledges it.
+///
+/// Note:
+/// - A packet carrying only an ACK is not tracked.
+/// - Best effort without a free ring slot or a free copy: the packet still goes
+///   out, but a loss of it is not repaired.
+///
+/// Param:
+/// conn - *Connection (keys, packet number, held copies)
+/// tx - *SendBatch (the worker's send batch)
+/// fd - std.posix.socket_t (flushed on when the batch is full)
+/// peer - std.posix.sockaddr.in6 (the destination)
+/// payload - []const u8 (the frames)
+///
+/// Return:
+/// - void
+pub fn sealReply(
+    conn: *Connection,
+    tx: *SendBatch,
+    fd: std.posix.socket_t,
+    peer: std.posix.sockaddr.in6,
+    payload: []const u8,
+) void {
+    const packet_number = seal(conn, tx, fd, peer, payload) orelse return;
+
+    const pool = conn.replies orelse return;
+    if (!ackEliciting(payload) or !conn.hasRangeRoom()) return;
+
+    const slot = pool.hold(payload) orelse return;
+    const entry = &conn.sent_ranges[conn.sent_ranges_cursor % Connection.MAX_SENT_RANGES];
+    conn.recordReply(entry, packet_number, recovery.nowUs(), slot, @intCast(payload.len));
+    conn.sent_ranges_cursor +%= 1;
+}
+
+/// Send every coalesced packet declared lost again, each under a new packet
+/// number (RFC 9000 13.3).
+///
+/// Param:
+/// conn - *Connection (the connection)
+/// tx - *SendBatch (the worker's send batch)
+/// fd - std.posix.socket_t (flushed on when the batch is full)
+/// peer - std.posix.sockaddr.in6 (the destination)
+///
+/// Return:
+/// - void
+pub fn resendReplies(
+    conn: *Connection,
+    tx: *SendBatch,
+    fd: std.posix.socket_t,
+    peer: std.posix.sockaddr.in6,
+) void {
+    const pool = conn.replies orelse return;
+
+    for (&conn.sent_ranges) |*entry| {
+        if (!entry.lost) continue;
+
+        const slot = entry.reply_slot orelse continue;
+        const payload = pool.get(slot);
+        const packet_number = seal(conn, tx, fd, peer, payload) orelse return;
+        conn.recordReply(entry, packet_number, recovery.nowUs(), slot, @intCast(payload.len));
+    }
 }
 
 /// Send as much of a large response stream as flow control and the congestion
@@ -219,6 +313,8 @@ pub fn sealAndQueue(
 ///   ACK, MAX_STREAMS, and MAX_DATA.
 /// - Flow control is charged against high_water, so a retransmission is not
 ///   charged twice (RFC 9000 4.1).
+/// - A full sent-range ring stops the pump until an ACK frees a slot, an
+///   untracked range could not be resent.
 /// - A fully sent stream stays active until onAckFrame retires it.
 ///
 /// Param:
@@ -282,7 +378,7 @@ pub fn pumpStream(
 
     var payload: [MAX_SEND_DATAGRAM_SIZE]u8 = undefined;
     var sent_any = false;
-    while (stream.sent < limit) {
+    while (stream.sent < limit and conn.hasRangeRoom()) {
         const chunk = @min(chunk_budget, limit - stream.sent);
         const is_last = stream.sent + chunk == stream.content_len;
         var pos: usize = 0;
@@ -379,7 +475,7 @@ pub fn packStreamFrame(
 ) void {
     if (response.writeStreamFrame(pbuf, plen, stream_id, true, content)) return;
 
-    sealAndQueue(conn, tx, fd, peer, pbuf[0..plen.*], null);
+    sealReply(conn, tx, fd, peer, pbuf[0..plen.*]);
     plen.* = 0;
     _ = response.writeStreamFrame(pbuf, plen, stream_id, true, content);
 }
@@ -390,6 +486,7 @@ pub fn packStreamFrame(
 
 const keyschedule = @import("../quic/keyschedule.zig");
 const ConnId = @import("../quic/ConnId.zig");
+const ReplyPool = @import("../quic/ReplyPool.zig");
 
 const TEST_DCID = [_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
 
@@ -499,6 +596,92 @@ test "zix http3 serve: pump, sealAndQueue at the last packet number sends nothin
 
     try std.testing.expectEqual(@as(usize, 0), tx.count);
     try std.testing.expectEqual(std.math.maxInt(u32), conn.app_pn);
+}
+
+test "zix http3 serve: pump, a full ring stops the pump before a range is lost" {
+    var conn = testConn();
+    conn.cc.congestion_window = 1 << 30;
+    var tx = try testBatch();
+    defer tx.deinit();
+
+    const body: [200 * 1024]u8 = @splat('b');
+    const stream = conn.reserveSendStream(0).?;
+    stream.* = .{
+        .active = true,
+        .stream_id = 0,
+        .body = &body,
+        .content_len = streamContentLen(200, .identity, &body),
+        .stream_limit = 1 << 20,
+    };
+    for (conn.sent_ranges[2..]) |*entry| entry.in_flight = true;
+    var ack: ?u64 = null;
+    var streams: ?u64 = null;
+    var data: ?u64 = null;
+
+    _ = pumpStream(
+        &conn,
+        stream,
+        &tx,
+        TEST_FD,
+        TEST_PEER,
+        &ack,
+        &streams,
+        &data,
+        testConfig(),
+    );
+
+    try std.testing.expectEqual(@as(usize, 2), tx.count);
+    try std.testing.expectEqual(stream.sent, stream.unacked);
+}
+
+test "zix http3 serve: pump, a lost reply goes out again under a new number" {
+    var pool = try ReplyPool.init(std.testing.allocator, 4, COALESCE_PAYLOAD_MAX);
+    defer pool.deinit(std.testing.allocator);
+    var conn = testConn();
+    conn.replies = &pool;
+    var tx = try testBatch();
+    defer tx.deinit();
+
+    sealReply(&conn, &tx, TEST_FD, TEST_PEER, "\x1e\x00\x00\x00");
+    try std.testing.expect(conn.sent_ranges[0].in_flight);
+
+    conn.sent_ranges[0].in_flight = false;
+    conn.sent_ranges[0].lost = true;
+    resendReplies(&conn, &tx, TEST_FD, TEST_PEER);
+
+    try std.testing.expectEqual(@as(usize, 2), tx.count);
+    try std.testing.expectEqual(@as(u64, 1), conn.sent_ranges[0].packet_number);
+    try std.testing.expect(conn.sent_ranges[0].in_flight);
+    try std.testing.expect(!conn.sent_ranges[0].lost);
+    try std.testing.expectEqual(@as(usize, 3), pool.free_count);
+}
+
+test "zix http3 serve: pump, an ACK only packet is not tracked" {
+    var pool = try ReplyPool.init(std.testing.allocator, 4, COALESCE_PAYLOAD_MAX);
+    defer pool.deinit(std.testing.allocator);
+    var conn = testConn();
+    conn.replies = &pool;
+    var tx = try testBatch();
+    defer tx.deinit();
+
+    sealReply(&conn, &tx, TEST_FD, TEST_PEER, &.{ 0x02, 0x05, 0x00, 0x00, 0x00 });
+
+    try std.testing.expectEqual(@as(usize, 1), tx.count);
+    try std.testing.expectEqual(@as(usize, 4), pool.free_count);
+}
+
+test "zix http3 serve: pump, a reply without a free copy still goes out" {
+    var pool = try ReplyPool.init(std.testing.allocator, 0, COALESCE_PAYLOAD_MAX);
+    defer pool.deinit(std.testing.allocator);
+    var conn = testConn();
+    conn.replies = &pool;
+    var tx = try testBatch();
+    defer tx.deinit();
+
+    sealReply(&conn, &tx, TEST_FD, TEST_PEER, "\x1e\x00\x00\x00");
+
+    try std.testing.expectEqual(@as(usize, 1), tx.count);
+    try std.testing.expectEqual(@as(u64, 0), conn.bytes_in_flight);
 }
 
 test "zix http3 serve: pump, pumpStream sends a body across packets" {

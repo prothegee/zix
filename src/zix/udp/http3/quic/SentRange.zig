@@ -47,8 +47,23 @@ offset: usize = 0,
 length: u32 = 0,
 /// True while sent and not yet acknowledged or declared lost.
 in_flight: bool = false,
+/// The held copy of a coalesced packet, null for a stream range.
+reply_slot: ?u16 = null,
+/// True for a coalesced packet declared lost and not sent again yet.
+lost: bool = false,
 
 const Self = @This();
+
+// --------------------------------------------------------- //
+// Public:
+
+/// Whether the entry still tracks something, so it must not be overwritten.
+///
+/// Return:
+/// - bool
+pub fn busy(self: *const Self) bool {
+    return self.in_flight or self.lost;
+}
 
 // --------------------------------------------------------- //
 // --------------------------------------------------------- //
@@ -59,5 +74,14 @@ test "zix http3 quic: SentRange, defaults to an empty entry" {
 
     try std.testing.expect(!entry.in_flight);
     try std.testing.expectEqual(@as(u32, 0), entry.length);
+    try std.testing.expect(!entry.busy());
+}
+
+test "zix http3 quic: SentRange, a lost entry stays busy" {
+    const entry: Self = .{
+        .lost = true,
+    };
+
+    try std.testing.expect(entry.busy());
 }
 

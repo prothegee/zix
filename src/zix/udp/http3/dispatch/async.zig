@@ -245,6 +245,7 @@ fn runBatched(handler: HandlerFn, config: Config) Error!void {
                 handler,
                 state.table,
                 &state.pool,
+                &state.replies,
                 rx.get(index),
                 &tx,
                 fd,
@@ -337,7 +338,7 @@ fn runPortable(handler: HandlerFn, config: Config) Error!void {
             },
         };
 
-        serve.serveDatagram(handler, state.table, &state.pool, .{
+        serve.serveDatagram(handler, state.table, &state.pool, &state.replies, .{
             .data = message.data,
             .from = address.ipToSockaddr6(message.from),
         }, &tx, NO_SOCKET, config);

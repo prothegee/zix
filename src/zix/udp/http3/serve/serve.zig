@@ -38,6 +38,7 @@ const ConnId = @import("../quic/ConnId.zig");
 const Connection = @import("../quic/Connection.zig");
 const Datagram = @import("../../datagram/Datagram.zig");
 const Event = @import("event.zig").Event;
+const ReplyPool = @import("../quic/ReplyPool.zig");
 const SendBatch = @import("../../datagram/SendBatch.zig");
 const demux = @import("../quic/demux.zig");
 const frame = @import("../quic/frame.zig");
@@ -183,6 +184,36 @@ pub fn openReassemblyPool(config: Config) Error!reassembly.Pool {
     };
 }
 
+/// Open the worker's pool of held packet copies.
+///
+/// Param:
+/// config - Config (allocator)
+///
+/// Return:
+/// - ReplyPool
+/// - Error.ZixHttp3_Serve_OutOfMemory
+pub fn openReplyPool(config: Config) Error!ReplyPool {
+    return ReplyPool.init(
+        config.allocator,
+        ReplyPool.DEFAULT_SLOTS,
+        pump.COALESCE_PAYLOAD_MAX,
+    ) catch |err| switch (err) {
+        error.ZixHttp3_ReplyPool_OutOfMemory => Error.ZixHttp3_Serve_OutOfMemory,
+    };
+}
+
+/// The concurrent request streams one client may hold: config.max_streams,
+/// capped at the send slots of a connection.
+///
+/// Param:
+/// config - Config (max_streams)
+///
+/// Return:
+/// - u32
+pub fn streamWindow(config: Config) u32 {
+    return @min(config.max_streams, Connection.MAX_SEND_STREAMS);
+}
+
 /// Demux one datagram to its connection and open it with the keys of its level.
 ///
 /// Note:
@@ -229,7 +260,12 @@ pub fn processDatagram(
         if (hdr.packet_type == 2 and conn.handshake_ready) {
             var hbuf: [OPEN_BUF_BYTES]u8 = undefined;
             const opened = protection.openHandshake(data, conn.hs_keys.client, &hbuf);
-            if (opened) |_| return .handshake_opened else |err| switch (err) {
+            if (opened) |_| {
+                // Only the real peer holds these keys: its address is valid (RFC 9000 8.1).
+                conn.anti_amplification.validated = true;
+
+                return .handshake_opened;
+            } else |err| switch (err) {
                 // A Handshake packet that fails to open is only demuxed.
                 else => {},
             }
@@ -273,6 +309,7 @@ pub fn processDatagram(
 /// handler - HandlerFn (the application handler)
 /// table - *ConnTable (the worker's connections)
 /// pool - *reassembly.Pool (the worker's pool)
+/// replies - *ReplyPool (the worker's held packet copies)
 /// dg - Datagram (the datagram and its sender)
 /// tx - *SendBatch (the worker's send batch)
 /// fd - std.posix.socket_t (the bound UDP socket)
@@ -284,6 +321,7 @@ pub fn serveDatagram(
     handler: HandlerFn,
     table: *ConnTable,
     pool: *reassembly.Pool,
+    replies: *ReplyPool,
     dg: Datagram,
     tx: *SendBatch,
     fd: std.posix.socket_t,
@@ -304,7 +342,7 @@ pub fn serveDatagram(
                 "decrypted client Initial, parsed ClientHello ({d} bytes)",
                 .{len},
             );
-            handshake.sendServerHello(table, dg.data, tx, fd, dg.from, config);
+            handshake.sendServerHello(table, replies, dg.data, tx, fd, dg.from, config);
         },
         .initial_opened => |pn| log.logSystem(
             config,
@@ -332,9 +370,24 @@ pub fn serveDatagram(
         ),
         .request_opened => {
             log.logSystem(config, .INFO, "decrypted client 1-RTT request", .{});
-            respond.sendResponse(handler, table, pool, dg.data, tx, fd, dg.from, config);
+            respond.sendResponse(
+                handler,
+                table,
+                pool,
+                replies,
+                dg.data,
+                tx,
+                fd,
+                dg.from,
+                config,
+            );
         },
         .ignored, .demuxed => {},
+    }
+
+    // Any long header datagram may raise the send budget a held flight waits for.
+    if (dg.data.len > 0 and dg.data[0] & 0x80 != 0) {
+        handshake.resumeFlight(table, dg.data, tx, fd, dg.from);
     }
 }
 
@@ -532,6 +585,17 @@ test "zix http3 serve: serve, openReassemblyPool follows the config" {
     try std.testing.expectEqual(reassembly.DEFAULT_PENDING_STREAMS, pool.slots.len);
 }
 
+test "zix http3 serve: serve, streamWindow caps at the send slots" {
+    var config = testConfig();
+    try std.testing.expectEqual(@as(u32, 128), streamWindow(config));
+
+    config.max_streams = 1000;
+    try std.testing.expectEqual(@as(u32, Connection.MAX_SEND_STREAMS), streamWindow(config));
+
+    config.max_streams = 10;
+    try std.testing.expectEqual(@as(u32, 10), streamWindow(config));
+}
+
 test "zix http3 serve: serve, a handshake then a GET queues a response" {
     var ctx = try tlz.Context.init(std.testing.allocator, std.testing.io, .{
         .cert_path = CERT_PATH,
@@ -546,13 +610,15 @@ test "zix http3 serve: serve, a handshake then a GET queues a response" {
     defer std.testing.allocator.destroy(table);
     var pool = try openReassemblyPool(config);
     defer pool.deinit(std.testing.allocator);
+    var replies = try openReplyPool(config);
+    defer replies.deinit(std.testing.allocator);
     var tx = try SendBatch.init(std.testing.allocator, 16, 16 * 1500);
     defer tx.deinit();
 
     var hello_buf: [256]u8 = undefined;
     var initial_buf: [1400]u8 = undefined;
     const initial = try testInitial(&initial_buf, testClientHello(&hello_buf));
-    serveDatagram(testHello, table, &pool, .{
+    serveDatagram(testHello, table, &pool, &replies, .{
         .data = initial,
         .from = TEST_PEER,
     }, &tx, TEST_FD, config);
@@ -570,7 +636,7 @@ test "zix http3 serve: serve, a handshake then a GET queues a response" {
         0,
         &get,
     );
-    serveDatagram(testHello, table, &pool, .{
+    serveDatagram(testHello, table, &pool, &replies, .{
         .data = short,
         .from = TEST_PEER,
     }, &tx, TEST_FD, config);
@@ -578,5 +644,6 @@ test "zix http3 serve: serve, a handshake then a GET queues a response" {
     try std.testing.expectEqual(@as(usize, 1), tx.count);
     try std.testing.expect(conn.first_response_sent);
     try std.testing.expect(conn.ack.have_largest);
+    try std.testing.expectEqual(ReplyPool.DEFAULT_SLOTS - 1, replies.free_count);
 }
 

@@ -36,6 +36,7 @@ const ConnId = @import("../quic/ConnId.zig");
 const Connection = @import("../quic/Connection.zig");
 const DecodedRequest = @import("../h3/DecodedRequest.zig");
 const Ready = @import("ready.zig").Ready;
+const ReplyPool = @import("../quic/ReplyPool.zig");
 const Request = @import("../Request.zig");
 const Response = @import("../Response.zig");
 const SendBatch = @import("../../datagram/SendBatch.zig");
@@ -61,6 +62,13 @@ const HandlerFn = handler_mod.HandlerFn;
 
 /// Bytes of one coalesced response: HEADERS plus DATA of a small body.
 const CONTENT_BYTES: usize = 1024;
+
+/// The largest MAX_STREAMS frame: the type byte and an 8 byte varint.
+const MAX_STREAMS_FRAME_BYTES: usize = 9;
+
+/// The payload bytes header protection needs with the shortest packet number
+/// (RFC 9001 5.4.2).
+const MIN_SEAL_BYTES: usize = 4;
 
 /// Scratch for a Huffman coded accept-encoding value.
 const ACCEPT_ENCODING_SCRATCH: usize = 128;
@@ -306,6 +314,7 @@ pub fn buildRequest(conn: *Connection, ae_scratch: []u8, decoded: DecodedRequest
 /// handler - HandlerFn (the application handler)
 /// table - *serve.ConnTable (the worker's connections)
 /// pool - *reassembly.Pool (the worker's pool)
+/// replies - *ReplyPool (the worker's held packet copies)
 /// data - []const u8 (the short header datagram, for its DCID)
 /// tx - *SendBatch (the worker's send batch)
 /// fd - std.posix.socket_t (the bound UDP socket)
@@ -318,6 +327,7 @@ pub fn sendResponse(
     handler: HandlerFn,
     table: *serve.ConnTable,
     pool: *reassembly.Pool,
+    replies: *ReplyPool,
     data: []const u8,
     tx: *SendBatch,
     fd: std.posix.socket_t,
@@ -331,6 +341,7 @@ pub fn sendResponse(
     const conn = table.find(&dcid) orelse return;
     if (!conn.app_ready) return;
 
+    conn.replies = replies;
     conn.peer_addr = peer;
     conn.last_activity_us = recovery.nowUs();
 
@@ -340,9 +351,6 @@ pub fn sendResponse(
 
     var ack_pending: ?u64 = null;
     var max_streams_pending: ?u64 = null;
-    if (highestBidiId(pieces[0..count])) |highest| {
-        max_streams_pending = conn.replenishBidiStreams(highest, config.max_streams);
-    }
     var max_data_pending: ?u64 = null;
     const stream_bytes = request.streamBytes(payload);
     if (stream_bytes != 0) {
@@ -350,6 +358,7 @@ pub fn sendResponse(
     }
 
     maintenance.applyAcks(conn, payload);
+    pump.resendReplies(conn, tx, fd, peer);
 
     var pbuf: [pump.COALESCE_PAYLOAD_MAX]u8 = undefined;
     var plen: usize = 0;
@@ -365,10 +374,6 @@ pub fn sendResponse(
         plen += 1;
         _ = response.writeStreamFrame(&pbuf, &plen, 3, false, &.{ 0x00, 0x04, 0x00 });
         conn.first_response_sent = true;
-    }
-    if (max_streams_pending) |granted| {
-        plen += response.buildMaxStreams(pbuf[plen..], granted);
-        max_streams_pending = null;
     }
     if (max_data_pending) |granted| {
         plen += response.buildMaxData(pbuf[plen..], granted);
@@ -416,9 +421,23 @@ pub fn sendResponse(
 
     maintenance.applyStreamCredit(conn, payload);
 
-    if (plen > 0) pump.sealAndQueue(conn, tx, fd, peer, pbuf[0..plen], null);
+    // After the requests: a stream answered above by now either finished or holds a slot.
+    const highest = highestBidiId(pieces[0..count]);
+    const window = serve.streamWindow(config);
+    const assembling = if (conn.bidiCreditLow(highest, window)) pool.heldBy(&conn.dcid) else 0;
+    if (conn.replenishBidiStreams(highest, window, assembling)) |granted| {
+        if (pbuf.len - plen < MAX_STREAMS_FRAME_BYTES) {
+            pump.sealReply(conn, tx, fd, peer, pbuf[0..plen]);
+            // PADDING frames first: a payload under 4 bytes is too short to seal.
+            @memset(pbuf[0..MIN_SEAL_BYTES], 0);
+            plen = MIN_SEAL_BYTES;
+        }
+        plen += response.buildMaxStreams(pbuf[plen..], granted);
+    }
 
-    for (&conn.send_streams) |*stream| {
+    if (plen > 0) pump.sealReply(conn, tx, fd, peer, pbuf[0..plen]);
+
+    for (conn.sendStreams()) |*stream| {
         if (!stream.active) continue;
 
         _ = pump.pumpStream(
