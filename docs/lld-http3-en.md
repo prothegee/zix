@@ -105,6 +105,7 @@ src/zix/udp/http3
 |   |___recovery.zig
 |   |___recv_event.zig
 |   |___recv_state.zig
+|   |___ReplyPool.zig
 |   |___RetryKeyNonce.zig
 |   |___RttEstimator.zig
 |   |___send_event.zig
@@ -408,7 +409,7 @@ The server's Handshake-level TLS flight.
 
 - `encodeTransportParams(...)`: the QUIC transport parameters (RFC 9000 18.2): `original_destination_connection_id` (0x00) and `initial_source_connection_id` (0x0f) carry the client's first DCID and the server SCID byte-exact, plus `max_idle_timeout` (0x01), `initial_max_data` (0x04, `INITIAL_MAX_DATA` 1 MiB), the three `initial_max_stream_data_*` (0x05 / 0x06 / 0x07, `INITIAL_MAX_STREAM_DATA` 256 KiB), and `initial_max_streams_bidi` / `_uni` (0x08 / 0x09).
 - `buildEncryptedExtensions(...)`: EncryptedExtensions with the ALPN `h3` extension and the `quic_transport_parameters` extension (0x0039), hand-built here because QUIC needs both.
-- `buildHandshakeFlight(...)`: EncryptedExtensions + `tlz.certificate.buildCertificate` + `buildCertificateVerify` + `buildFinished`, each fed into the transcript, wrapped in one CRYPTO frame and sealed with the Handshake keys (`protection.sealHandshake`). A certificate DER past 2035 bytes returns null before any write.
+- `buildHandshakeFlight(...)`: EncryptedExtensions + `tlz.certificate.buildCertificateChain` + `buildCertificateVerify` + `buildFinished`, each fed into the transcript, written back to back into `out`. The caller splits and seals them. A flight past `out` returns null before any write, `MAX_FLIGHT_BYTES` (10 KiB) holds every chain `tlz` accepts.
 
 ---
 
@@ -461,7 +462,7 @@ A QUIC connection is keyed by its Destination Connection ID, not by a socket.
 
 ## quic/Connection.zig and its records
 
-`Connection` ties the layers together: the Initial keys, the CRYPTO reassembly stream, the RTT estimator and congestion controller, the anti-amplification budget and close state, and the HTTP/3 control stream. It is fixed-size (no per-packet heap), stored inside the CID table slot. Records: `SendStream`, `SentRange`, `SentRangeInfo`, `AckTracker`, `Maintenance`.
+`Connection` ties the layers together: the Initial keys, the CRYPTO reassembly stream, the RTT estimator and congestion controller, the anti-amplification budget and close state, and the HTTP/3 control stream. It is fixed-size (no per-packet heap), stored inside the CID table slot. Records: `SendStream`, `SentRange`, `SentRangeInfo`, `ReplyPool`, `AckTracker`, `Maintenance`.
 
 Handshake phase is tracked by flags set on the send path (in `serve/handshake.zig`) rather than a single enum: `server_hello_sent`, `handshake_ready` (Handshake keys derived), `app_ready` (1-RTT keys derived), then `close_state`.
 
@@ -469,13 +470,15 @@ Key fields and methods:
 
 - `dcid`, `our_scid`, `peer_scid`, `peer_addr` (overwritten per received datagram, so a 4-tuple change transparently retargets sends), `initial_client` / `initial_server`, `hs_keys`, `app_keys`, `handshake_transcript`.
 - `AckTracker { largest_pn, received_mask: u64 }`: a 64-bit sliding bitmask of received packet numbers (bit 0 = largest), so the server emits honest ACK ranges.
-- `SendStream` (up to `MAX_SEND_STREAMS` = 64 per connection): a response body streamed across packets (`stream_id`, `status`, `body`, `content_encoding`, `content_len`, `sent`, `high_water`, `stream_limit`, `unacked`, `static_slot`). The prefix is rebuilt per packet, so `content_encoding` is stored to keep the `content-encoding` header consistent across a resumed body. `static_slot` is the static cache pin backing `body` when the response came from `public_dir`.
+- `SendStream` (up to `MAX_SEND_STREAMS` = 128 per connection): a response body streamed across packets (`stream_id`, `status`, `body`, `content_encoding`, `content_len`, `sent`, `high_water`, `stream_limit`, `unacked`, `static_slot`). The prefix is rebuilt per packet, so `content_encoding` is stored to keep the `content-encoding` header consistent across a resumed body. `static_slot` is the static cache pin backing `body` when the response came from `public_dir`.
 - `releaseStaticPin(stream)` / `releaseAllStaticPins()`: hand a retired stream's cache pin back so the entry can expire. The first is idempotent by clearing the slot, since a stream can retire down more than one path. Both are called only where the stream is provably finished with: `onAckFrame` when a stream completes, the idle sweep when a connection goes away, and `WorkerState.close` when a worker stops.
-- `SentRange` ring (`MAX_SENT_RANGES` = 128 entries, each with a `SentRangeInfo`): the loss-detection log. `recordSentRange` overwrites the oldest slot, decrementing `bytes_in_flight` and the owning stream's `unacked` first if it was still in flight.
-- `replenishBidiStreams(highest_bidi_id, window)`: the rolling MAX_STREAMS credit. Tracks the client's highest request stream, and once it has used more than half the current window, raises the cumulative grant to `high_water + window` and returns the new value (else `null`).
+- `SentRange` ring (`MAX_SENT_RANGES` = 128 entries): the loss-detection log. An entry is a stream range (`SentRangeInfo`), or a coalesced packet with its copy in `ReplyPool` (`reply_slot`). `hasRangeRoom` moves the cursor to a free slot, and the pump stops when there is none: an overwritten range could never be resent. `recordSentRange` still drops an entry it has to overwrite from `bytes_in_flight` and the owning stream's `unacked`.
+- `ReplyPool` (`DEFAULT_SLOTS` = 1024 per worker, `COALESCE_PAYLOAD_MAX` bytes each): copies of the coalesced packets not acknowledged yet, and of Handshake packets waiting for send budget. A small body may sit in a handler scratch the next request overwrites, so the payload is copied. The slab is touched only when used. With no free slot the packet still goes out, a loss of it is then not repaired.
+- `sendStreams()`: the part of `send_streams` that may hold an active stream (`send_streams_end`), so a connection with small responses only walks none.
+- `replenishBidiStreams(highest_bidi_id, window, assembling)`: the rolling MAX_STREAMS credit. `window` is `serve.streamWindow(config)`: `max_streams` capped at `MAX_SEND_STREAMS`. A stream still being answered (an active `SendStream`) or assembled (`assembling`) holds its credit, so the grant is the finished streams plus `window`. It returns the new cumulative value once at least half a window can be granted (else `null`). `bidiCreditLow` is the cheap check in front of it.
 - `replenishMaxData(bytes_received, window)`: the rolling MAX_DATA credit, the byte twin of the stream-count credit above. Accumulates the STREAM-frame payload bytes each packet carried and, once consumption crosses half the current window, raises the cumulative grant to `consumed + window` and returns the new value (else `null`). Retransmitted bytes may be counted twice, which only grants credit early.
 - `onAckFrame(ack, now_us)`: samples RTT from the packet matching `ack.largest`, retires acked ranges, credits `cc.onAckedBytes`, resets the PTO backoff, and declares loss for still-outstanding earlier ranges (`recovery.packetLost`), rewinding those streams and calling `cc.onCongestionEvent()` once per ACK if any loss occurred.
-- `onMaintenance(now_us, max_idle_us)`: returns a `Maintenance`. On Probe Timeout it declares outstanding ranges lost and rewinds the streams for retransmission, but does NOT cut the congestion window (a PTO is not a congestion signal, RFC 9002 6.2). Loss never evicts a connection. It reports idle only on idle-timeout silence or a `draining` / `closed` close state.
+- `onMaintenance(now_us, max_idle_us)`: returns a `Maintenance`. On Probe Timeout it declares outstanding ranges lost and rewinds the streams for retransmission (a coalesced packet is marked `lost`), but does NOT cut the congestion window (a PTO is not a congestion signal, RFC 9002 6.2). Loss never evicts a connection. It reports idle only on idle-timeout silence or a `draining` / `closed` close state.
 - `sendDatagramSize(config_max, ceiling)`: the smallest of the config, the client's `max_udp_payload_size`, and the ceiling, at least 1200.
 
 ---
@@ -528,6 +531,7 @@ Holds a request whose client has not finished sending it. A client with a body c
 
 - `Pool.feed(now_us, cid, stream_id, offset, data, fin)` returns `ready` with the assembled stream, `waiting` with the slot holding it, or `refused`. Bytes go in at their stream offset with a bitset of which have arrived beside them and only the contiguous prefix is read, so a reordered or retransmitted frame is harmless and a gap holds the request back.
 - `Pool.init(allocator, streams, stream_bytes)` sizes it from the server config (`max_pending_request_streams`, `max_request_stream_bytes`, raised to `MIN_STREAM_BYTES` 1024). Each worker owns one for its life beside its connection table (`WorkerState`). `streams` of 0 opens a pool that holds nothing and costs nothing. An allocation failure is `ZixHttp3_Pool_OutOfMemory`.
+- `heldBy(cid)` counts the streams of one connection still being assembled, for the MAX_STREAMS credit.
 - A slot is reclaimed once nothing has fed it for `STALE_US` (2 seconds). `open` prefers a free slot, then a stale one, then (only for a frame carrying a request head) a slot holding nothing usable, so orphan body fragments cannot lock the pool out.
 - `PendingStream.replenishStreamData(window)` keeps the client's per-stream credit ahead of what it has sent (RFC 9000 4.2). Without it an upload larger than `flight.INITIAL_MAX_STREAM_DATA` (256 KiB) would stop halfway. `PendingStream.insert`, `complete`, and `clear` are public, `Pool.zig` calls them from its own file.
 - `serve/respond.takeReadyRequest` is the policy on top: a request that arrived whole in one packet is served straight from the decrypted payload with no copy and no slot, anything else is held, and a held request is served the moment its stream ends. A body past `max_request_stream_bytes` is served cut, with the dropped bytes folded into `body_received` and `body_complete` forced false. A request head with no slot is answered 503.
@@ -560,10 +564,12 @@ pub const MAX_CONNECTIONS = 256;
 pub const ConnTable = demux.Table(Connection, MAX_CONNECTIONS);
 
 pub fn processDatagram(table, data, cid_len, max_datagram_size, initial_window_packets) Event
-pub fn serveDatagram(handler, table, pool, dg, tx, fd, config) void
+pub fn serveDatagram(handler, table, pool, replies, dg, tx, fd, config) void
 pub fn sendSlotSize(config) usize        // largest datagram plus seal overhead, saturating
 pub fn sendBufBytes(config) usize        // send_batch slots
 pub fn openReassemblyPool(config) Error!reassembly.Pool   // ZixHttp3_Serve_OutOfMemory
+pub fn openReplyPool(config) Error!ReplyPool               // ZixHttp3_Serve_OutOfMemory
+pub fn streamWindow(config) u32          // max_streams, at most MAX_SEND_STREAMS
 ```
 
 ```
@@ -593,7 +599,8 @@ serveDatagram:
 ## serve/handshake.zig
 
 ```zig
-pub fn sendServerHello(table, data, tx, fd, peer, config) void
+pub fn sendServerHello(table, replies, data, tx, fd, peer, config) void
+pub fn resumeFlight(table, data, tx, fd, peer) void
 ```
 
 ```
@@ -603,11 +610,13 @@ once per connection (a retransmitted Initial refreshes the peer and the activity
     our_scid aliased onto the connection in the table
     serverhello.buildServerHelloInitial -> queue now (a full batch is flushed first)
     Handshake keys on the connection
-    flight.buildHandshakeFlight         -> queue now (a full batch is flushed first)
+    flight.buildHandshakeFlight         -> split into CRYPTO frames, one Handshake packet each
+        within the 3x budget -> queue now
+        past it              -> held in ReplyPool until resumeFlight
     1-RTT keys from keyschedule.applicationKeys
 ```
 
-Without `config.tls` only the ServerHello goes out. `HANDSHAKE_DATAGRAM_BYTES` (1500) bounds each handshake datagram.
+Without `config.tls` only the ServerHello goes out. `HANDSHAKE_DATAGRAM_BYTES` (1500) bounds each handshake datagram. `resumeFlight` runs on every long header datagram and sends what the budget allows by then. A Handshake packet that opens validates the address and lifts the budget.
 
 ---
 
@@ -616,12 +625,12 @@ Without `config.tls` only the ServerHello goes out. `HANDSHAKE_DATAGRAM_BYTES` (
 ```zig
 pub fn takeReadyRequest(pool, now_us, cid, piece, held) Ready   // serve, hold, or overloaded
 pub fn buildRequest(conn, ae_scratch, decoded) Request
-pub fn sendResponse(handler, table, pool, data, tx, fd, peer, config) void
+pub fn sendResponse(handler, table, pool, replies, data, tx, fd, peer, config) void
 ```
 
 ```
 sendResponse:
-    maintenance.applyAcks, maintenance.applyStreamCredit
+    maintenance.applyAcks, pump.resendReplies, maintenance.applyStreamCredit
     for each StreamPiece of the payload:
         takeReadyRequest -> Ready:
             serve  -> buildRequest, invokeHandler, writeAccessRecord
@@ -649,12 +658,15 @@ pub fn pumpLimit(fc_limit, sent, congestion_window, bytes_in_flight, window_cap)
 pub fn copyStreamSlice(prefix, body, off, dst) void
 pub fn streamContentLen(status, content_encoding, body) usize
 pub fn sealAndQueue(conn, tx, fd, peer, payload, retransmit) void
+pub fn sealReply(conn, tx, fd, peer, payload) void
+pub fn resendReplies(conn, tx, fd, peer) void
 pub fn pumpStream(conn, stream, tx, fd, peer, ack_pending, max_streams_pending, ...) void
 pub fn packStreamFrame(conn, tx, fd, peer, pbuf, plen, stream_id, content) void
 ```
 
 - `pumpLimit`: the stream offset the pump may reach this round, the flow-control ceiling capped so the connection never holds more than a congestion window (RFC 9002 7) or `window_cap` in flight. Saturating arithmetic.
 - `sealAndQueue`: seals a 1-RTT payload straight into the send batch slot, flushing first when the batch has no room. The packet number is committed only after a good seal. A connection whose packet number reached the u32 max sends nothing more: a wrapped number would reuse an AEAD nonce.
+- `sealReply`: seals a coalesced packet and holds a copy of it in `ReplyPool` until it is acknowledged. A packet with only an ACK is not tracked, nothing would ever retire it. `resendReplies` sends every packet marked `lost` again under a new packet number (RFC 9000 13.3).
 - `pumpStream`: sends as much of a large response stream as flow control and the congestion window allow, as STREAM frames across 1-RTT packets (RFC 9000 19.8). Flow control is charged against `high_water`, so a retransmission does not spend credit twice. The first packet of a call carries the pending ACK, MAX_STREAMS, and MAX_DATA.
 - `packStreamFrame`: appends a small response STREAM frame with FIN to the coalesced packet, sealing it and starting a fresh one when the frame does not fit (`COALESCE_PAYLOAD_MAX`).
 
@@ -672,7 +684,7 @@ pub fn sweepMaintenance(table, tx, fd, config, now_us) void
 
 - `applyAcks`: walks the payload for ACK frames and applies each through `Connection.onAckFrame`. A CONNECTION_CLOSE moves the connection to draining. A malformed frame stops the walk.
 - `applyStreamCredit`: raises the client's MAX_DATA and MAX_STREAM_DATA limits, never lowers one. `sendResponse` pumps every active send stream after it, so a raised limit is used at once.
-- `sweepMaintenance`: runs `onMaintenance` per connection, resumes the rewound streams after a PTO, and removes an idle or closed connection after `releaseAllStaticPins`. The dispatch loops call it every `MAINTENANCE_INTERVAL_US`.
+- `sweepMaintenance`: runs `onMaintenance` per connection, resends the lost coalesced packets and resumes the rewound streams after a PTO, and removes an idle or closed connection after `releaseAllStaticPins` and `releaseAllReplies`. The dispatch loops call it every `MAINTENANCE_INTERVAL_US`.
 
 ---
 
@@ -682,9 +694,10 @@ pub fn sweepMaintenance(table, tx, fd, config, now_us) void
 // WorkerState.zig: what one worker owns in every model
 table: *serve.ConnTable,
 pool: reassembly.Pool,
+replies: ReplyPool,
 
 pub fn open(config: Config) Error!Self   // ZixHttp3_WorkerState_OutOfMemory
-pub fn close(self: *Self, config: Config) void   // pins back, pool and table freed
+pub fn close(self: *Self, config: Config) void   // pins back, pools and table freed
 
 // WorkerCtx.zig: one SO_REUSEPORT worker of a group
 config: Config,
