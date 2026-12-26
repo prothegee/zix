@@ -105,6 +105,7 @@ src/zix/udp/http3
 |   |___recovery.zig
 |   |___recv_event.zig
 |   |___recv_state.zig
+|   |___ReplyPool.zig
 |   |___RetryKeyNonce.zig
 |   |___RttEstimator.zig
 |   |___send_event.zig
@@ -408,7 +409,7 @@ Flight TLS level Handshake milik server.
 
 - `encodeTransportParams(...)`: transport parameter QUIC (RFC 9000 18.2): `original_destination_connection_id` (0x00) dan `initial_source_connection_id` (0x0f) membawa DCID pertama client dan SCID server byte-exact, plus `max_idle_timeout` (0x01), `initial_max_data` (0x04, `INITIAL_MAX_DATA` 1 MiB), tiga `initial_max_stream_data_*` (0x05 / 0x06 / 0x07, `INITIAL_MAX_STREAM_DATA` 256 KiB), dan `initial_max_streams_bidi` / `_uni` (0x08 / 0x09).
 - `buildEncryptedExtensions(...)`: EncryptedExtensions dengan ekstensi ALPN `h3` dan ekstensi `quic_transport_parameters` (0x0039), dibangun manual di sini karena QUIC butuh keduanya.
-- `buildHandshakeFlight(...)`: EncryptedExtensions + `tlz.certificate.buildCertificate` + `buildCertificateVerify` + `buildFinished`, masing-masing diumpankan ke transcript, dibungkus satu CRYPTO frame dan di-seal dengan Handshake key (`protection.sealHandshake`). DER sertifikat melewati 2035 byte mengembalikan null sebelum ada tulisan.
+- `buildHandshakeFlight(...)`: EncryptedExtensions + `tlz.certificate.buildCertificateChain` + `buildCertificateVerify` + `buildFinished`, masing-masing diumpankan ke transcript, ditulis berurutan ke `out`. Pemanggil memecah dan men-seal-nya. Flight yang melewati `out` mengembalikan null sebelum ada tulisan, `MAX_FLIGHT_BYTES` (10 KiB) memuat setiap rantai yang diterima `tlz`.
 
 ---
 
@@ -461,7 +462,7 @@ Koneksi QUIC di-key oleh Destination Connection ID, bukan oleh socket.
 
 ## quic/Connection.zig dan record-nya
 
-`Connection` mengikat antar-layer: key Initial, stream reassembly CRYPTO, RTT estimator dan congestion controller, budget anti-amplification dan state close, serta control stream HTTP/3. Ukurannya tetap (tanpa heap per-packet), disimpan di dalam slot CID table. Record: `SendStream`, `SentRange`, `SentRangeInfo`, `AckTracker`, `Maintenance`.
+`Connection` mengikat antar-layer: key Initial, stream reassembly CRYPTO, RTT estimator dan congestion controller, budget anti-amplification dan state close, serta control stream HTTP/3. Ukurannya tetap (tanpa heap per-packet), disimpan di dalam slot CID table. Record: `SendStream`, `SentRange`, `SentRangeInfo`, `ReplyPool`, `AckTracker`, `Maintenance`.
 
 Fase handshake dilacak oleh flag yang diset di jalur kirim (di `serve/handshake.zig`) alih-alih satu enum: `server_hello_sent`, `handshake_ready` (Handshake key diturunkan), `app_ready` (key 1-RTT diturunkan), lalu `close_state`.
 
@@ -469,13 +470,15 @@ Field dan method kunci:
 
 - `dcid`, `our_scid`, `peer_scid`, `peer_addr` (ditimpa per datagram yang diterima, sehingga perubahan 4-tuple secara transparan mengarahkan ulang pengiriman), `initial_client` / `initial_server`, `hs_keys`, `app_keys`, `handshake_transcript`.
 - `AckTracker { largest_pn, received_mask: u64 }`: bitmask bergeser 64-bit dari packet number yang diterima (bit 0 = terbesar), sehingga server memancarkan range ACK yang jujur.
-- `SendStream` (sampai `MAX_SEND_STREAMS` = 64 per koneksi): body response yang di-stream lintas packet (`stream_id`, `status`, `body`, `content_encoding`, `content_len`, `sent`, `high_water`, `stream_limit`, `unacked`, `static_slot`). Prefix dibangun ulang per packet, jadi `content_encoding` disimpan agar header `content-encoding` konsisten pada body yang dilanjutkan. `static_slot` adalah pin cache static yang menopang `body` saat response datang dari `public_dir`.
+- `SendStream` (sampai `MAX_SEND_STREAMS` = 128 per koneksi): body response yang di-stream lintas packet (`stream_id`, `status`, `body`, `content_encoding`, `content_len`, `sent`, `high_water`, `stream_limit`, `unacked`, `static_slot`). Prefix dibangun ulang per packet, jadi `content_encoding` disimpan agar header `content-encoding` konsisten pada body yang dilanjutkan. `static_slot` adalah pin cache static yang menopang `body` saat response datang dari `public_dir`.
 - `releaseStaticPin(stream)` / `releaseAllStaticPins()`: mengembalikan pin cache stream yang selesai agar entry bisa kedaluwarsa. Yang pertama idempoten dengan mengosongkan slot, karena stream bisa selesai lewat lebih dari satu jalur. Keduanya hanya dipanggil saat stream terbukti selesai dipakai: `onAckFrame` saat stream selesai, idle sweep saat koneksi hilang, dan `WorkerState.close` saat worker berhenti.
-- Ring `SentRange` (`MAX_SENT_RANGES` = 128 entri, masing-masing dengan `SentRangeInfo`): log loss detection. `recordSentRange` menimpa slot tertua, setelah menurunkan `bytes_in_flight` dan `unacked` stream pemiliknya bila masih in-flight.
-- `replenishBidiStreams(highest_bidi_id, window)`: kredit MAX_STREAMS bergulir. Melacak stream request tertinggi client, dan begitu client memakai lebih dari separuh window saat ini, menaikkan grant kumulatif ke `high_water + window` dan mengembalikan nilai baru (selain itu `null`).
+- Ring `SentRange` (`MAX_SENT_RANGES` = 128 entri): log loss detection. Satu entri adalah range stream (`SentRangeInfo`), atau packet terkoalesi dengan salinannya di `ReplyPool` (`reply_slot`). `hasRangeRoom` memindahkan cursor ke slot bebas, dan pump berhenti saat tidak ada: range yang tertimpa tidak akan pernah bisa dikirim ulang. `recordSentRange` tetap mengeluarkan entri yang terpaksa ditimpa dari `bytes_in_flight` dan `unacked` stream pemiliknya.
+- `ReplyPool` (`DEFAULT_SLOTS` = 1024 per worker, masing-masing `COALESCE_PAYLOAD_MAX` byte): salinan packet terkoalesi yang belum di-ack, dan packet Handshake yang menunggu budget kirim. Body kecil bisa berada di scratch handler yang ditimpa request berikutnya, jadi payload-nya disalin. Slab hanya disentuh saat dipakai. Tanpa slot bebas packet tetap dikirim, hanya saja kehilangannya tidak diperbaiki.
+- `sendStreams()`: bagian `send_streams` yang mungkin memuat stream aktif (`send_streams_end`), jadi koneksi yang hanya berisi response kecil tidak menelusuri apa pun.
+- `replenishBidiStreams(highest_bidi_id, window, assembling)`: kredit MAX_STREAMS bergulir. `window` adalah `serve.streamWindow(config)`: `max_streams` dibatasi `MAX_SEND_STREAMS`. Stream yang masih dijawab (`SendStream` aktif) atau dirakit (`assembling`) menahan kreditnya, jadi grant adalah stream yang selesai ditambah `window`. Ia mengembalikan nilai kumulatif baru begitu minimal separuh window bisa diberikan (selain itu `null`). `bidiCreditLow` adalah pemeriksaan murah di depannya.
 - `replenishMaxData(bytes_received, window)`: kredit MAX_DATA bergulir, kembaran byte dari kredit jumlah stream di atas. Mengakumulasi byte payload STREAM yang dibawa tiap packet dan, begitu konsumsi melewati separuh window saat ini, menaikkan grant kumulatif ke `consumed + window` dan mengembalikan nilai baru (selain itu `null`). Byte yang dikirim ulang bisa terhitung dua kali, yang hanya memberi kredit lebih awal.
 - `onAckFrame(ack, now_us)`: mengambil sampel RTT dari packet yang cocok dengan `ack.largest`, menyelesaikan range yang di-ack, mengkreditkan `cc.onAckedBytes`, mereset backoff PTO, dan menyatakan loss untuk range lebih awal yang masih outstanding (`recovery.packetLost`), me-rewind stream tersebut dan memanggil `cc.onCongestionEvent()` sekali per ACK bila ada loss.
-- `onMaintenance(now_us, max_idle_us)`: mengembalikan `Maintenance`. Pada Probe Timeout ia menyatakan range outstanding hilang dan me-rewind stream untuk retransmisi, tetapi TIDAK memotong congestion window (PTO bukan sinyal kongesti, RFC 9002 6.2). Loss tidak pernah mengevict koneksi. Ia melaporkan idle hanya pada kesenyapan idle-timeout atau state close `draining` / `closed`.
+- `onMaintenance(now_us, max_idle_us)`: mengembalikan `Maintenance`. Pada Probe Timeout ia menyatakan range outstanding hilang dan me-rewind stream untuk retransmisi (packet terkoalesi ditandai `lost`), tetapi TIDAK memotong congestion window (PTO bukan sinyal kongesti, RFC 9002 6.2). Loss tidak pernah mengevict koneksi. Ia melaporkan idle hanya pada kesenyapan idle-timeout atau state close `draining` / `closed`.
 - `sendDatagramSize(config_max, ceiling)`: yang terkecil dari config, `max_udp_payload_size` client, dan ceiling, minimal 1200.
 
 ---
@@ -528,6 +531,7 @@ Menahan request yang belum selesai dikirim client. Client dengan body umumnya me
 
 - `Pool.feed(now_us, cid, stream_id, offset, data, fin)` mengembalikan `ready` dengan stream yang dirakit, `waiting` dengan slot yang menahannya, atau `refused`. Byte masuk pada offset stream-nya dengan bitset byte mana yang tiba di sebelahnya dan hanya prefix kontigu yang dibaca, sehingga frame yang datang tidak berurutan atau terkirim ulang tidak berbahaya dan celah menahan request.
 - `Pool.init(allocator, streams, stream_bytes)` memberi ukuran dari config server (`max_pending_request_streams`, `max_request_stream_bytes`, dinaikkan ke `MIN_STREAM_BYTES` 1024). Tiap worker memiliki satu pool sepanjang hidupnya di sebelah tabel koneksinya (`WorkerState`). `streams` bernilai 0 membuka pool yang tidak menahan apa pun dan tidak berbiaya. Kegagalan alokasi adalah `ZixHttp3_Pool_OutOfMemory`.
+- `heldBy(cid)` menghitung stream satu koneksi yang masih dirakit, untuk kredit MAX_STREAMS.
 - Slot direklamasi begitu tidak ada yang memberinya makan selama `STALE_US` (2 detik). `open` mengutamakan slot bebas, lalu slot kedaluwarsa, lalu (hanya untuk frame yang membawa head request) slot yang tidak menahan apa pun yang terpakai, sehingga pecahan body yatim tidak bisa mengunci pool.
 - `PendingStream.replenishStreamData(window)` menjaga kredit per-stream client tetap di depan yang sudah dikirimnya (RFC 9000 4.2). Tanpa itu upload lebih besar dari `flight.INITIAL_MAX_STREAM_DATA` (256 KiB) akan berhenti di tengah. `PendingStream.insert`, `complete`, dan `clear` public, `Pool.zig` memanggilnya dari filenya sendiri.
 - `serve/respond.takeReadyRequest` adalah kebijakan di atasnya: request yang tiba utuh dalam satu packet dilayani langsung dari payload yang didekripsi tanpa salinan dan tanpa slot, selain itu ditahan, dan request yang ditahan dilayani begitu stream-nya berakhir. Body melewati `max_request_stream_bytes` dilayani terpotong, dengan byte yang dibuang dilipat ke `body_received` dan `body_complete` dipaksa false. Head request tanpa slot dijawab 503.
@@ -560,10 +564,12 @@ pub const MAX_CONNECTIONS = 256;
 pub const ConnTable = demux.Table(Connection, MAX_CONNECTIONS);
 
 pub fn processDatagram(table, data, cid_len, max_datagram_size, initial_window_packets) Event
-pub fn serveDatagram(handler, table, pool, dg, tx, fd, config) void
+pub fn serveDatagram(handler, table, pool, replies, dg, tx, fd, config) void
 pub fn sendSlotSize(config) usize        // datagram terbesar plus overhead seal, saturating
 pub fn sendBufBytes(config) usize        // slot send_batch
 pub fn openReassemblyPool(config) Error!reassembly.Pool   // ZixHttp3_Serve_OutOfMemory
+pub fn openReplyPool(config) Error!ReplyPool               // ZixHttp3_Serve_OutOfMemory
+pub fn streamWindow(config) u32          // max_streams, at most MAX_SEND_STREAMS
 ```
 
 ```
@@ -593,7 +599,8 @@ serveDatagram:
 ## serve/handshake.zig
 
 ```zig
-pub fn sendServerHello(table, data, tx, fd, peer, config) void
+pub fn sendServerHello(table, replies, data, tx, fd, peer, config) void
+pub fn resumeFlight(table, data, tx, fd, peer) void
 ```
 
 ```
@@ -603,11 +610,13 @@ sekali per koneksi (Initial yang dikirim ulang menyegarkan peer dan waktu aktivi
     our_scid di-alias ke koneksi di tabel
     serverhello.buildServerHelloInitial -> queue sekarang (batch penuh di-flush dulu)
     Handshake key pada koneksi
-    flight.buildHandshakeFlight         -> queue sekarang (batch penuh di-flush dulu)
+    flight.buildHandshakeFlight         -> dipecah ke CRYPTO frame, satu packet Handshake per frame
+        di dalam budget 3x -> queue sekarang
+        melewatinya        -> ditahan di ReplyPool sampai resumeFlight
     key 1-RTT dari keyschedule.applicationKeys
 ```
 
-Tanpa `config.tls` hanya ServerHello yang keluar. `HANDSHAKE_DATAGRAM_BYTES` (1500) membatasi setiap datagram handshake.
+Tanpa `config.tls` hanya ServerHello yang keluar. `HANDSHAKE_DATAGRAM_BYTES` (1500) membatasi setiap datagram handshake. `resumeFlight` berjalan di setiap datagram long header dan mengirim apa yang sudah diizinkan budget. Packet Handshake yang berhasil dibuka memvalidasi alamat dan mengangkat budget itu.
 
 ---
 
@@ -616,12 +625,12 @@ Tanpa `config.tls` hanya ServerHello yang keluar. `HANDSHAKE_DATAGRAM_BYTES` (15
 ```zig
 pub fn takeReadyRequest(pool, now_us, cid, piece, held) Ready   // serve, hold, atau overloaded
 pub fn buildRequest(conn, ae_scratch, decoded) Request
-pub fn sendResponse(handler, table, pool, data, tx, fd, peer, config) void
+pub fn sendResponse(handler, table, pool, replies, data, tx, fd, peer, config) void
 ```
 
 ```
 sendResponse:
-    maintenance.applyAcks, maintenance.applyStreamCredit
+    maintenance.applyAcks, pump.resendReplies, maintenance.applyStreamCredit
     untuk setiap StreamPiece dari payload:
         takeReadyRequest -> Ready:
             serve      -> buildRequest, invokeHandler, writeAccessRecord
@@ -649,12 +658,15 @@ pub fn pumpLimit(fc_limit, sent, congestion_window, bytes_in_flight, window_cap)
 pub fn copyStreamSlice(prefix, body, off, dst) void
 pub fn streamContentLen(status, content_encoding, body) usize
 pub fn sealAndQueue(conn, tx, fd, peer, payload, retransmit) void
+pub fn sealReply(conn, tx, fd, peer, payload) void
+pub fn resendReplies(conn, tx, fd, peer) void
 pub fn pumpStream(conn, stream, tx, fd, peer, ack_pending, max_streams_pending, ...) void
 pub fn packStreamFrame(conn, tx, fd, peer, pbuf, plen, stream_id, content) void
 ```
 
 - `pumpLimit`: offset stream yang boleh dicapai pump pada ronde ini, ceiling flow-control di-cap agar koneksi tidak pernah menahan lebih dari satu congestion window (RFC 9002 7) atau `window_cap` in-flight. Aritmetika saturating.
 - `sealAndQueue`: men-seal payload 1-RTT langsung ke slot batch send, flush dulu saat batch tidak punya ruang. Packet number di-commit hanya setelah seal berhasil. Koneksi yang packet number-nya mencapai u32 max tidak mengirim apa pun lagi: nomor yang membungkus akan memakai ulang nonce AEAD.
+- `sealReply`: men-seal packet terkoalesi dan menahan salinannya di `ReplyPool` sampai di-ack. Packet yang hanya berisi ACK tidak dilacak, karena tidak ada yang akan menyelesaikannya. `resendReplies` mengirim lagi setiap packet yang ditandai `lost` dengan packet number baru (RFC 9000 13.3).
 - `pumpStream`: mengirim sebanyak mungkin dari stream response besar sesuai flow control dan congestion window, sebagai frame STREAM lintas packet 1-RTT (RFC 9000 19.8). Flow control dibebankan ke `high_water`, sehingga retransmisi tidak memakai kredit dua kali. Packet pertama dalam satu pemanggilan membawa ACK, MAX_STREAMS, dan MAX_DATA yang tertunda.
 - `packStreamFrame`: menambahkan frame STREAM response kecil dengan FIN ke packet terkoalesi, men-seal-nya dan memulai packet baru saat frame tidak muat (`COALESCE_PAYLOAD_MAX`).
 
@@ -672,7 +684,7 @@ pub fn sweepMaintenance(table, tx, fd, config, now_us) void
 
 - `applyAcks`: menelusuri payload untuk ACK frame dan menerapkan masing-masing lewat `Connection.onAckFrame`. CONNECTION_CLOSE memindahkan koneksi ke draining. Frame cacat menghentikan penelusuran.
 - `applyStreamCredit`: menaikkan limit MAX_DATA dan MAX_STREAM_DATA client, tidak pernah menurunkannya. `sendResponse` mem-pump setiap send stream aktif setelahnya, jadi limit yang naik langsung terpakai.
-- `sweepMaintenance`: menjalankan `onMaintenance` per koneksi, melanjutkan stream yang di-rewind setelah PTO, dan menghapus koneksi idle atau tertutup setelah `releaseAllStaticPins`. Loop dispatch memanggilnya setiap `MAINTENANCE_INTERVAL_US`.
+- `sweepMaintenance`: menjalankan `onMaintenance` per koneksi, mengirim ulang packet terkoalesi yang hilang dan melanjutkan stream yang di-rewind setelah PTO, dan menghapus koneksi idle atau tertutup setelah `releaseAllStaticPins` dan `releaseAllReplies`. Loop dispatch memanggilnya setiap `MAINTENANCE_INTERVAL_US`.
 
 ---
 
@@ -682,6 +694,7 @@ pub fn sweepMaintenance(table, tx, fd, config, now_us) void
 // WorkerState.zig: yang dimiliki satu worker di setiap model
 table: *serve.ConnTable,
 pool: reassembly.Pool,
+replies: ReplyPool,
 
 pub fn open(config: Config) Error!Self   // ZixHttp3_WorkerState_OutOfMemory
 pub fn close(self: *Self, config: Config) void   // pin dikembalikan, pool dan tabel dibebaskan
