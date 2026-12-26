@@ -2,7 +2,7 @@
 
 Detail implementasi internal. Untuk rasional desain lihat [`docs/hld-http2-id.md`](hld-http2-id.md), ADR-043 (split `dispatch/` per-engine), dan ADR-052 (TLS multiplex).
 
-Jalur koneksi blocking (`serve.serveConn` -> `serveLoop`) publik sebagai `zix.Http2.serveConn`, untuk pemanggil yang menjalankan accept loop sendiri. Model `.ASYNC`, `.EPOLL`, dan `.URING` menggerakkan state machine terpisah, resumable, non-blocking (`mux/`) yang menjadi fokus utama dokumen ini. Keduanya bermuara ke satu `Router` comptime. Jalur TLS (`config.tls != null`) terminasi di tempat, baik secara multiplex (`tls_mux.zig`, untuk `.EPOLL` / `.URING`) atau thread-per-connection (`tls_serve.zig`, yang juga melayani TLS 1.2).
+Jalur koneksi blocking (`serve.serveConn` -> `serveLoop`) publik sebagai `zix.Http2.serveConn`, untuk pemanggil yang menjalankan accept loop sendiri. Model `.ASYNC`, `.EPOLL`, dan `.URING` menggerakkan state machine terpisah, resumable, non-blocking (`mux/`) yang menjadi fokus utama dokumen ini. Keduanya bermuara ke satu `Router` comptime. Jalur TLS (`config.tls != null`) terminasi di tempat dengan `tls_mux.zig`: di worker epoll-nya sendiri untuk `.EPOLL` / `.URING`, di worker dan park milik `dispatch/async.zig` untuk `.ASYNC`.
 
 ---
 
@@ -327,7 +327,7 @@ Parsing Range dipakai bersama engine lain: `utils/http/range_header.zig`. `parse
 
 Lalu `installStaticCache` memasang static cache proses saat `public_dir` dan TTL diatur (install yang gagal hanya berupa warning). Hanya server yang membangun tabel itu yang menutupnya saat `run()` selesai.
 
-Switch model memetakan `.ASYNC` ke `dispatch/async.zig`, `.EPOLL` ke `dispatch/epoll.zig`, dan `.URING` ke `dispatch/uring.zig`. Error setiap model diterjemahkan oleh fungsinya sendiri: `dispatchError` (`ZixHttp2_Async_*` -> `ZixHttp2_Server_ResolveFailed`, `ListenFailed`, `AsyncSetupFailed`), `dispatchEpollError` dan `dispatchUringError` (`ResolveFailed` dan `ListenFailed` tetap namanya, member lain -> `ZixHttp2_Server_EpollSetupFailed` atau `UringSetupFailed`). Cabang `config.tls != null` (`tls_mux.runTlsMux` untuk `.EPOLL` / `.URING`, selain itu `tls_serve.runTls`) juga belum ada di `Server.zig`.
+Switch model memetakan `.ASYNC` ke `dispatch/async.zig`, `.EPOLL` ke `dispatch/epoll.zig`, dan `.URING` ke `dispatch/uring.zig`. Error setiap model diterjemahkan oleh fungsinya sendiri: `dispatchError` (`ZixHttp2_Async_*` -> `ZixHttp2_Server_ResolveFailed`, `ListenFailed`, `AsyncSetupFailed`), `dispatchEpollError` dan `dispatchUringError` (`ResolveFailed` dan `ListenFailed` tetap namanya, member lain -> `ZixHttp2_Server_EpollSetupFailed` atau `UringSetupFailed`). Jika `config.tls` diisi tanpa `tls_port`, `runTlsOnly` menjalankan `tls_mux.run` untuk `.EPOLL` / `.URING` dan `runTls` di `dispatch/async.zig` untuk `.ASYNC`.
 
 `Http2.zig` adalah namespace `zix.Http2`. Ia me-re-export tipe dan fungsi publik dari file masing-masing dan mempertahankan nama lama `HpackEntry` (tipe yang sama dengan `Header`), `DEFAULT_WINDOW_SIZE`, dan `MAX_PAYLOAD`.
 

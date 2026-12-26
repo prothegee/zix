@@ -247,24 +247,29 @@ zix owns the sockets. These files live in `src/zix/` and call tlz.
 
 ### src/zix/tls/tls_session.zig
 
-A resumable TLS 1.3 server session that one worker drives for many connections. `Session.feed(input, to_send_buf, plain_buf)` takes ciphertext as it arrives, buffers a partial record, and returns a `FeedResult { to_send, plaintext, outcome }`. The phase runs `hello -> finished -> established -> closed`: `hello` calls `serverHandshake` and emits the flight, `finished` verifies the client Finished, `established` opens application data. TLS 1.3 only, a 1.2-only ClientHello is refused with a fatal alert.
+A resumable TLS server session that one worker drives for many connections. `Session.feed(input, to_send_buf, plain_buf)` takes ciphertext as it arrives, buffers a partial record, and returns a `FeedResult { to_send, plaintext, outcome }`. The phase starts at `hello` and ends at `closed`. In between:
+
+- TLS 1.3: `hello` calls `serverHandshake` and emits the flight, `finished` verifies the client Finished, `established` opens application data. A hello without a usable key share gets a HelloRetryRequest first (`retry`), and a ChangeCipherSpec before the second hello is skipped (RFC 8446 D.4).
+- TLS 1.2: for a 1.2-only client, or a context capped at 1.2, `hello` calls `Server12.serverFlight1`, `key_exchange` keeps the ClientKeyExchange, `finished_12` calls `Server12.serverFinish`. It needs an ECDSA P-256 key and a context that allows 1.2.
+
+A refused hello gets the alert its condition asks for (`alertRecordForError`). `outcome` is `PEER_CLOSED` when the peer sent an alert, so plaintext before it is still served. `Session.sealedLen` sizes a buffer for either version: a TLS 1.2 record costs 29 bytes, a TLS 1.3 one 22.
 
 ### src/zix/multiplexers/tls_conn.zig
 
-The transport shared by the multiplexed loops: the session plus an outbound ciphertext buffer. A write that hits `EAGAIN` is staged and `EPOLLOUT` is armed, so a write never blocks a worker. `conn_table.zig` maps an fd to its connection.
+The transport shared by the multiplexed loops: the session plus an outbound ciphertext buffer. A write that hits `EAGAIN` is staged and `EPOLLOUT` is armed, so a write never blocks a worker. `stage_max` caps the staged bytes for `.ASYNC` (`PARKED_STAGE_MAX`, 256 KiB): past it a send waits for the socket. `conn_table.zig` maps an fd to its connection.
 
 ### Http1
 
-- `.EPOLL` / `.URING`: `src/zix/tcp/http1/tls_mux.zig`. One `SO_REUSEPORT` listener and epoll instance per worker. Each connection terminates TLS in place: read ciphertext, `session.feed`, run the request through `tls_feed.zig`, seal the reply, send. SSE and WebSocket run in the same loop through the connection stream sink. TLS 1.3 only.
-- `.ASYNC`: `src/zix/tcp/http1/tls_serve.zig`. One task per connection runs the handshake (1.3, or the 1.2 track for a 1.2-only client, within the context version range), then a keep-alive request loop. The handler writes into an in-memory sink. A response past that buffer, an SSE stream, and a WebSocket leave through `TlsStreamSink.zig`, sealed one write at a time.
+- `.EPOLL` / `.URING`: `src/zix/tcp/http1/tls_mux.zig`. One `SO_REUSEPORT` listener and epoll instance per worker. Each connection terminates TLS in place: read ciphertext, `session.feed`, run the request through `tls_feed.zig`, seal the reply, send. SSE and WebSocket run in the same loop through the connection stream sink.
+- `.ASYNC`: `runTls` in `src/zix/tcp/http1/dispatch/async.zig`. The fixed workers and `ConnPark` of the cleartext model serve each ready connection with the same `tls_mux.zig` code. An idle connection holds no thread. A connection with staged ciphertext is parked until its socket takes more, and its next request is read after that. The connection closes once a streaming handler returns.
 - WebSocket broadcast over TLS: `TlsPeers.zig` maps an fd to its TLS connection, so a write to another connection is sealed with that connection's session, under a per-slot lock.
 - Misdirected request (RFC 9110 7.4): the Host header (port stripped) is checked against the certificate with `verifyCertIdentity`. A mismatch returns `421 Misdirected Request` and closes.
 
 ### Http2 and Grpc
 
 - `.EPOLL` / `.URING`: `src/zix/tcp/http2/tls_mux.zig` and `src/zix/tcp/http2/grpc/tls_mux.zig`. Same worker shape as Http1. Once the session is established, the plaintext feeds the h2 or gRPC mux, and the mux frames are sealed back into records through the writer's `write_hook`.
-- `.ASYNC`: `src/zix/tcp/http2/tls_serve.zig` and `src/zix/tcp/http2/grpc/tls_serve.zig`. An accept loop hands each connection to its own task, which calls `src/zix/tls/h2_terminator.zig`. The terminator runs the handshake (1.3, or 1.2 as a fallback), requires ALPN h2, verifies the client Finished, then hands the connection to a driver (`MuxDriver.zig` for h2, `mux_driver.zig` for gRPC) that runs the mux inline over the decrypted records. No socketpair, no second thread.
+- `.ASYNC`: `runTls` in `src/zix/tcp/http2/dispatch/async.zig` and `src/zix/tcp/http2/grpc/dispatch/async.zig`. The same workers and park as cleartext, serving with the `tls_mux.zig` code above. An ended connection gets close_notify.
 
 ### Dual listener
 
-With `tls_port` set next to `tls`, one server serves cleartext on `port` and TLS on `tls_port` from the same workers. Under `.EPOLL` the TLS connections join the cleartext epoll loop. Under `.URING` they run on the ring (`dispatch/UringTlsConn.zig` for h2 and gRPC). Under `.ASYNC` a second accept loop runs the TLS serve path.
+With `tls_port` set next to `tls`, one server serves cleartext on `port` and TLS on `tls_port` from the same workers. Under `.EPOLL` the TLS connections join the cleartext epoll loop. Under `.URING` they run on the ring (`dispatch/UringTlsConn.zig` for h2 and gRPC). Under `.ASYNC` a second set of `workers` with its own park runs the TLS listener.

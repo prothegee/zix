@@ -2,7 +2,7 @@
 
 Internal implementation details. For design rationale see [`docs/hld-http2-en.md`](hld-http2-en.md), ADR-043 (the per-engine `dispatch/` split), and ADR-052 (multiplexed TLS).
 
-The blocking connection path (`serve.serveConn` -> `serveLoop`) is public as `zix.Http2.serveConn`, for a caller that runs its own accept loop. The `.ASYNC`, `.EPOLL`, and `.URING` models drive a separate, resumable, non-blocking state machine (`mux/`) that owns the bulk of this document. Both feed one comptime `Router`. The TLS path (`config.tls != null`) terminates in place, either multiplexed (`tls_mux.zig`, for `.EPOLL` / `.URING`) or thread-per-connection (`tls_serve.zig`, which also serves TLS 1.2).
+The blocking connection path (`serve.serveConn` -> `serveLoop`) is public as `zix.Http2.serveConn`, for a caller that runs its own accept loop. The `.ASYNC`, `.EPOLL`, and `.URING` models drive a separate, resumable, non-blocking state machine (`mux/`) that owns the bulk of this document. Both feed one comptime `Router`. The TLS path (`config.tls != null`) terminates in place with `tls_mux.zig`: on its own epoll workers for `.EPOLL` / `.URING`, on the workers and park of `dispatch/async.zig` for `.ASYNC`.
 
 ---
 
@@ -327,7 +327,7 @@ Range parsing is shared with the other engines: `utils/http/range_header.zig`. `
 
 Then `installStaticCache` installs the process static cache when `public_dir` and a TTL are set (a failed install is only a warning). Only the server that built the table shuts it down when `run()` returns.
 
-The model switch maps `.ASYNC` to `dispatch/async.zig`, `.EPOLL` to `dispatch/epoll.zig`, and `.URING` to `dispatch/uring.zig`. Each model's errors are translated by its own function: `dispatchError` (`ZixHttp2_Async_*` -> `ZixHttp2_Server_ResolveFailed`, `ListenFailed`, `AsyncSetupFailed`), `dispatchEpollError` and `dispatchUringError` (`ResolveFailed` and `ListenFailed` keep their names, every other member -> `ZixHttp2_Server_EpollSetupFailed` or `UringSetupFailed`). The `config.tls != null` branch (`tls_mux.runTlsMux` for `.EPOLL` / `.URING`, `tls_serve.runTls` otherwise) is not in `Server.zig` yet either.
+The model switch maps `.ASYNC` to `dispatch/async.zig`, `.EPOLL` to `dispatch/epoll.zig`, and `.URING` to `dispatch/uring.zig`. Each model's errors are translated by its own function: `dispatchError` (`ZixHttp2_Async_*` -> `ZixHttp2_Server_ResolveFailed`, `ListenFailed`, `AsyncSetupFailed`), `dispatchEpollError` and `dispatchUringError` (`ResolveFailed` and `ListenFailed` keep their names, every other member -> `ZixHttp2_Server_EpollSetupFailed` or `UringSetupFailed`). With `config.tls` set and no `tls_port`, `runTlsOnly` runs `tls_mux.run` for `.EPOLL` / `.URING` and `runTls` of `dispatch/async.zig` for `.ASYNC`.
 
 `Http2.zig` is the `zix.Http2` namespace. It re-exports the public types and functions from their own files and keeps the old names `HpackEntry` (the same type as `Header`), `DEFAULT_WINDOW_SIZE`, and `MAX_PAYLOAD`.
 

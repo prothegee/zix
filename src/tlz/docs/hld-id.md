@@ -221,13 +221,13 @@ zix meng-import tlz dan memiliki semua socket. Serve path ada di zix, bukan di t
 
 | Path zix | Yang dilakukan dengan tlz |
 | :- | :- |
-| `src/zix/tls/tls_session.zig` | Session server TLS 1.3 yang bisa dilanjutkan di atas `serverHandshake` dan `Connection`, diberi ciphertext saat tiba (loop multiplexed) |
+| `src/zix/tls/tls_session.zig` | Session server yang bisa dilanjutkan (TLS 1.3, HelloRetryRequest, TLS 1.2 sebagai fallback) di atas `serverHandshake`, `serverHelloRetry`, dan `Server12`, diberi ciphertext saat tiba |
 | `src/zix/multiplexers/tls_conn.zig` | Transport bersama satu koneksi TLS multiplexed: session ditambah ciphertext keluar yang ditahan saat EAGAIN |
-| `src/zix/tcp/http1/tls_mux.zig` | https/1.1 untuk `.EPOLL` dan `.URING`, hanya TLS 1.3 |
-| `src/zix/tcp/http1/tls_serve.zig` | https/1.1 untuk `.ASYNC`, satu task per koneksi, TLS 1.3 dan jalur 1.2 |
-| `src/zix/tls/h2_terminator.zig` | Terminator h2 lewat TLS untuk `.ASYNC` (TLS 1.3 dan 1.2), wajib ALPN h2 |
-| `src/zix/tcp/http2/tls_mux.zig`, `tls_serve.zig` | h2 lewat TLS untuk `.EPOLL` / `.URING` dan untuk `.ASYNC` |
-| `src/zix/tcp/http2/grpc/tls_mux.zig`, `tls_serve.zig` | gRPC lewat TLS untuk `.EPOLL` / `.URING` dan untuk `.ASYNC` |
+| `src/zix/tcp/http1/tls_mux.zig` | https/1.1 untuk `.EPOLL` dan `.URING`, dan kode koneksi yang dipakai `.ASYNC` |
+| `src/zix/tcp/http1/tls_serve.zig` | Menjalankan handler ke buffer dan membaca header Host, untuk setiap model |
+| `src/zix/tcp/http2/tls_mux.zig` | h2 lewat TLS, pembagian yang sama, wajib ALPN h2 |
+| `src/zix/tcp/http2/grpc/tls_mux.zig` | gRPC lewat TLS, pembagian yang sama, wajib ALPN h2 |
+| `src/zix/tcp/http1/dispatch/async.zig`, `src/zix/tcp/http2/dispatch/async.zig`, `src/zix/tcp/http2/grpc/dispatch/async.zig` | `runTls`: worker dan park `.ASYNC` lewat TLS |
 
 Server mengaktifkannya dengan `tls: ?*zix.tlz.Context` di config `Http1`, `Http2`, atau `Grpc`. Jika `tls_port` juga diisi, satu server melayani cleartext di `port` dan TLS di `tls_port` dari worker yang sama. Hot path cleartext tidak berubah oleh semua ini. Detailnya ada di [`lld-id.md`](lld-id.md).
 

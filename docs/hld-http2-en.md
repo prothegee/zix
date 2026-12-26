@@ -113,8 +113,8 @@ graph TD
     Http2 --> static["static.zig\npublic_dir fallback\nHEADERS + capped DATA frames"]
 
     server --> dispatch["dispatch/\nasync epoll uring"]
-    server --> tls_serve["tls_serve.zig\nthread-per-conn TLS terminator"]
     server --> tls_mux["tls_mux.zig\nmultiplexed per-core TLS terminator"]
+    dispatch --> tls_mux
 
     dispatch --> core
     dispatch --> mux
@@ -329,10 +329,10 @@ Send-side flow control follows RFC 7540 6.9. Each `MuxConn` carries a connection
 
 ## h2 over TLS
 
-Setting `config.tls` (a `*tlz.Context`) opts into HTTP/2 over TLS (TLS 1.3 with a 1.2 fallback, ALPN h2). The `Server.zig` `run()` switch picks one of two terminators by `dispatch_model`:
+Setting `config.tls` (a `*tlz.Context`) opts into HTTP/2 over TLS (TLS 1.3 with a 1.2 fallback, ALPN h2). The `Server.zig` `run()` switch picks the serve path by `dispatch_model`. Every path takes TLS 1.3 and the 1.2 fallback:
 
 - `.EPOLL` / `.URING`: `tls_mux.runTlsMux`. One `SO_REUSEPORT` epoll worker per core terminates TLS in place via a resumable session (`tcp/tls/tls_session.zig`) and multiplexes many connections per worker, with no socketpair and no thread per connection. The resumable h2 mux consumes the decrypted plaintext, and its reply frames are encrypted back into TLS records through the thread-local frame write hook. Outbound ciphertext that does not fit is staged per connection and flushed on the next EPOLLOUT, so a slow client never parks the worker.
-- `.ASYNC`: `tls_serve.runTls`. An accept loop hands each connection to its own worker thread, which runs the shared terminator (`tcp/tls/h2_terminator.zig`) with an inline-mux driver that drives the same resumable mux directly over the decrypted stream (one thread per connection, no socketpair). This path also serves TLS 1.2.
+- `.ASYNC`: `dispatch/async.zig` `runTls`. The same fixed workers and `ConnPark` as cleartext serve the TLS connections with the session and mux code of `tls_mux.zig`. An idle connection holds no thread. An answer a slow client does not take is staged up to 256 KiB, and the connection is parked until the socket takes more. Past 256 KiB the handler waits for the client. A failed accept is logged at WARN and never ends the listener.
 
 The write hook (`writer.write_hook`) is the shared mechanism: the mux writes plaintext through `writer.writeAllFD`, and the hook seals it into records on the TLS path (the same hook batches frames into one write per readable batch on the cleartext `.EPOLL` / `.URING` path). The cleartext hook is installed by `coalesce.zig`, `mux/` only writes through `writer`. The cert / key / policy live in the `tlz.Context` (ADR-047), reused across engines. TLS runs on its own performance band. See [`src/tlz/docs/hld-en.md`](../src/tlz/docs/hld-en.md).
 

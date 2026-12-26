@@ -221,13 +221,13 @@ zix imports tlz and owns every socket. The serve paths live in zix, not in tlz:
 
 | zix path | What it does with tlz |
 | :- | :- |
-| `src/zix/tls/tls_session.zig` | Resumable TLS 1.3 server session over `serverHandshake` and `Connection`, fed ciphertext as it arrives (multiplexed loops) |
+| `src/zix/tls/tls_session.zig` | Resumable server session (TLS 1.3, HelloRetryRequest, TLS 1.2 as a fallback) over `serverHandshake`, `serverHelloRetry`, and `Server12`, fed ciphertext as it arrives |
 | `src/zix/multiplexers/tls_conn.zig` | Shared transport of one multiplexed TLS connection: the session plus outbound ciphertext staged on EAGAIN |
-| `src/zix/tcp/http1/tls_mux.zig` | https/1.1 for `.EPOLL` and `.URING`, TLS 1.3 only |
-| `src/zix/tcp/http1/tls_serve.zig` | https/1.1 for `.ASYNC`, one task per connection, TLS 1.3 and the 1.2 track |
-| `src/zix/tls/h2_terminator.zig` | h2 over TLS terminator for `.ASYNC` (TLS 1.3 and 1.2), requires ALPN h2 |
-| `src/zix/tcp/http2/tls_mux.zig`, `tls_serve.zig` | h2 over TLS for `.EPOLL` / `.URING` and for `.ASYNC` |
-| `src/zix/tcp/http2/grpc/tls_mux.zig`, `tls_serve.zig` | gRPC over TLS for `.EPOLL` / `.URING` and for `.ASYNC` |
+| `src/zix/tcp/http1/tls_mux.zig` | https/1.1 for `.EPOLL` and `.URING`, and the connection code `.ASYNC` serves with |
+| `src/zix/tcp/http1/tls_serve.zig` | Runs a handler into a buffer and reads the Host header, for every model |
+| `src/zix/tcp/http2/tls_mux.zig` | h2 over TLS, same split, requires ALPN h2 |
+| `src/zix/tcp/http2/grpc/tls_mux.zig` | gRPC over TLS, same split, requires ALPN h2 |
+| `src/zix/tcp/http1/dispatch/async.zig`, `src/zix/tcp/http2/dispatch/async.zig`, `src/zix/tcp/http2/grpc/dispatch/async.zig` | `runTls`: the `.ASYNC` workers and park over TLS |
 
 A server opts in with `tls: ?*zix.tlz.Context` on `Http1`, `Http2`, or `Grpc` config. With `tls_port` set as well, one server serves cleartext on `port` and TLS on `tls_port` from the same workers. The cleartext hot path is unchanged by any of this. Details are in [`lld-en.md`](lld-en.md).
 

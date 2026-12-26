@@ -247,24 +247,29 @@ zix memiliki socket. File-file ini ada di `src/zix/` dan memanggil tlz.
 
 ### src/zix/tls/tls_session.zig
 
-Session server TLS 1.3 yang bisa dilanjutkan, digerakkan satu worker untuk banyak koneksi. `Session.feed(input, to_send_buf, plain_buf)` menerima ciphertext saat tiba, menahan record yang belum lengkap, dan mengembalikan `FeedResult { to_send, plaintext, outcome }`. Fase berjalan `hello -> finished -> established -> closed`: `hello` memanggil `serverHandshake` dan mengirim flight, `finished` memverifikasi client Finished, `established` membuka application data. Hanya TLS 1.3, ClientHello yang hanya 1.2 ditolak dengan alert fatal.
+Session server TLS yang bisa dilanjutkan, digerakkan satu worker untuk banyak koneksi. `Session.feed(input, to_send_buf, plain_buf)` menerima ciphertext saat tiba, menahan record yang belum lengkap, dan mengembalikan `FeedResult { to_send, plaintext, outcome }`. Fase mulai di `hello` dan berakhir di `closed`. Di antaranya:
+
+- TLS 1.3: `hello` memanggil `serverHandshake` dan mengirim flight, `finished` memverifikasi client Finished, `established` membuka application data. Hello tanpa key share yang bisa dipakai mendapat HelloRetryRequest dulu (`retry`), dan ChangeCipherSpec sebelum hello kedua dilewati (RFC 8446 D.4).
+- TLS 1.2: untuk client yang hanya 1.2, atau context yang dibatasi ke 1.2, `hello` memanggil `Server12.serverFlight1`, `key_exchange` menyimpan ClientKeyExchange, `finished_12` memanggil `Server12.serverFinish`. Jalur ini butuh kunci ECDSA P-256 dan context yang mengizinkan 1.2.
+
+Hello yang ditolak mendapat alert sesuai kondisinya (`alertRecordForError`). `outcome` bernilai `PEER_CLOSED` saat peer mengirim alert, jadi plaintext sebelumnya tetap dilayani. `Session.sealedLen` menghitung ukuran buffer untuk kedua versi: record TLS 1.2 memakan 29 byte, TLS 1.3 22 byte.
 
 ### src/zix/multiplexers/tls_conn.zig
 
-Transport bersama untuk loop multiplexed: session ditambah buffer ciphertext keluar. Penulisan yang terkena `EAGAIN` ditahan dan `EPOLLOUT` dipasang, jadi penulisan tidak pernah mem-block worker. `conn_table.zig` memetakan fd ke koneksinya.
+Transport bersama untuk loop multiplexed: session ditambah buffer ciphertext keluar. Penulisan yang terkena `EAGAIN` ditahan dan `EPOLLOUT` dipasang, jadi penulisan tidak pernah mem-block worker. `stage_max` membatasi byte yang ditahan untuk `.ASYNC` (`PARKED_STAGE_MAX`, 256 KiB): lewat batas itu pengiriman menunggu socket. `conn_table.zig` memetakan fd ke koneksinya.
 
 ### Http1
 
-- `.EPOLL` / `.URING`: `src/zix/tcp/http1/tls_mux.zig`. Satu listener `SO_REUSEPORT` dan satu instance epoll per worker. Setiap koneksi mengakhiri TLS di tempat: baca ciphertext, `session.feed`, jalankan request lewat `tls_feed.zig`, seal balasan, kirim. SSE dan WebSocket berjalan di loop yang sama lewat stream sink koneksi. Hanya TLS 1.3.
-- `.ASYNC`: `src/zix/tcp/http1/tls_serve.zig`. Satu task per koneksi menjalankan handshake (1.3, atau jalur 1.2 untuk client yang hanya 1.2, dalam rentang versi context), lalu loop request keep-alive. Handler menulis ke sink di memori. Response yang melebihi buffer itu, stream SSE, dan WebSocket keluar lewat `TlsStreamSink.zig`, di-seal satu tulisan per kali.
+- `.EPOLL` / `.URING`: `src/zix/tcp/http1/tls_mux.zig`. Satu listener `SO_REUSEPORT` dan satu instance epoll per worker. Setiap koneksi mengakhiri TLS di tempat: baca ciphertext, `session.feed`, jalankan request lewat `tls_feed.zig`, seal balasan, kirim. SSE dan WebSocket berjalan di loop yang sama lewat stream sink koneksi.
+- `.ASYNC`: `runTls` di `src/zix/tcp/http1/dispatch/async.zig`. Worker tetap dan `ConnPark` milik model cleartext melayani setiap koneksi yang siap dengan kode `tls_mux.zig` yang sama. Koneksi idle tidak memegang thread. Koneksi dengan ciphertext yang ditahan diparkir sampai socket-nya bisa menerima lagi, dan request berikutnya dibaca setelah itu. Koneksi ditutup setelah handler streaming selesai.
 - Broadcast WebSocket lewat TLS: `TlsPeers.zig` memetakan fd ke koneksi TLS-nya, jadi tulisan ke koneksi lain di-seal dengan session koneksi itu, di bawah lock per slot.
 - Misdirected request (RFC 9110 7.4): header Host (tanpa port) dicek terhadap sertifikat dengan `verifyCertIdentity`. Jika tidak cocok, dikembalikan `421 Misdirected Request` lalu koneksi ditutup.
 
 ### Http2 dan Grpc
 
 - `.EPOLL` / `.URING`: `src/zix/tcp/http2/tls_mux.zig` dan `src/zix/tcp/http2/grpc/tls_mux.zig`. Bentuk worker sama dengan Http1. Setelah session established, plaintext diberikan ke mux h2 atau gRPC, dan frame mux di-seal kembali menjadi record lewat `write_hook` milik writer.
-- `.ASYNC`: `src/zix/tcp/http2/tls_serve.zig` dan `src/zix/tcp/http2/grpc/tls_serve.zig`. Accept loop memberikan setiap koneksi ke task-nya sendiri, yang memanggil `src/zix/tls/h2_terminator.zig`. Terminator menjalankan handshake (1.3, atau 1.2 sebagai fallback), mewajibkan ALPN h2, memverifikasi client Finished, lalu menyerahkan koneksi ke driver (`MuxDriver.zig` untuk h2, `mux_driver.zig` untuk gRPC) yang menjalankan mux langsung di atas record yang sudah didekripsi. Tanpa socketpair, tanpa thread kedua.
+- `.ASYNC`: `runTls` di `src/zix/tcp/http2/dispatch/async.zig` dan `src/zix/tcp/http2/grpc/dispatch/async.zig`. Worker dan park yang sama dengan cleartext, melayani dengan kode `tls_mux.zig` di atas. Koneksi yang diakhiri mendapat close_notify.
 
 ### Dual listener
 
-Jika `tls_port` diisi di samping `tls`, satu server melayani cleartext di `port` dan TLS di `tls_port` dari worker yang sama. Di `.EPOLL` koneksi TLS bergabung ke loop epoll cleartext. Di `.URING` koneksi TLS berjalan di ring (`dispatch/UringTlsConn.zig` untuk h2 dan gRPC). Di `.ASYNC` accept loop kedua menjalankan serve path TLS.
+Jika `tls_port` diisi di samping `tls`, satu server melayani cleartext di `port` dan TLS di `tls_port` dari worker yang sama. Di `.EPOLL` koneksi TLS bergabung ke loop epoll cleartext. Di `.URING` koneksi TLS berjalan di ring (`dispatch/UringTlsConn.zig` untuk h2 dan gRPC). Di `.ASYNC` kumpulan `workers` kedua dengan park-nya sendiri menjalankan listener TLS.

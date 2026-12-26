@@ -113,8 +113,8 @@ graph TD
     Http2 --> static["static.zig\nfallback public_dir\nHEADERS + frame DATA yang dibatasi"]
 
     server --> dispatch["dispatch/\nasync epoll uring"]
-    server --> tls_serve["tls_serve.zig\nthread-per-conn TLS terminator"]
     server --> tls_mux["tls_mux.zig\nmultiplexed per-core TLS terminator"]
+    dispatch --> tls_mux
 
     dispatch --> core
     dispatch --> mux
@@ -329,10 +329,10 @@ Flow control sisi-kirim mengikuti RFC 7540 6.9. Setiap `MuxConn` membawa send wi
 
 ## h2 di atas TLS
 
-Menyetel `config.tls` (sebuah `*tlz.Context`) opt-in ke HTTP/2 di atas TLS (TLS 1.3 dengan fallback 1.2, ALPN h2). Switch `run()` di `Server.zig` memilih salah satu dari dua terminator berdasarkan `dispatch_model`:
+Menyetel `config.tls` (sebuah `*tlz.Context`) opt-in ke HTTP/2 di atas TLS (TLS 1.3 dengan fallback 1.2, ALPN h2). Switch `run()` di `Server.zig` memilih jalur serve berdasarkan `dispatch_model`. Setiap jalur menerima TLS 1.3 dan fallback 1.2:
 
 - `.EPOLL` / `.URING`: `tls_mux.runTlsMux`. Satu epoll worker `SO_REUSEPORT` per core melakukan terminasi TLS di tempat via session yang resumable (`tcp/tls/tls_session.zig`) dan mem-multiplex banyak koneksi per worker, tanpa socketpair dan tanpa thread per koneksi. Mux h2 yang resumable mengonsumsi plaintext hasil dekripsi, dan frame balasannya dienkripsi kembali menjadi TLS record melalui frame write hook thread-local. Ciphertext keluar yang tidak muat di-stage per koneksi dan di-flush pada EPOLLOUT berikutnya, sehingga klien lambat tidak pernah memarkir worker.
-- `.ASYNC`: `tls_serve.runTls`. Sebuah accept loop menyerahkan setiap koneksi ke worker thread-nya sendiri, yang menjalankan terminator bersama (`tcp/tls/h2_terminator.zig`) dengan driver inline-mux yang menggerakkan mux resumable yang sama langsung di atas stream hasil dekripsi (satu thread per koneksi, tanpa socketpair). Jalur ini juga menyajikan TLS 1.2.
+- `.ASYNC`: `runTls` di `dispatch/async.zig`. Worker tetap dan `ConnPark` yang sama dengan cleartext melayani koneksi TLS dengan kode session dan mux dari `tls_mux.zig`. Koneksi idle tidak memegang thread. Balasan yang tidak diambil client lambat di-stage sampai 256 KiB, dan koneksinya diparkir sampai socket bisa menerima lagi. Lewat 256 KiB, handler menunggu client. Accept yang gagal dicatat di WARN dan tidak pernah menghentikan listener.
 
 Write hook (`writer.write_hook`) adalah mekanisme bersama: mux menulis plaintext melalui `writer.writeAllFD`, dan hook menyegelnya menjadi record pada jalur TLS (hook yang sama mem-batch frame menjadi satu write per readable batch pada jalur cleartext `.EPOLL` / `.URING`). Hook cleartext dipasang oleh `coalesce.zig`, `mux/` hanya menulis lewat `writer`. Cert / key / policy berada di `tlz.Context` (ADR-047), dipakai ulang lintas engine. TLS berjalan pada performance band-nya sendiri. Lihat [`src/tlz/docs/hld-id.md`](../src/tlz/docs/hld-id.md).
 
