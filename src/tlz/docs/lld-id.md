@@ -62,7 +62,7 @@ pub const SigningKey = union(enum) {
 };
 ```
 
-Builder untuk Certificate, CertificateRequest, CertificateVerify, dan Finished. CertificateVerify menandatangani `0x20 * 64 || context string || 0x00 || transcript hash` (RFC 8446 4.4.3) dengan scheme milik kunci: ECDSA menghasilkan signature DER, Ed25519 64 byte mentah, RSA signature `rsa_pss_rsae_sha256`. `buildCertificateVerify` menerima salt PSS, jalur ECDSA dan Ed25519 mengabaikannya. `verify_data` Finished adalah `HMAC(finished_key, transcript hash)`, dicek byte per byte terhadap trace RFC 8448 di test file tersebut. `verifyClientCertificateVerify` adalah sisi mTLS.
+Builder untuk Certificate (`buildCertificateChain` menambahkan intermediate), CertificateRequest, CertificateVerify, dan Finished. CertificateVerify menandatangani `0x20 * 64 || context string || 0x00 || transcript hash` (RFC 8446 4.4.3) dengan scheme milik kunci: ECDSA menghasilkan signature DER, Ed25519 64 byte mentah, RSA signature `rsa_pss_rsae_sha256`. `buildCertificateVerify` menerima salt PSS, jalur ECDSA dan Ed25519 mengabaikannya. `verify_data` Finished adalah `HMAC(finished_key, transcript hash)`, dicek byte per byte terhadap trace RFC 8448 di test file tersebut. `verifyClientCertificateVerify` adalah sisi mTLS.
 
 ## connection.zig
 
@@ -70,6 +70,7 @@ Builder untuk Certificate, CertificateRequest, CertificateVerify, dan Finished. 
 
 ```zig
 certificate_der: []const u8,
+intermediates_der: []const u8 = "", // DER berurutan, dikirim setelahnya
 signing_key: SigningKey,
 ephemeral_secret: [32]u8, // fresh per connection
 server_random: [32]u8, // fresh per connection
@@ -92,7 +93,8 @@ Parse ClientHello, `negotiate`, isi transcript dengan ClientHello, lalu selesaik
 Menyimpan application key, client handshake key, client Finished key, dan tiga nomor sequence (`server_app_seq`, `client_app_seq`, `client_hs_seq`).
 
 - `writeAppData` dan `writeAppData2` melakukan seal dan menaikkan `server_app_seq`. Keduanya mengembalikan slice kosong jika `out` terlalu kecil.
-- `readAppData` membuka dan mengklasifikasikan inner type (RFC 8446 5.1): application_data memberi plaintext, alert memberi `PeerClosed`, pesan handshake setelah handshake memberi `UnexpectedMessage`.
+- `readAppData` membuka dan mengklasifikasi inner type (RFC 8446 5.1): application_data memberi plaintext, alert memberi `PeerClosed`, KeyUpdate memindahkan kunci klien dan memberi slice kosong, pesan handshake pasca-handshake lain memberi `UnexpectedMessage`.
+- `keyUpdateDue` bernilai true begitu klien meminta KeyUpdate balik. `keyUpdate(out)` men-seal-nya dengan kunci server saat ini lalu pindah ke kunci berikutnya (RFC 8446 4.6.3). Kirim sebelum record berikutnya. Sisi ini tidak pernah memulai update sendiri.
 - `verifyClientFinished` mengecek client Finished terhadap transcript. `verifyClientCertFlight` dan `verifyClientAuthFlight` mengecek Certificate dan CertificateVerify client saat `request_client_cert` aktif.
 - `closeNotify` dan `encryptedAlert` membangun alert keluar.
 
@@ -106,10 +108,10 @@ Menyimpan application key, client handshake key, client Finished key, dan tiga n
 
 1. `config.validate()`, tanpa I/O.
 2. Baca kedua file PEM (`std.Io.Dir.cwd().readFileAlloc`, maksimal 1 MiB). File tidak ada, direktori, file terlalu besar, dan file tidak terbaca masing-masing punya error sendiri, untuk cert dan untuk key.
-3. `pemToDer`, salin DER sertifikat ke slice milik sendiri.
+3. Decode setiap blok `CERTIFICATE` (`pem.nextBlock`, `pemToDer`): yang pertama end-entity, sisanya intermediate-nya. Keduanya disimpan sebagai slice milik sendiri. Total melewati `cert_list.MAX_CHAIN_DER` (8 KiB) adalah `Tlz_Context_CertificateChainTooLarge`.
 4. Lewatkan sertifikat ke `der_guard.isSafeCertificate`, parse, lalu pilih pemuat kunci dari `pub_key_algo`: ECDSA lewat `ecdsaScalarFromSec1`, Ed25519 lewat `ed25519SeedFromPkcs8`, RSA lewat `RsaPrivateKey.fromDer` (PKCS#1 atau PKCS#8 menurut label PEM), ditolak jika di bawah RSA-2048 dengan `Tlz_Context_RsaKeyTooSmall`.
 
-`handshakeOptions(ephemeral_secret, server_random, pss_salt)` mengisi `HandshakeOptions` dari context dan random per koneksi. `allowsTls13` dan `allowsTls12` membaca rentang versi. `deinit` membebaskan DER sertifikat.
+`handshakeOptions(ephemeral_secret, server_random, pss_salt)` mengisi `HandshakeOptions` dari context dan random per koneksi. `allowsTls13` dan `allowsTls12` membaca rentang versi. `deinit` membebaskan DER sertifikat dan intermediate-nya.
 
 ### validate
 
@@ -117,11 +119,15 @@ Menolak daftar curve atau cipher kosong, curve di luar {X25519, SECP256R1}, ciph
 
 ## crypto/pem.zig
 
-`pemToDer(out, pem)` men-decode base64 satu blok PEM (maksimal `MAX_PEM_BYTES` base64). `ecdsaScalarFromSec1` mengambil scalar privat 32 byte dari kunci EC SEC1. `ed25519SeedFromPkcs8` mengambil seed 32 byte setelah prefix PKCS#8 `04 22 04 20`.
+`nextBlock(pem, label, pos)` menelusuri blok dengan satu label. `pemToDer(out, pem)` men-decode base64 satu blok PEM (maksimal `MAX_PEM_BYTES` base64). `ecdsaScalarFromSec1` mengambil scalar privat 32 byte dari kunci EC SEC1. `ed25519SeedFromPkcs8` mengambil seed 32 byte setelah prefix PKCS#8 `04 22 04 20`.
 
 ## crypto/der_guard.zig dan crypto/DerReader.zig
 
 Pembaca DER sertifikat milik std tidak mengecek batas, jadi sertifikat terpotong dari peer bisa membuatnya membaca melewati ujung. `isSafeCertificate` menelusuri setiap elemen yang nanti dibaca std dan menolak sertifikat lebih dulu jika ada yang di luar batas. Setiap sertifikat dari peer atau dari file melewatinya sebelum std mem-parse. `DerReader.zig` adalah cursor kecil untuk dokumen kunci privat (tag, panjang pendek dan dua byte, magnitude INTEGER).
+
+## crypto/cert_list.zig
+
+`next(list, pos)` menelusuri sertifikat yang disimpan berurutan sebagai DER, bentuk penyimpanan intermediate. `MAX_CHAIN_DER` (8 KiB) membatasi end-entity ditambah intermediate-nya.
 
 ## crypto/rsa.zig, crypto/rsa/
 
@@ -252,7 +258,7 @@ Session server TLS yang bisa dilanjutkan, digerakkan satu worker untuk banyak ko
 - TLS 1.3: `hello` memanggil `serverHandshake` dan mengirim flight, `finished` memverifikasi client Finished, `established` membuka application data. Hello tanpa key share yang bisa dipakai mendapat HelloRetryRequest dulu (`retry`), dan ChangeCipherSpec sebelum hello kedua dilewati (RFC 8446 D.4).
 - TLS 1.2: untuk client yang hanya 1.2, atau context yang dibatasi ke 1.2, `hello` memanggil `Server12.serverFlight1`, `key_exchange` menyimpan ClientKeyExchange, `finished_12` memanggil `Server12.serverFinish`. Jalur ini butuh kunci ECDSA P-256 dan context yang mengizinkan 1.2.
 
-Hello yang ditolak mendapat alert sesuai kondisinya (`alertRecordForError`). `outcome` bernilai `PEER_CLOSED` saat peer mengirim alert, jadi plaintext sebelumnya tetap dilayani. `Session.sealedLen` menghitung ukuran buffer untuk kedua versi: record TLS 1.2 memakan 29 byte, TLS 1.3 22 byte.
+Hello yang ditolak mendapat alert sesuai kondisinya (`alertRecordForError`). `outcome` bernilai `PEER_CLOSED` saat peer mengirim alert, jadi plaintext sebelumnya tetap dilayani. `Session.sealedLen` menghitung ukuran buffer untuk kedua versi: record TLS 1.2 memakan 29 byte, TLS 1.3 22 byte, ditambah satu record KeyUpdate yang bisa mendahului data.
 
 ### src/zix/multiplexers/tls_conn.zig
 
