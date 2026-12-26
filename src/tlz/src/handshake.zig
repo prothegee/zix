@@ -59,6 +59,9 @@ fn parseClientHelloInner(bytes: []const u8) Inner!ClientHello {
     const legacy_version = try reader.readU16();
     const random = try reader.readBytes(32);
     const session_id_len = try reader.readU8();
+    // A longer id is never legal, and the server echoes it into fixed buffers.
+    if (session_id_len > MAX_SESSION_ID_LEN) return Error.Tlz_Handshake_IllegalParameter;
+
     const session_id = try reader.readBytes(session_id_len);
 
     const cipher_suites_len = try reader.readU16();
@@ -233,6 +236,9 @@ pub const Error = error{
 /// legacy_version on the wire (RFC 8446 4.1.2): TLS 1.2 in the record and hello.
 pub const VERSION_TLS_1_2: u16 = 0x0303;
 
+/// legacy_session_id ceiling in bytes (RFC 8446 4.1.2).
+pub const MAX_SESSION_ID_LEN: usize = 32;
+
 /// TLS 1.3, carried only in supported_versions (RFC 8446 4.2.1).
 pub const VERSION_TLS_1_3: u16 = 0x0304;
 
@@ -283,7 +289,8 @@ pub const Outcome = union(enum) {
 ///
 /// Return:
 /// - ParseResult.ok (slices are views into `bytes`)
-/// - ParseResult.alert ILLEGAL_PARAMETER on a wrong type or a bad compression list
+/// - ParseResult.alert ILLEGAL_PARAMETER on a wrong type, a session id past
+///   MAX_SESSION_ID_LEN, or a bad compression list
 /// - ParseResult.alert DECODE_ERROR on truncated input
 pub fn parseClientHello(bytes: []const u8) ParseResult {
     const hello = parseClientHelloInner(bytes) catch |err| return .{
@@ -340,12 +347,15 @@ pub fn negotiate(
 ///
 /// Return:
 /// - []const u8 (the wire message, a view into `buf`)
+/// - empty when session_id is past MAX_SESSION_ID_LEN
 pub fn serializeServerHello(
     buf: []u8,
     random: []const u8,
     session_id: []const u8,
     params: ServerHelloParams,
 ) []const u8 {
+    if (session_id.len > MAX_SESSION_ID_LEN) return buf[0..0];
+
     var writer: Writer = .{ .buf = buf };
     const header = writeServerHelloHead(&writer, random, session_id, params.cipher);
 
@@ -379,12 +389,15 @@ pub fn serializeServerHello(
 ///
 /// Return:
 /// - []const u8 (the wire message, a view into `buf`)
+/// - empty when session_id is past MAX_SESSION_ID_LEN
 pub fn serializeHelloRetryRequest(
     buf: []u8,
     session_id: []const u8,
     cipher: CipherSuite,
     group: NamedGroup,
 ) []const u8 {
+    if (session_id.len > MAX_SESSION_ID_LEN) return buf[0..0];
+
     var writer: Writer = .{ .buf = buf };
     const header = writeServerHelloHead(
         &writer,
@@ -457,6 +470,27 @@ fn writeTestHelloHead(writer: *Writer) usize {
     writer.writeU8(0);
 
     return header;
+}
+
+/// A ClientHello whose legacy_session_id is `session_id_len` bytes of 0x5A, with an
+/// empty extensions block.
+fn testHelloWithSessionId(buf: []u8, session_id_len: usize) []const u8 {
+    var writer: Writer = .{ .buf = buf };
+    writer.writeU8(@intFromEnum(HandshakeType.CLIENT_HELLO));
+    const header = writer.placeU24();
+
+    writer.writeU16(VERSION_TLS_1_2);
+    writer.writeBytes(&std.mem.zeroes([32]u8));
+    writer.writeU8(@intCast(session_id_len));
+    for (0..session_id_len) |_| writer.writeU8(0x5A);
+    writer.writeU16(2);
+    writer.writeU16(@intFromEnum(CipherSuite.AES_128_GCM_SHA256));
+    writer.writeU8(1);
+    writer.writeU8(0);
+    writer.writeU16(0);
+    writer.patchU24(header);
+
+    return writer.slice();
 }
 
 test "tlz: handshake, RFC 8448 ClientHello parses" {
@@ -660,5 +694,51 @@ test "tlz: handshake, ClientHello without TLS 1.3 negotiates legacy_version" {
 
     try std.testing.expect(!hello.offers_tls13);
     try std.testing.expect(negotiate(&hello, &.{}, &SERVER_GROUP_PREFS) == .legacy_version);
+}
+
+test "tlz: handshake, session id of MAX_SESSION_ID_LEN parses" {
+    var buf: [512]u8 = undefined;
+
+    const parsed = parseClientHello(testHelloWithSessionId(&buf, MAX_SESSION_ID_LEN));
+
+    try std.testing.expect(parsed == .ok);
+    try std.testing.expectEqual(MAX_SESSION_ID_LEN, parsed.ok.session_id.len);
+}
+
+test "tlz: handshake, session id of MAX_SESSION_ID_LEN is echoed in the ServerHello" {
+    var hello_buf: [512]u8 = undefined;
+    const hello = parseClientHello(testHelloWithSessionId(&hello_buf, MAX_SESSION_ID_LEN)).ok;
+    const random: [32]u8 = @splat(0x11);
+    const key_exchange: [32]u8 = @splat(0x22);
+    var buf: [256]u8 = undefined;
+
+    const server_hello = serializeServerHello(&buf, &random, hello.session_id, .{
+        .cipher = .AES_128_GCM_SHA256,
+        .group = .X25519,
+        .key_exchange = &key_exchange,
+    });
+    // type(1) + length(3) + legacy_version(2) + random(32), then the id length byte
+    const echoed = server_hello[39..][0..MAX_SESSION_ID_LEN];
+
+    try std.testing.expectEqual(@as(u8, MAX_SESSION_ID_LEN), server_hello[38]);
+    try std.testing.expectEqualSlices(u8, hello.session_id, echoed);
+}
+
+test "tlz: handshake, session id past MAX_SESSION_ID_LEN is illegal_parameter" {
+    var buf: [512]u8 = undefined;
+
+    const parsed = parseClientHello(testHelloWithSessionId(&buf, MAX_SESSION_ID_LEN + 1));
+
+    try std.testing.expect(parsed == .alert);
+    try std.testing.expectEqual(Alert.ILLEGAL_PARAMETER, parsed.alert);
+}
+
+test "tlz: handshake, session id of 255 bytes is illegal_parameter" {
+    var buf: [512]u8 = undefined;
+
+    const parsed = parseClientHello(testHelloWithSessionId(&buf, 255));
+
+    try std.testing.expect(parsed == .alert);
+    try std.testing.expectEqual(Alert.ILLEGAL_PARAMETER, parsed.alert);
 }
 
