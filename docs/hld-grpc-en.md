@@ -320,11 +320,11 @@ When the handler calls `res.finish(status, msg)` without sending any data, the s
 
 | Model | Accept threads | Connection dispatch | Notes |
 | :- | :- | :- | :- |
-| `.ASYNC` | 1 | `io.async()` per connection | preferred for unbounded or long-lived streams |
+| `.ASYNC` | any free worker | `workers` workers, idle connections parked in `ConnPark` (epoll or kqueue) | portable, a server-streaming call holds its worker until it ends |
 | `.EPOLL` | per worker | multiplexed event loop (Linux only) | highest throughput, see below |
 | `.URING` | per worker | multiplexed io_uring loop (Linux only) | same shape as `.EPOLL`, completion-based |
 
-All three models are ported. `.EPOLL` and `.URING` run on Linux only: off Linux, `run()` returns `ZixHttp2_GrpcServer_DispatchModel_NotSupported` before anything is bound. Both drive the multiplexed path under `mux/`. `.URING` has no fallback to `.EPOLL`: a kernel without io_uring ends the run with `ZixHttp2_GrpcServer_UringSetupFailed`.
+All three models are ported. `.EPOLL` and `.URING` run on Linux only: off Linux, `run()` returns `ZixHttp2_GrpcServer_DispatchModel_NotSupported` before anything is bound. All three drive the multiplexed path under `mux/`. `.ASYNC` runs `workers` workers (0 = cpu count) that share one listener and one `ConnPark`: an idle connection holds no thread, a failed accept is logged at WARN and never ends the server (out of descriptors or memory, the next accept waits 10 ms), and canceling `run()` shuts every open connection down, then returns without an error. `ConnPark` has no Windows backend yet. `.URING` has no fallback to `.EPOLL`: a kernel without io_uring ends the run with `ZixHttp2_GrpcServer_UringSetupFailed`.
 
 `.URING` is the same shared-nothing multiplexed design on the io_uring ring: completion-based instead of readiness-based, `workers` workers (0 = cpu_count), Linux-only.
 
@@ -332,10 +332,10 @@ All three models are ported. `.EPOLL` and `.URING` run on Linux only: off Linux,
 
 `.EPOLL` does not park one thread per connection. It runs `workers` worker threads (0 = cpu count), each owning a private `SO_REUSEPORT` listener, its own epoll instance, and a private fd-indexed connection table. The kernel load-balances new connections across the per-worker listeners, so there is no accept thread, no shared queue, and no cross-thread fd handoff. One worker drives many non-blocking connections through a resumable HTTP/2 state machine (`MuxConn`), so concurrency is bounded by connection count, not by thread count. Each worker's `epoll_wait` drains up to `EPOLL_MAX_EVENTS` (512) ready events per call (ADR-032). The low-level design is in `lld-grpc-en.md`.
 
-Two consequences differ from `.ASYNC`:
+These hold for every model:
 
-- `workers` is the multiplexing worker count for `.EPOLL` (the optimal value is around cpu count). Oversubscribing it only adds scheduler churn.
-- Every route, including server-streaming, is dispatched inline on the worker (no per-stream thread). A streaming handler runs on the event loop, so it must be bounded - a long-running or unbounded stream blocks the other connections on that worker. Use `.ASYNC` for unbounded streaming, where the per-stream thread spawn still applies to server-streaming routes.
+- `workers` is the worker count of every model (the optimal value is around cpu count). Oversubscribing it only adds scheduler churn.
+- Every route, including server-streaming, is dispatched inline on the worker (no per-stream thread). Under `.EPOLL` and `.URING` a long-running or unbounded stream blocks the other connections on that worker. Under `.ASYNC` it holds its worker and the other calls of its connection, so set `workers` above the number of streams expected open at once.
 - Server-streaming replies coalesce many gRPC messages into each HTTP/2 DATA frame (up to the 16 KiB default max frame size) instead of one frame per message, so a chatty stream costs far fewer frames on the wire and far less per-frame parsing on the client. See the LLD for the mechanism.
 
 The advertised `max_streams` must be at least the client's concurrent-stream count. A client (for example a benchmark with 100 parallel streams per connection) opens streams optimistically before it sees the server SETTINGS, and any beyond `max_streams` are answered with `REFUSED_STREAM`.
@@ -345,9 +345,9 @@ The advertised `max_streams` must be at least the client's concurrent-stream cou
 ```mermaid
 flowchart TD
     A[GrpcServer.run] --> B{dispatch_model}
-    B -->|ASYNC| C[single accept thread\nio.async per conn]
+    B -->|ASYNC| AS[workers workers\nshared listener\n+ ConnPark for idle conns]
     B -->|EPOLL| EP[N workers\nSO_REUSEPORT listener\n+ epoll each]
-    C --> F[serveConn blocking]
+    AS --> MX
     D --> F
     E --> F
     EP --> MX[process.onReadable\nresumable per-conn state]

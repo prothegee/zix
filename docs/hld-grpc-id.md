@@ -320,11 +320,11 @@ Saat handler memanggil `res.finish(status, msg)` tanpa mengirim data apa pun, se
 
 | Model | Accept thread | Dispatch koneksi | Catatan |
 | :- | :- | :- | :- |
-| `.ASYNC` | 1 | `io.async()` per koneksi | direkomendasikan untuk stream tak terbatas atau berumur panjang |
+| `.ASYNC` | worker mana pun yang bebas | `workers` worker, koneksi idle diparkir di `ConnPark` (epoll atau kqueue) | portabel, panggilan server-streaming memegang worker-nya sampai selesai |
 | `.EPOLL` | per worker | event loop multiplex (hanya Linux) | throughput tertinggi, lihat di bawah |
 | `.URING` | per worker | loop io_uring multiplex (hanya Linux) | bentuk sama dengan `.EPOLL`, berbasis completion |
 
-Ketiga model sudah di-port. `.EPOLL` dan `.URING` hanya berjalan di Linux: di luar Linux, `run()` mengembalikan `ZixHttp2_GrpcServer_DispatchModel_NotSupported` sebelum apa pun di-bind. Keduanya menjalankan jalur multiplex di bawah `mux/`. `.URING` tidak punya fallback ke `.EPOLL`: kernel tanpa io_uring mengakhiri run dengan `ZixHttp2_GrpcServer_UringSetupFailed`.
+Ketiga model sudah di-port. `.EPOLL` dan `.URING` hanya berjalan di Linux: di luar Linux, `run()` mengembalikan `ZixHttp2_GrpcServer_DispatchModel_NotSupported` sebelum apa pun di-bind. Ketiganya menjalankan jalur multiplex di bawah `mux/`. `.ASYNC` menjalankan `workers` worker (0 = jumlah cpu) yang berbagi satu listener dan satu `ConnPark`: koneksi idle tidak memegang thread, accept yang gagal dicatat di WARN dan tidak pernah menghentikan server (saat descriptor atau memori habis, accept berikutnya menunggu 10 ms), dan meng-cancel `run()` menutup setiap koneksi terbuka, lalu kembali tanpa error. `ConnPark` belum punya backend Windows. `.URING` tidak punya fallback ke `.EPOLL`: kernel tanpa io_uring mengakhiri run dengan `ZixHttp2_GrpcServer_UringSetupFailed`.
 
 `.URING` adalah desain multiplex shared-nothing yang sama di atas ring io_uring: berbasis completion, bukan readiness, `workers` worker (0 = cpu_count), hanya Linux.
 
@@ -332,10 +332,10 @@ Ketiga model sudah di-port. `.EPOLL` dan `.URING` hanya berjalan di Linux: di lu
 
 `.EPOLL` tidak memarkir satu thread per koneksi. Ia menjalankan `workers` thread worker (0 = jumlah cpu), masing-masing memiliki listener `SO_REUSEPORT` privat, instance epoll sendiri, dan tabel koneksi privat ber-indeks fd. Kernel menyeimbangkan koneksi baru ke listener tiap worker, jadi tidak ada accept thread, tidak ada antrian bersama, dan tidak ada handoff fd lintas-thread. Satu worker menjalankan banyak koneksi non-blocking melalui state machine HTTP/2 yang resumable (`MuxConn`), sehingga konkurensi dibatasi oleh jumlah koneksi, bukan jumlah thread. `epoll_wait` tiap worker menguras hingga `EPOLL_MAX_EVENTS` (512) event siap per pemanggilan (ADR-032). Desain tingkat rendahnya ada di `lld-grpc-id.md`.
 
-Dua konsekuensi berbeda dari model lain:
+Hal berikut berlaku untuk semua model:
 
-- `workers` adalah jumlah worker multiplex untuk `.EPOLL` (nilai optimal sekitar jumlah cpu). Memberi nilai terlalu besar hanya menambah churn scheduler.
-- Setiap route, termasuk server-streaming, di-dispatch inline pada worker (tanpa thread per stream). Handler streaming berjalan di event loop, jadi harus terbatas - stream yang berjalan lama atau tak terbatas memblokir koneksi lain pada worker itu. Gunakan `.ASYNC` untuk streaming tak terbatas, tempat spawn thread per stream tetap berlaku untuk route server-streaming.
+- `workers` adalah jumlah worker di semua model (nilai optimal sekitar jumlah cpu). Memberi nilai terlalu besar hanya menambah churn scheduler.
+- Setiap route, termasuk server-streaming, di-dispatch inline pada worker (tanpa thread per stream). Pada `.EPOLL` dan `.URING`, stream yang berjalan lama atau tak terbatas memblokir koneksi lain pada worker itu. Pada `.ASYNC`, stream itu memegang worker-nya dan panggilan lain di koneksinya, jadi setel `workers` di atas jumlah stream yang diperkirakan terbuka bersamaan.
 - Reply server-streaming memadatkan banyak pesan gRPC ke tiap DATA frame HTTP/2 (hingga max frame size default 16 KiB) alih-alih satu frame per pesan, jadi stream yang banyak-pesan memakai jauh lebih sedikit frame di wire dan jauh lebih sedikit parsing per-frame di klien. Lihat LLD untuk mekanismenya.
 
 `max_streams` yang diiklankan harus minimal sebanyak jumlah stream konkuren client. Sebuah client (misalnya benchmark dengan 100 stream paralel per koneksi) membuka stream secara optimistis sebelum melihat SETTINGS server, dan yang melebihi `max_streams` dijawab dengan `REFUSED_STREAM`.
@@ -345,9 +345,9 @@ Dua konsekuensi berbeda dari model lain:
 ```mermaid
 flowchart TD
     A[GrpcServer.run] --> B{dispatch_model}
-    B -->|ASYNC| C[single accept thread\nio.async per conn]
+    B -->|ASYNC| AS[workers workers\nshared listener\n+ ConnPark for idle conns]
     B -->|EPOLL| EP[N workers\nlistener SO_REUSEPORT\n+ epoll masing-masing]
-    C --> F[serveConn blocking]
+    AS --> MX
     D --> F
     E --> F
     EP --> MX[process.onReadable\nstate per-conn resumable]

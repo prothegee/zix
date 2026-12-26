@@ -2,7 +2,7 @@
 
 Detail implementasi internal. Untuk rasional desain lihat [`docs/hld-grpc-id.md`](hld-grpc-id.md) dan ADR-031.
 
-Model blocking (`.ASYNC`) memakai satu jalur koneksi (`serve.serveConn` -> `serveLoop`). Model multiplex (`.EPOLL`, `.URING`) memakai jalur terpisah yang non-blocking di bawah `mux/` (`process.onReadable`, `process.processRing`). `dispatch/epoll.zig` dan `dispatch/uring.zig` yang menjalankannya.
+Jalur koneksi blocking (`serve.serveConn` -> `serveLoop`) publik sebagai `zix.Grpc.serveConn`, untuk pemanggil yang menjalankan accept loop sendiri. Ketiga model (`.ASYNC`, `.EPOLL`, `.URING`) memakai jalur terpisah yang non-blocking di bawah `mux/` (`process.onReadable`, `process.processRing`). `dispatch/async.zig`, `dispatch/epoll.zig`, dan `dispatch/uring.zig` yang menjalankannya.
 
 Setiap fungsi internal yang bergantung pada tabel route di bawah ini tetap menerima `comptime RouterType: type` (ADR-063), bukan `handler: HandlerFn` runtime yang diratakan seperti padanan Http2. Ini disengaja: engine membaca `Route.is_server_streaming` dari `RouterType.route_slice` sebelum memanggil handler, untuk memilih dispatch sync-inline vs task-spawn, dan pointer `HandlerFn` polos tidak bisa membawa metadata itu. Lihat bagian Pola Handler di `docs/hld-grpc-id.md` untuk biaya terukur kehilangan metadata itu.
 
@@ -333,14 +333,29 @@ Hanya fungsi. `init(comptime RouterType, config)` mengembalikan `GrpcServer(Rout
 1. `config.port == 0` -> `ZixHttp2_GrpcServer_PortNotConfigured`.
 2. model dispatch: `.ASYNC` berjalan di semua platform, `.EPOLL` dan `.URING` berjalan di Linux. `.EPOLL` / `.URING` di luar Linux, `.IOCP`, dan `.KQUEUE` -> `ZixHttp2_GrpcServer_DispatchModel_NotSupported`.
 3. `run(RouterType, config)` milik model itu. Error-nya diterjemahkan ke set server:
-   - `dispatchError` (`.ASYNC`): `ResolveFailed`, `ListenFailed`, `AcceptFailed` tetap bernama sama.
+   - `dispatchError` (`.ASYNC`): `ResolveFailed` dan `ListenFailed` tetap bernama sama, `SetupFailed` -> `ZixHttp2_GrpcServer_AsyncSetupFailed`.
    - `dispatchEpollError` / `dispatchUringError`: `ResolveFailed` dan `ListenFailed` tetap bernama sama. `OutOfMemory`, `SpawnFailed`, `SetupFailed`, `Unsupported` (dan `WaitFailed` untuk `.URING`) -> `ZixHttp2_GrpcServer_EpollSetupFailed` / `UringSetupFailed`.
 
 ### dispatch/async.zig
 
-`run(comptime RouterType, config) Error!void` me-resolve `config.ip`, listen dengan `reuse_address` dan `config.kernel_backlog`, mencatat satu baris `listening on` lewat `log.logSystem`, lalu accept terus-menerus. Tiap koneksi masuk ke `io.async(ConnEntry(RouterType).serveOne, ...)`. `ConnEntry` mengikat Router comptime, karena `io.async` menerima fungsi biasa.
+```
+run():
+  1. resolve + listen (reuse_address = true, kernel_backlog)
+  2. park the listener in ConnPark (token 0)
+  3. start `workers` tasks with group.concurrent, or serve on this thread when the io has no concurrency
+  4. wait for a cancel
+  5. ConnRegistry.shutdownAll, cancel the tasks, free what is left
 
-`serveOne` memasang response cache thread pool ini (`installCache`, ukurannya dari `effectiveCacheEntries` milik cache http2), menjalankan `serve.serveConn`, lalu menutup stream dan melepas cache. `ConnectionAborted` dilewati, kegagalan accept lainnya mengakhiri loop dengan `AcceptFailed`.
+worker (per-worker response cache):
+  token = park.wait(250 ms)
+    listener   -> accept one: non-blocking fd, TCP_NODELAY, MuxConn.init,
+                  ConnEntry into ConnRegistry, park it, rearm the listener
+    connection -> process.onReadable(RouterType, conn)
+                    keep_alive -> rearm
+                    close      -> deregister, MuxConn.deinit, close, free the entry
+```
+
+`Worker(RouterType)` mengikat Router comptime, karena task group menerima fungsi biasa. `ConnRegistry` adalah linked list lewat record `ConnEntry` (fd plus `MuxConn`). Error accept dipetakan ke satu aksi: `Canceled` dan `SocketNotListening` menghentikan server, tabel descriptor penuh atau memori habis menunggu 10 ms, selain itu dicoba lagi. Pembuatan `ConnPark` atau wait yang gagal mengakhiri run dengan `ZixHttp2_GrpcAsync_SetupFailed`.
 
 ### log.zig
 

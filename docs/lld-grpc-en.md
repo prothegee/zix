@@ -2,7 +2,7 @@
 
 Internal implementation details. For design rationale see [`docs/hld-grpc-en.md`](hld-grpc-en.md) and ADR-031.
 
-The blocking model (`.ASYNC`) uses one connection path (`serve.serveConn` -> `serveLoop`). The multiplexed models (`.EPOLL`, `.URING`) use a separate, non-blocking path under `mux/` (`process.onReadable`, `process.processRing`). `dispatch/epoll.zig` and `dispatch/uring.zig` drive it.
+The blocking connection path (`serve.serveConn` -> `serveLoop`) is public as `zix.Grpc.serveConn`, for a caller that runs its own accept loop. The three models (`.ASYNC`, `.EPOLL`, `.URING`) use a separate, non-blocking path under `mux/` (`process.onReadable`, `process.processRing`). `dispatch/async.zig`, `dispatch/epoll.zig`, and `dispatch/uring.zig` drive it.
 
 Every route-table-dependent internal function below still takes `comptime RouterType: type` (ADR-063), not a flattened runtime `handler: HandlerFn` like Http2's equivalents. This is deliberate: the engine reads `Route.is_server_streaming` off `RouterType.route_slice` before invoking the handler, to pick sync-inline vs task-spawn dispatch, and a bare `HandlerFn` pointer cannot carry that metadata. See `docs/hld-grpc-en.md`'s Handler Pattern section for the measured cost of losing it.
 
@@ -333,14 +333,29 @@ Functions only. `init(comptime RouterType, config)` returns `GrpcServer(RouterTy
 1. `config.port == 0` -> `ZixHttp2_GrpcServer_PortNotConfigured`.
 2. the dispatch model: `.ASYNC` runs everywhere, `.EPOLL` and `.URING` run on Linux. `.EPOLL` / `.URING` off Linux, `.IOCP`, and `.KQUEUE` -> `ZixHttp2_GrpcServer_DispatchModel_NotSupported`.
 3. the model's `run(RouterType, config)`. Its errors are translated into the server set:
-   - `dispatchError` (`.ASYNC`): `ResolveFailed`, `ListenFailed`, `AcceptFailed` keep their names.
+   - `dispatchError` (`.ASYNC`): `ResolveFailed` and `ListenFailed` keep their names, `SetupFailed` -> `ZixHttp2_GrpcServer_AsyncSetupFailed`.
    - `dispatchEpollError` / `dispatchUringError`: `ResolveFailed` and `ListenFailed` keep their names. `OutOfMemory`, `SpawnFailed`, `SetupFailed`, `Unsupported` (and `WaitFailed` for `.URING`) -> `ZixHttp2_GrpcServer_EpollSetupFailed` / `UringSetupFailed`.
 
 ### dispatch/async.zig
 
-`run(comptime RouterType, config) Error!void` resolves `config.ip`, listens with `reuse_address` and `config.kernel_backlog`, logs one `listening on` line through `log.logSystem`, then accepts forever. Each connection goes to `io.async(ConnEntry(RouterType).serveOne, ...)`. `ConnEntry` binds the comptime Router, since `io.async` takes a plain function.
+```
+run():
+  1. resolve + listen (reuse_address = true, kernel_backlog)
+  2. park the listener in ConnPark (token 0)
+  3. start `workers` tasks with group.concurrent, or serve on this thread when the io has no concurrency
+  4. wait for a cancel
+  5. ConnRegistry.shutdownAll, cancel the tasks, free what is left
 
-`serveOne` installs this pool thread's response cache (`installCache`, sized by `effectiveCacheEntries` from the http2 cache), runs `serve.serveConn`, then closes the stream and releases the cache. `ConnectionAborted` is skipped, any other accept failure ends the loop with `AcceptFailed`.
+worker (per-worker response cache):
+  token = park.wait(250 ms)
+    listener   -> accept one: non-blocking fd, TCP_NODELAY, MuxConn.init,
+                  ConnEntry into ConnRegistry, park it, rearm the listener
+    connection -> process.onReadable(RouterType, conn)
+                    keep_alive -> rearm
+                    close      -> deregister, MuxConn.deinit, close, free the entry
+```
+
+`Worker(RouterType)` binds the comptime Router, since a group task takes a plain function. `ConnRegistry` is a linked list through the `ConnEntry` records (fd plus `MuxConn`). An accept error maps to one action: `Canceled` and `SocketNotListening` stop the server, a full descriptor table or no memory waits 10 ms, anything else retries. `ConnPark` creation or a failed wait ends the run with `ZixHttp2_GrpcAsync_SetupFailed`.
 
 ### log.zig
 
