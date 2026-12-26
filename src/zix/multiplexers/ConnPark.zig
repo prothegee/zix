@@ -64,9 +64,21 @@ const BACKEND: Backend = switch (builtin.target.os.tag) {
     else => .NONE,
 };
 
-fn epollArm(self: *const Self, op: u32, fd: std.posix.fd_t, token: usize) Error!void {
+/// Wake on incoming bytes or a peer hangup.
+const EPOLL_READABLE: u32 = linux.EPOLL.IN | linux.EPOLL.RDHUP;
+
+/// Wake on room to write alone. A peer that half closed would keep waking it.
+const EPOLL_WRITABLE: u32 = linux.EPOLL.OUT;
+
+fn epollArm(
+    self: *const Self,
+    op: u32,
+    fd: std.posix.fd_t,
+    interest: u32,
+    token: usize,
+) Error!void {
     var event: linux.epoll_event = .{
-        .events = linux.EPOLL.IN | linux.EPOLL.RDHUP | linux.EPOLL.ONESHOT,
+        .events = interest | linux.EPOLL.ONESHOT,
         .data = .{ .u64 = token },
     };
     const rc = linux.epoll_ctl(self.queue_fd, op, fd, &event);
@@ -85,10 +97,15 @@ fn epollWait(self: *const Self, timeout_ms: u31) Error!?usize {
     };
 }
 
-fn kqueueArm(self: *const Self, fd: std.posix.fd_t, token: usize) Error!void {
+fn kqueueArm(
+    self: *const Self,
+    fd: std.posix.fd_t,
+    filter: @FieldType(std.c.Kevent, "filter"),
+    token: usize,
+) Error!void {
     var change = std.mem.zeroes(std.c.Kevent);
     change.ident = @intCast(fd);
-    change.filter = std.c.EVFILT.READ;
+    change.filter = filter;
     change.flags = std.c.EV.ADD | std.c.EV.ONESHOT;
     change.udata = token;
 
@@ -178,8 +195,8 @@ pub fn deinit(self: *Self) void {
 /// - Error.ZixMultiplexers_ConnPark_WatchFailed, the caller keeps the socket
 pub fn watch(self: *const Self, fd: std.posix.fd_t, token: usize) Error!void {
     return switch (comptime BACKEND) {
-        .EPOLL => self.epollArm(linux.EPOLL.CTL_ADD, fd, token),
-        .KQUEUE => self.kqueueArm(fd, token),
+        .EPOLL => self.epollArm(linux.EPOLL.CTL_ADD, fd, EPOLL_READABLE, token),
+        .KQUEUE => self.kqueueArm(fd, std.c.EVFILT.READ, token),
         .NONE => Error.ZixMultiplexers_ConnPark_Unsupported,
     };
 }
@@ -198,13 +215,34 @@ pub fn watch(self: *const Self, fd: std.posix.fd_t, token: usize) Error!void {
 /// - Error.ZixMultiplexers_ConnPark_WatchFailed, the caller keeps the socket
 pub fn rearm(self: *const Self, fd: std.posix.fd_t, token: usize) Error!void {
     return switch (comptime BACKEND) {
-        .EPOLL => self.epollArm(linux.EPOLL.CTL_MOD, fd, token),
-        .KQUEUE => self.kqueueArm(fd, token),
+        .EPOLL => self.epollArm(linux.EPOLL.CTL_MOD, fd, EPOLL_READABLE, token),
+        .KQUEUE => self.kqueueArm(fd, std.c.EVFILT.READ, token),
         .NONE => Error.ZixMultiplexers_ConnPark_Unsupported,
     };
 }
 
-/// Wait for one readable socket. A peer hangup counts as readable.
+/// Park a socket after wait reported it, until it takes bytes again.
+///
+/// Note:
+/// - Incoming bytes do not wake it. A peer that is gone does.
+/// - Another thread may own the socket before this call returns.
+///
+/// Param:
+/// fd - std.posix.fd_t (a socket that went through watch)
+/// token - usize (what wait returns for this socket)
+///
+/// Return:
+/// - void
+/// - Error.ZixMultiplexers_ConnPark_WatchFailed, the caller keeps the socket
+pub fn rearmWritable(self: *const Self, fd: std.posix.fd_t, token: usize) Error!void {
+    return switch (comptime BACKEND) {
+        .EPOLL => self.epollArm(linux.EPOLL.CTL_MOD, fd, EPOLL_WRITABLE, token),
+        .KQUEUE => self.kqueueArm(fd, std.c.EVFILT.WRITE, token),
+        .NONE => Error.ZixMultiplexers_ConnPark_Unsupported,
+    };
+}
+
+/// Wait for one ready socket. A peer hangup counts as readable.
 ///
 /// Param:
 /// timeout_ms - u31 (0 checks once and returns at once)
@@ -340,5 +378,53 @@ test "zix multiplexers: ConnPark, watch on a bad descriptor is WatchFailed" {
         Error.ZixMultiplexers_ConnPark_WatchFailed,
         park.watch(std.math.maxInt(i32), 7),
     );
+}
+
+test "zix multiplexers: ConnPark, rearmWritable wakes on room to write" {
+    if (comptime BACKEND == .NONE) return error.SkipZigTest;
+
+    var park = try Self.init();
+    defer park.deinit();
+
+    var fds: [2]std.posix.fd_t = undefined;
+    try pair.open(std.testing.io, &fds);
+    defer for (fds) |fd| testClose(fd);
+
+    try park.watch(fds[0], 7);
+    try testSend(fds[1]);
+    _ = try park.wait(1000);
+    try park.rearmWritable(fds[0], 9);
+
+    try std.testing.expectEqual(@as(?usize, 9), try park.wait(1000));
+}
+
+test "zix multiplexers: ConnPark, rearmWritable ignores incoming bytes on a full socket" {
+    if (comptime BACKEND != .EPOLL) return error.SkipZigTest;
+
+    var park = try Self.init();
+    defer park.deinit();
+
+    var fds: [2]std.posix.fd_t = undefined;
+    try pair.open(std.testing.io, &fds);
+    defer for (fds) |fd| testClose(fd);
+
+    try park.watch(fds[0], 7);
+    try testSend(fds[1]);
+    _ = try park.wait(1000);
+
+    // Fill the socket until the kernel takes no more.
+    const block: [4096]u8 = @splat(0);
+    while (linux.errno(linux.sendto(
+        fds[0],
+        &block,
+        block.len,
+        linux.MSG.DONTWAIT,
+        null,
+        0,
+    )) == .SUCCESS) {}
+
+    try park.rearmWritable(fds[0], 9);
+
+    try std.testing.expectEqual(@as(?usize, null), try park.wait(10));
 }
 
