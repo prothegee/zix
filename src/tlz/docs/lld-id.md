@@ -150,11 +150,15 @@ Aritmetika Montgomery constant-time untuk sign CRT: perkalian, square khusus, re
 
 ## client.zig, client/
 
-`start(opts, out)` membangun ClientHello dari `client_random`, `ephemeral_secret`, dan penawaran ALPN, lalu mengembalikan byte-nya ditambah `State`. `finish(state, server_flight, out)` membaca flight server, memverifikasi CertificateVerify terhadap sertifikat server, mengecek Finished server, dan mengembalikan `FinishResult { connection, client_finished, alpn, ... }`. `verifyServerCert` pada hasil itu menjalankan cek rantai dan hostname. `ClientConnection` adalah cermin `Connection` server (`writeAppData`, `readAppData`, `closeNotify`).
+`start(opts, out)` membangun ClientHello dari `client_random`, `ephemeral_secret`, nama server, dan penawaran ALPN, lalu mengembalikan byte-nya ditambah `State`. `finish(state, server_flight, out)` membaca flight server, memverifikasi CertificateVerify terhadap sertifikat server, mengecek Finished server, dan mengembalikan `FinishResult { connection, client_finished, alpn, ... }`. `verifyServerCert` pada hasil itu menjalankan cek rantai dan hostname. `ClientConnection` adalah cermin `Connection` server (`writeAppData`, `readAppData`, `closeNotify`).
 
 Flight boleh tersebar di berapa pun record, dengan atau tanpa ChangeCipherSpec (RFC 8446 5.1, D.4): tlz mengirim tiga, OpenSSL satu per message. `finish` mendekripsi sampai Finished server. Flight yang belum mencapainya adalah `Tlz_Client_Truncated` tanpa mengubah `state`, jadi pemanggil membaca satu record lagi lalu memanggil ulang. Message cacat di dalam record utuh adalah `Tlz_Client_Decode`. Flight terdekripsi paling besar 10 KiB.
 
 `readAppData` mengembalikan slice kosong untuk message NewSessionTicket, yang dikirim OpenSSL tepat setelah handshake. Client ini tidak pernah melakukan resumption.
+
+`server_name` dikirim sebagai SNI tanpa titik di akhirnya. Alamat IP tidak mengirim SNI (RFC 6066 3), nama kosong adalah `Tlz_Client_HostMissing`, nama di atas 253 byte adalah `Tlz_Client_HostTooLong`. ClientHello yang tidak muat di `out` adalah `Tlz_Client_OutputTooSmall`.
+
+CertificateVerify boleh `ecdsa_secp256r1_sha256`, `ed25519`, atau `rsa_pss_rsae_sha256` dengan kunci tepat 2048, 3072, atau 4096 bit. `rsa_pkcs1_sha256` ditawarkan hanya untuk signature di dalam sertifikat dan ditolak di CertificateVerify (RFC 8446 4.2.3).
 
 ## tls12/
 
