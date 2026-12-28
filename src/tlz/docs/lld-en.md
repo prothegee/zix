@@ -150,11 +150,15 @@ Constant-time Montgomery arithmetic for the CRT sign: multiply, a dedicated squa
 
 ## client.zig, client/
 
-`start(opts, out)` builds the ClientHello from `client_random`, `ephemeral_secret`, and the ALPN offer, and returns the bytes plus a `State`. `finish(state, server_flight, out)` reads the server flight, verifies the CertificateVerify against the server certificate, checks the server Finished, and returns `FinishResult { connection, client_finished, alpn, ... }`. `verifyServerCert` on the result runs the chain and hostname checks. `ClientConnection` mirrors the server `Connection` (`writeAppData`, `readAppData`, `closeNotify`).
+`start(opts, out)` builds the ClientHello from `client_random`, `ephemeral_secret`, the server name, and the ALPN offer, and returns the bytes plus a `State`. `finish(state, server_flight, out)` reads the server flight, verifies the CertificateVerify against the server certificate, checks the server Finished, and returns `FinishResult { connection, client_finished, alpn, ... }`. `verifyServerCert` on the result runs the chain and hostname checks. `ClientConnection` mirrors the server `Connection` (`writeAppData`, `readAppData`, `closeNotify`).
 
 The flight may span any number of records, with or without a ChangeCipherSpec (RFC 8446 5.1, D.4): tlz sends three, OpenSSL one per message. `finish` decrypts until the server Finished. A flight that does not reach it is `Tlz_Client_Truncated` with `state` untouched, so the caller reads one more record and calls again. A malformed message inside a whole record is `Tlz_Client_Decode`. The decrypted flight is at most 10 KiB.
 
 `readAppData` returns an empty slice for NewSessionTicket messages, which OpenSSL sends right after the handshake. This client never resumes.
+
+`server_name` goes out as SNI without its trailing dot. An IP address sends no SNI (RFC 6066 3), an empty name is `Tlz_Client_HostMissing`, one above 253 bytes is `Tlz_Client_HostTooLong`. A ClientHello that does not fit `out` is `Tlz_Client_OutputTooSmall`.
+
+The CertificateVerify may be `ecdsa_secp256r1_sha256`, `ed25519`, or `rsa_pss_rsae_sha256` with a key of exactly 2048, 3072, or 4096 bits. `rsa_pkcs1_sha256` is offered for signatures inside certificates only and refused in the CertificateVerify (RFC 8446 4.2.3).
 
 ## tls12/
 
