@@ -567,8 +567,9 @@ pub fn run(config: Config, handler: HandlerFn) Error!void {
 /// - Every open connection is shut down before runTls() returns, also one in the
 ///   middle of a request.
 /// - A failed accept is logged and never ends the server.
-/// - config.compress, config.response_cache, and config.handler_timeout_ms do not
-///   apply over TLS.
+/// - config.response_cache and config.handler_timeout_ms do not apply over TLS.
+/// - config.compress does: a body that mixes a secret with request input leaks
+///   through its size (BREACH), send that one with send(), not sendNegotiated().
 ///
 /// Param:
 /// config - Config (server configuration)
@@ -582,7 +583,6 @@ pub fn run(config: Config, handler: HandlerFn) Error!void {
 /// - Error.ZixHttp1_Async_SetupFailed when connections cannot be watched
 pub fn runTls(config: Config, handler: HandlerFn, ctx: *const tlz.Context) Error!void {
     var args = connArgs(config, handler);
-    args.compress = false;
     args.cache_response = false;
 
     return listenAndServe(config, args, ctx);
@@ -779,6 +779,18 @@ fn bigHandler(_: *Request, res: *Response, _: *Context) anyerror!void {
     try res.send(body);
 }
 
+/// Above compression_min_size, and one record when sent plain.
+const COMPRESS_BODY_LEN: usize = 4000;
+
+const GZIP_REQUEST =
+    "GET / HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n";
+
+fn compressHandler(req: *Request, res: *Response, _: *Context) anyerror!void {
+    const body: [COMPRESS_BODY_LEN]u8 = @splat('c');
+
+    try res.sendNegotiated(req, &body);
+}
+
 fn streamHandler(req: *Request, _: *Response, _: *Context) anyerror!void {
     writer.beginStream();
     try writer.writeAllFD(req.fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
@@ -829,6 +841,32 @@ fn testBigOverTls12(stream: std.Io.net.Stream) !usize {
     return body_len;
 }
 
+/// One TLS exchange on a fresh server: the whole answer of compressHandler.
+fn testCompressAnswer(compress_on: bool, request: []const u8, plain: []u8) ![]const u8 {
+    var server: TestServer = undefined;
+    try server.startTlsWith(compressHandler, compress_on);
+
+    const stream = try testConnect(server.port);
+    const answer = testTlsRequest(stream, request, plain);
+    stream.close(std.testing.io);
+    const stopped = server.stop();
+
+    try stopped;
+
+    return answer;
+}
+
+fn testTlsRequest(
+    stream: std.Io.net.Stream,
+    request: []const u8,
+    plain: []u8,
+) ![]const u8 {
+    var client = try TlsClient.connect(stream);
+    try client.send(request);
+
+    return client.recv(plain);
+}
+
 /// One server on its own io, so a limit or a leak stays inside the test.
 const TestServer = struct {
     threaded: std.Io.Threaded,
@@ -850,9 +888,14 @@ const TestServer = struct {
     }
 
     fn startTls(self: *TestServer, handler: HandlerFn) !void {
+        return self.startTlsWith(handler, false);
+    }
+
+    fn startTlsWith(self: *TestServer, handler: HandlerFn, compress_on: bool) !void {
         self.ctx = try testContext();
 
-        const config = try self.prepare(TEST_WORKERS, .unlimited);
+        var config = try self.prepare(TEST_WORKERS, .unlimited);
+        config.compress = compress_on;
         self.future = try self.threaded.io().concurrent(runTls, .{
             config,
             handler,
@@ -1294,6 +1337,34 @@ test "zix http1: async, busy TLS connections do not hold a new one" {
 
     try answer;
     try stopped;
+}
+
+test "zix http1: async, runTls compresses when compress is on" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    var plain: [tlz.MAX_PLAINTEXT + 1]u8 = undefined;
+    const answer = try testCompressAnswer(true, GZIP_REQUEST, &plain);
+
+    try std.testing.expect(std.mem.find(u8, answer, "Content-Encoding: gzip\r\n") != null);
+    try std.testing.expect(answer.len < COMPRESS_BODY_LEN);
+}
+
+test "zix http1: async, runTls sends a plain body when compress is off" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    var plain: [tlz.MAX_PLAINTEXT + 1]u8 = undefined;
+    const answer = try testCompressAnswer(false, GZIP_REQUEST, &plain);
+
+    try std.testing.expect(std.mem.find(u8, answer, "Content-Encoding") == null);
+}
+
+test "zix http1: async, runTls sends a plain body without Accept-Encoding" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    var plain: [tlz.MAX_PLAINTEXT + 1]u8 = undefined;
+    const answer = try testCompressAnswer(true, TLS_REQUEST, &plain);
+
+    try std.testing.expect(std.mem.find(u8, answer, "Content-Encoding") == null);
 }
 
 test "zix http1: async, runTls returns cleanly on cancel" {
