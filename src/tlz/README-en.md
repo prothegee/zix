@@ -109,7 +109,7 @@ try client.verifyServerCert(trust_anchor_der, "example.com", now_sec);
 // send client.client_finished, then use client.connection
 ```
 
-`server_name` is the SNI, none is sent when the field is not set. The server certificate may be ECDSA P-256, Ed25519, or RSA (2048, 3072, or 4096 bits). `verifyServerCert` is the trust step, always call it.
+`server_name` is the SNI, none is sent when the field is not set. The server certificate may be ECDSA P-256, Ed25519, or RSA (2048, 3072, or 4096 bits). `verifyServerCert` is the trust step, always call it: it follows the intermediates the server sent up to the root in `trust_anchor_der`.
 
 `tlz.Client12` is the TLS 1.2 client with the same `start` and `finish` shape.
 
