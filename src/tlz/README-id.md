@@ -96,6 +96,7 @@ var hello_buf: [512]u8 = undefined;
 const started = try tlz.Client.start(.{
     .client_random = client_random,
     .ephemeral_secret = ephemeral_secret,
+    .server_name = "example.com",
     .alpn = &.{.H2},
 }, &hello_buf);
 var state = started.state;
@@ -107,6 +108,8 @@ var client = try tlz.Client.finish(&state, server_flight, &finished_buf);
 try client.verifyServerCert(trust_anchor_der, "example.com", now_sec);
 // send client.client_finished, then use client.connection
 ```
+
+`server_name` adalah SNI, tidak dikirim jika field ini tidak diisi. Sertifikat server boleh ECDSA P-256, Ed25519, atau RSA (2048, 3072, atau 4096 bit). `verifyServerCert` adalah langkah trust, selalu panggil.
 
 `tlz.Client12` adalah client TLS 1.2 dengan bentuk `start` dan `finish` yang sama.
 
