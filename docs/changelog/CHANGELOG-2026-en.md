@@ -708,6 +708,10 @@ __**Fix:**__
       picks its certificate by name. The default sends none, an IP address sends none.
     - `start` returns `Tlz_Client_OutputTooSmall` when the ClientHello does not fit, and
       `Tlz_Client_HostMissing` or `Tlz_Client_HostTooLong` on a bad name.
+    - `verifyServerCert` follows the intermediates the server sent, in any order, up to the
+      trust anchor. A server certificate behind an intermediate was always refused before.
+    - `FinishResult.server_cert` is now `server_chain`, every certificate the server sent, at
+      most 8 KiB. A server certificate alone may be that large too (was 2 KiB).
 
 - `zix.Fix` Logon: a SenderCompID longer than 64 bytes was written past the session
   buffer. The Logon is now refused and the connection closes.
