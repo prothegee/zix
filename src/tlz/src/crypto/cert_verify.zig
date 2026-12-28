@@ -34,6 +34,7 @@
 
 const std = @import("std");
 const PathConstraints = @import("cert_verify/PathConstraints.zig");
+const cert_list = @import("cert_list.zig");
 const der_guard = @import("der_guard.zig");
 
 const Certificate = std.crypto.Certificate;
@@ -101,10 +102,31 @@ fn parseDer(der: []const u8) ParseError!Certificate.Parsed {
     return certificate.parse() catch |err| parseError(err);
 }
 
-fn pathConstraints(der: []const u8) Error!PathConstraints {
+fn pathConstraints(der: []const u8) ParseError!PathConstraints {
     return PathConstraints.parse(der) catch |err| switch (err) {
         error.Tlz_CertVerifyPathConstraints_Malformed => error.Tlz_CertVerify_Malformed,
     };
+}
+
+/// The first certificate of `list` whose subject is `issuer_name`. One that does not
+/// parse is passed over, a server may send certificates the path does not need.
+///
+/// Return:
+/// - []const u8 (the certificate DER, a view into `list`)
+/// - null when none matches
+fn findBySubject(list: []const u8, issuer_name: []const u8) ?[]const u8 {
+    var pos: usize = 0;
+    while (cert_list.next(list, &pos)) |der| {
+        const candidate = parseDer(der) catch |err| switch (err) {
+            error.Tlz_CertVerify_CertificateHasUnrecognizedObjectId,
+            error.Tlz_CertVerify_Malformed,
+            => continue,
+        };
+
+        if (std.mem.eql(u8, candidate.subject(), issuer_name)) return der;
+    }
+
+    return null;
 }
 
 /// Parse a dotted-quad IPv4 literal (e.g. "127.0.0.1").
@@ -171,6 +193,18 @@ pub const LinkError = ParseError || error{
     Tlz_CertVerify_UnsupportedSignatureScheme,
     Tlz_CertVerify_SignatureFailed,
 };
+
+/// The part of Error `verifyChain` and `verifySentChain` can return.
+pub const ChainError = LinkError || error{
+    Tlz_CertVerify_EmptyChain,
+    Tlz_CertVerify_IssuerNotCertificateAuthority,
+    Tlz_CertVerify_IssuerKeyUsageForbidsSigning,
+    Tlz_CertVerify_PathLenConstraintExceeded,
+    Tlz_CertVerify_UnrecognizedCriticalExtension,
+};
+
+/// The most certificates `verifySentChain` puts below the trust anchor.
+pub const MAX_PATH_CERTS: usize = 8;
 
 /// The part of Error `verifyCertHostname` and `verifyCertIdentity` can return.
 pub const HostError = ParseError || error{
@@ -300,7 +334,7 @@ pub fn verifyChain(
     chain_der: []const []const u8,
     trust_anchor_der: []const u8,
     now_sec: i64,
-) Error!void {
+) ChainError!void {
     if (chain_der.len == 0) return error.Tlz_CertVerify_EmptyChain;
 
     const anchor = try parseDer(trust_anchor_der);
@@ -330,6 +364,57 @@ pub fn verifyChain(
             return error.Tlz_CertVerify_UnrecognizedCriticalExtension;
         }
     }
+}
+
+/// Verify the certificates a server sent, as they came: the end-entity first, then
+/// intermediates in any order, possibly with extra ones (RFC 8446 4.4.2).
+///
+/// Note:
+/// - The path follows the issuer names up to the anchor, `verifyChain` then checks it.
+///   With two certificates of the same subject only the first is tried.
+/// - An end-entity the anchor issued directly is checked with `verifyCertChain`, so a
+///   self-signed server certificate can be its own anchor.
+///
+/// Param:
+/// sent_der - []const u8 (the certificates back to back)
+/// trust_anchor_der - []const u8 (the trusted root)
+/// now_sec - i64 (current UNIX time in seconds)
+///
+/// Return:
+/// - void on a valid path
+/// - error.Tlz_CertVerify_EmptyChain when `sent_der` holds no certificate
+/// - error.Tlz_CertVerify_CertificateIssuerMismatch when no path reaches the anchor
+/// - any ChainError of `verifyChain`
+pub fn verifySentChain(
+    sent_der: []const u8,
+    trust_anchor_der: []const u8,
+    now_sec: i64,
+) ChainError!void {
+    var pos: usize = 0;
+    const end_entity_der = cert_list.next(sent_der, &pos) orelse {
+        return error.Tlz_CertVerify_EmptyChain;
+    };
+    const intermediates = sent_der[pos..];
+    const anchor = try parseDer(trust_anchor_der);
+
+    var path: [MAX_PATH_CERTS][]const u8 = undefined;
+    path[0] = end_entity_der;
+    var top = try parseDer(end_entity_der);
+    var len: usize = 1;
+
+    while (!std.mem.eql(u8, top.issuer(), anchor.subject())) {
+        if (len == path.len) return error.Tlz_CertVerify_CertificateIssuerMismatch;
+
+        path[len] = findBySubject(intermediates, top.issuer()) orelse {
+            return error.Tlz_CertVerify_CertificateIssuerMismatch;
+        };
+        top = try parseDer(path[len]);
+        len += 1;
+    }
+
+    if (len == 1) return verifyCertChain(end_entity_der, trust_anchor_der, now_sec);
+
+    return verifyChain(path[0..len], trust_anchor_der, now_sec);
 }
 
 // --------------------------------------------------------- //
@@ -401,6 +486,14 @@ const EC_SCALAR_HEX =
 
 fn fixture(buf: *[512]u8, comptime hex: []const u8) ![]const u8 {
     return std.fmt.hexToBytes(buf, hex);
+}
+
+/// Decode certificates back to back into `buf`, as a server sends them.
+fn sentCerts(buf: []u8, comptime certs_hex: []const []const u8) ![]const u8 {
+    var len: usize = 0;
+    inline for (certs_hex) |hex| len += (try std.fmt.hexToBytes(buf[len..], hex)).len;
+
+    return buf[0..len];
 }
 
 test "tlz crypto: cert_verify, self-signed chain inside validity window passes" {
@@ -582,6 +675,96 @@ test "tlz crypto: cert_verify, garbage DER is malformed" {
     try std.testing.expectError(
         Error.Tlz_CertVerify_Malformed,
         verifyCertChain(&garbage, &garbage, NOW_SEC),
+    );
+}
+
+test "tlz crypto: cert_verify, sent chain with its intermediate validates" {
+    var sent_buf: [2048]u8 = undefined;
+    var root_buf: [512]u8 = undefined;
+    const sent = try sentCerts(&sent_buf, &.{ CHAIN_LEAF_HEX, CHAIN_INT_HEX });
+    const root = try fixture(&root_buf, CHAIN_ROOT_HEX);
+
+    try verifySentChain(sent, root, NOW_SEC);
+}
+
+test "tlz crypto: cert_verify, sent chain in another order validates" {
+    var sent_buf: [2048]u8 = undefined;
+    var root_buf: [512]u8 = undefined;
+    const sent = try sentCerts(&sent_buf, &.{
+        CHAIN_LEAF_HEX,
+        CHAIN_ROOT_HEX,
+        FIXTURE_CERT_HEX,
+        CHAIN_INT_HEX,
+    });
+    const root = try fixture(&root_buf, CHAIN_ROOT_HEX);
+
+    try verifySentChain(sent, root, NOW_SEC);
+}
+
+test "tlz crypto: cert_verify, sent chain without its intermediate is an issuer mismatch" {
+    var sent_buf: [2048]u8 = undefined;
+    var root_buf: [512]u8 = undefined;
+    const sent = try sentCerts(&sent_buf, &.{CHAIN_LEAF_HEX});
+    const root = try fixture(&root_buf, CHAIN_ROOT_HEX);
+
+    try std.testing.expectError(
+        Error.Tlz_CertVerify_CertificateIssuerMismatch,
+        verifySentChain(sent, root, NOW_SEC),
+    );
+}
+
+test "tlz crypto: cert_verify, sent chain to an untrusted root is an issuer mismatch" {
+    var sent_buf: [2048]u8 = undefined;
+    var anchor_buf: [512]u8 = undefined;
+    const sent = try sentCerts(&sent_buf, &.{ CHAIN_LEAF_HEX, CHAIN_INT_HEX, CHAIN_ROOT_HEX });
+    const anchor = try fixture(&anchor_buf, FIXTURE_CERT_HEX);
+
+    // The sent root names itself as issuer, so the walk must also end
+    try std.testing.expectError(
+        Error.Tlz_CertVerify_CertificateIssuerMismatch,
+        verifySentChain(sent, anchor, NOW_SEC),
+    );
+}
+
+test "tlz crypto: cert_verify, sent chain with a tampered intermediate fails the signature" {
+    var sent_buf: [2048]u8 = undefined;
+    var root_buf: [512]u8 = undefined;
+    const sent = try sentCerts(&sent_buf, &.{ CHAIN_LEAF_HEX, CHAIN_INT_HEX });
+    const root = try fixture(&root_buf, CHAIN_ROOT_HEX);
+    sent_buf[sent.len - 1] ^= 0x01;
+
+    try std.testing.expectError(
+        Error.Tlz_CertVerify_SignatureFailed,
+        verifySentChain(sent, root, NOW_SEC),
+    );
+}
+
+test "tlz crypto: cert_verify, sent chain past notAfter is expired" {
+    var sent_buf: [2048]u8 = undefined;
+    var root_buf: [512]u8 = undefined;
+    const sent = try sentCerts(&sent_buf, &.{ CHAIN_LEAF_HEX, CHAIN_INT_HEX });
+    const root = try fixture(&root_buf, CHAIN_ROOT_HEX);
+
+    try std.testing.expectError(
+        Error.Tlz_CertVerify_CertificateExpired,
+        verifySentChain(sent, root, 2_200_000_000),
+    );
+}
+
+test "tlz crypto: cert_verify, sent self-signed certificate is its own anchor" {
+    var buf: [512]u8 = undefined;
+    const self_signed = try fixture(&buf, FIXTURE_CERT_HEX);
+
+    try verifySentChain(self_signed, self_signed, NOW_SEC);
+}
+
+test "tlz crypto: cert_verify, sent chain without a certificate is empty" {
+    var root_buf: [512]u8 = undefined;
+    const root = try fixture(&root_buf, CHAIN_ROOT_HEX);
+
+    try std.testing.expectError(
+        Error.Tlz_CertVerify_EmptyChain,
+        verifySentChain("", root, NOW_SEC),
     );
 }
 
