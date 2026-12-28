@@ -162,8 +162,8 @@ __**Update:**__
     - `.EPOLL` and `.URING` install `send_date_header`, `max_response_headers`,
       `handler_timeout_ms`, `max_request_body`, and `large_body_recv_buf` per worker.
       The per-connection buffer follows `max_recv_buf` (was a fixed 16 KiB).
-    - `compress` had no effect under `.EPOLL` and `.URING` on a server with `tls` only.
-      `res.sendNegotiated` compresses there now.
+    - `compress` had no effect over `tls` under `.ASYNC`, nor under `.EPOLL` and `.URING` on a
+      server with `tls` only. `res.sendNegotiated` compresses there now.
     - `public_dir` is accepted but not active yet.
     - `response_cache` is active on `.ASYNC`, `.EPOLL`, and `.URING`:
         - `.EPOLL` and `.URING` build one cache per worker and free it when the
@@ -700,6 +700,14 @@ __**Fix:**__
     - `readAppData` reads session tickets as an empty slice, they failed with
       `Tlz_ClientConnection_Decode`.
     - The server flight may be 10 KiB (was 4 KiB).
+
+- `tlz.Client` (TLS 1.3) reaches more servers:
+    - RSA server certificates of 2048, 3072, and 4096 bits are accepted, signed with
+      `rsa_pss_rsae_sha256`. The handshake failed before.
+    - `HandshakeOptions.server_name` sends the host name (SNI, RFC 6066), for a server that
+      picks its certificate by name. The default sends none, an IP address sends none.
+    - `start` returns `Tlz_Client_OutputTooSmall` when the ClientHello does not fit, and
+      `Tlz_Client_HostMissing` or `Tlz_Client_HostTooLong` on a bad name.
 
 - `zix.Fix` Logon: a SenderCompID longer than 64 bytes was written past the session
   buffer. The Logon is now refused and the connection closes.
