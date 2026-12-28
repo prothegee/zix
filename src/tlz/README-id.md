@@ -109,7 +109,7 @@ try client.verifyServerCert(trust_anchor_der, "example.com", now_sec);
 // send client.client_finished, then use client.connection
 ```
 
-`server_name` adalah SNI, tidak dikirim jika field ini tidak diisi. Sertifikat server boleh ECDSA P-256, Ed25519, atau RSA (2048, 3072, atau 4096 bit). `verifyServerCert` adalah langkah trust, selalu panggil.
+`server_name` adalah SNI, tidak dikirim jika field ini tidak diisi. Sertifikat server boleh ECDSA P-256, Ed25519, atau RSA (2048, 3072, atau 4096 bit). `verifyServerCert` adalah langkah trust, selalu panggil: ia mengikuti intermediate yang dikirim server sampai ke root di `trust_anchor_der`.
 
 `tlz.Client12` adalah client TLS 1.2 dengan bentuk `start` dan `finish` yang sama.
 
