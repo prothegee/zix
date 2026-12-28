@@ -167,8 +167,8 @@ __**Update:**__
     - `.EPOLL` dan `.URING` memasang `send_date_header`, `max_response_headers`,
       `handler_timeout_ms`, `max_request_body`, dan `large_body_recv_buf` per worker.
       Buffer per koneksi mengikuti `max_recv_buf` (sebelumnya tetap 16 KiB).
-    - `compress` tidak berpengaruh di `.EPOLL` dan `.URING` pada server yang hanya memakai
-      `tls`. `res.sendNegotiated` sekarang mengompres di sana.
+    - `compress` tidak berpengaruh lewat `tls` di `.ASYNC`, juga di `.EPOLL` dan `.URING` pada
+      server yang hanya memakai `tls`. `res.sendNegotiated` sekarang mengompres di sana.
     - `public_dir` sudah diterima tetapi belum aktif.
     - `response_cache` aktif di `.ASYNC`, `.EPOLL`, dan `.URING`:
         - `.EPOLL` dan `.URING` membuat satu cache per worker dan membebaskannya
@@ -723,6 +723,14 @@ __**Fix:**__
     - `readAppData` membaca session ticket sebagai slice kosong, sebelumnya gagal dengan
       `Tlz_ClientConnection_Decode`.
     - Flight server boleh 10 KiB (sebelumnya 4 KiB).
+
+- `tlz.Client` (TLS 1.3) bisa tersambung ke lebih banyak server:
+    - Sertifikat server RSA 2048, 3072, dan 4096 bit diterima, dengan signature
+      `rsa_pss_rsae_sha256`. Sebelumnya handshake gagal.
+    - `HandshakeOptions.server_name` mengirim nama host (SNI, RFC 6066), untuk server yang
+      memilih sertifikat dari nama. Default tidak mengirim, alamat IP juga tidak.
+    - `start` mengembalikan `Tlz_Client_OutputTooSmall` jika ClientHello tidak muat, dan
+      `Tlz_Client_HostMissing` atau `Tlz_Client_HostTooLong` untuk nama yang salah.
 
 - Logon `zix.Fix`: SenderCompID yang lebih dari 64 byte ditulis melewati buffer sesi.
   Logon itu sekarang ditolak dan koneksi ditutup.
