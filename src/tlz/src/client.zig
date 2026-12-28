@@ -14,9 +14,9 @@
 //!
 //! ### note:
 //!
-//! Offers X25519 only, with ecdsa_secp256r1_sha256 and ed25519. `finish` checks the
-//! server CertificateVerify and Finished. Chain and host name trust is the caller's
-//! step through `FinishResult.verifyServerCert`.
+//! Offers X25519 only, with an ECDSA P-256, Ed25519, or RSA server certificate.
+//! `finish` checks the server CertificateVerify and Finished. Chain and host name
+//! trust is the caller's step through `FinishResult.verifyServerCert`.
 //!
 //! ---------------------------------------------------------
 //!
@@ -41,6 +41,7 @@ const handshake = @import("handshake.zig");
 const key_schedule = @import("key_schedule.zig");
 const certificate = @import("crypto/certificate.zig");
 const der_guard = @import("crypto/der_guard.zig");
+const std_rsa_verify = @import("crypto/std_rsa_verify.zig");
 const Transcript = @import("key_schedule/Transcript.zig");
 const ServerHelloParsed = @import("client/ServerHelloParsed.zig");
 const Alpn = @import("alpn.zig").Alpn;
@@ -57,6 +58,8 @@ const openssl_client = @import("openssl/client.zig");
 const X25519 = std.crypto.dh.X25519;
 const EcdsaP256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 const Ed25519 = std.crypto.sign.Ed25519;
+const StdRsa = std.crypto.Certificate.rsa;
+const Sha256 = std.crypto.hash.sha2.Sha256;
 const Secret = key_schedule.Secret;
 const HASH_LENGTH = key_schedule.HASH_LENGTH;
 
@@ -71,6 +74,33 @@ const SERVER_FLIGHT_BUF: usize = 10 * 1024;
 const CONTENT_TYPE_CCS: u8 = 20;
 const CONTENT_TYPE_HANDSHAKE: u8 = 22;
 const CONTENT_TYPE_APPLICATION_DATA: u8 = 23;
+
+/// The longest DNS name in text form, without the trailing dot (RFC 1035 2.3.4).
+const MAX_HOST_LEN: usize = 253;
+
+/// The host_name entry type of server_name (RFC 6066 3).
+const SERVER_NAME_TYPE_HOST_NAME: u8 = 0;
+
+/// What the server may sign with. rsa_pkcs1_sha256 covers signatures inside
+/// certificates only, never the CertificateVerify (RFC 8446 4.2.3).
+const SIGNATURE_SCHEMES = [_]u16{
+    @intFromEnum(SignatureScheme.ECDSA_SECP256R1_SHA256),
+    @intFromEnum(SignatureScheme.ED25519),
+    @intFromEnum(SignatureScheme.RSA_PSS_RSAE_SHA256),
+    @intFromEnum(SignatureScheme.RSA_PKCS1_SHA256),
+};
+
+/// The RSA key sizes accepted, in bytes: 2048, 3072, and 4096 bits.
+const RSA_MODULUS_LENGTHS = [_]usize{ 256, 384, 512 };
+
+/// The bytes of a ClientHello without server_name and ALPN.
+const CLIENT_HELLO_BASE_LEN: usize = 118;
+
+/// The bytes server_name adds around the host name.
+const SERVER_NAME_OVERHEAD: usize = 9;
+
+/// The bytes ALPN adds around its protocol list.
+const ALPN_OVERHEAD: usize = 6;
 
 /// The finish path: this module's own errors plus the reader and the record layer.
 const Inner = Error || Reader.Error || record.Error;
@@ -190,10 +220,62 @@ fn writeU16List(writer: *Writer, ext_type: ExtensionType, values: []const u16) v
     for (values) |value| writer.writeU16(value);
 }
 
+/// Whether `host` is an IPv4 or IPv6 address, which server_name must not carry.
+fn isIpLiteral(host: []const u8) bool {
+    // No DNS name has a colon, every IPv6 address does
+    if (std.mem.findScalar(u8, host, ':') != null) return true;
+
+    _ = std.Io.net.Ip4Address.parse(host, 0) catch |err| switch (err) {
+        else => return false,
+    };
+
+    return true;
+}
+
+/// The host name to put in server_name, without its trailing dot (RFC 6066 3).
+///
+/// Return:
+/// - []const u8
+/// - null when no name was given or it is an IP address
+/// - Error.Tlz_Client_HostMissing or HostTooLong on a bad name
+fn sniHost(server_name: ?[]const u8) Error!?[]const u8 {
+    const given = server_name orelse return null;
+    const host = if (std.mem.endsWith(u8, given, ".")) given[0 .. given.len - 1] else given;
+
+    if (host.len == 0) return Error.Tlz_Client_HostMissing;
+    if (host.len > MAX_HOST_LEN) return Error.Tlz_Client_HostTooLong;
+
+    return if (isIpLiteral(host)) null else host;
+}
+
+/// The byte length `buildClientHello` writes.
+fn clientHelloLen(host: ?[]const u8, alpn: []const Alpn) usize {
+    var len = CLIENT_HELLO_BASE_LEN;
+    if (host) |name| len += SERVER_NAME_OVERHEAD + name.len;
+    if (alpn.len > 0) len += ALPN_OVERHEAD;
+
+    for (alpn) |protocol| len += 1 + protocol.token().len;
+
+    return len;
+}
+
+fn writeServerName(writer: *Writer, host: []const u8) void {
+    writer.writeU16(@intFromEnum(ExtensionType.SERVER_NAME));
+    const ext = writer.placeU16();
+    const list = writer.placeU16();
+    writer.writeU8(SERVER_NAME_TYPE_HOST_NAME);
+    const name = writer.placeU16();
+    writer.writeBytes(host);
+    writer.patchU16(name);
+    writer.patchU16(list);
+    writer.patchU16(ext);
+}
+
 fn buildClientHello(
     out: []u8,
     client_random: [32]u8,
     client_public: [32]u8,
+    host: ?[]const u8,
     alpn: []const Alpn,
 ) []const u8 {
     var writer: Writer = .{ .buf = out };
@@ -209,15 +291,14 @@ fn buildClientHello(
 
     const exts = writer.placeU16();
 
+    if (host) |name| writeServerName(&writer, name);
+
     writer.writeU16(@intFromEnum(ExtensionType.SUPPORTED_VERSIONS));
     writer.writeU16(3);
     writer.writeU8(2);
     writer.writeU16(handshake.VERSION_TLS_1_3);
 
-    writeU16List(&writer, .SIGNATURE_ALGORITHMS, &.{
-        @intFromEnum(SignatureScheme.ECDSA_SECP256R1_SHA256),
-        @intFromEnum(SignatureScheme.ED25519),
-    });
+    writeU16List(&writer, .SIGNATURE_ALGORITHMS, &SIGNATURE_SCHEMES);
     writeU16List(&writer, .SUPPORTED_GROUPS, &.{@intFromEnum(NamedGroup.X25519)});
 
     writer.writeU16(@intFromEnum(ExtensionType.KEY_SHARE));
@@ -281,8 +362,49 @@ fn verifyEd25519(public_raw: []const u8, sig_bytes: []const u8, content: []const
     };
 }
 
+/// Check an rsa_pss_rsae_sha256 signature. `public_raw` is the DER RSAPublicKey, one
+/// `der_guard` accepted.
+fn verifyRsa(public_raw: []const u8, sig_bytes: []const u8, content: []const u8) Error!void {
+    const components = StdRsa.PublicKey.parseDer(public_raw) catch |err| switch (err) {
+        else => return Error.Tlz_Client_CertificateMalformed,
+    };
+    const modulus = components.modulus;
+
+    inline for (RSA_MODULUS_LENGTHS) |modulus_len| {
+        if (modulus.len == modulus_len) {
+            // std asserts that the key fills its last byte, so a key a few bits short
+            // must stop here
+            if (modulus[0] & 0x80 == 0) return Error.Tlz_Client_CertificateMalformed;
+            if (sig_bytes.len != modulus_len) return Error.Tlz_Client_SignatureFailed;
+
+            const exponent = components.exponent;
+            const public_key = StdRsa.PublicKey.fromBytes(exponent, modulus) catch |err| {
+                return switch (err) {
+                    error.CertificatePublicKeyInvalid => Error.Tlz_Client_CertificateMalformed,
+                };
+            };
+
+            std_rsa_verify.verifyPss(
+                modulus_len,
+                sig_bytes[0..modulus_len],
+                content,
+                public_key,
+                Sha256,
+            ) catch |err| return switch (err) {
+                error.Tlz_StdRsaVerify_InvalidSignature,
+                error.Tlz_StdRsaVerify_MessageTooLong,
+                => Error.Tlz_Client_SignatureFailed,
+            };
+
+            return;
+        }
+    }
+
+    return Error.Tlz_Client_UnsupportedSignatureScheme;
+}
+
 /// Check the server CertificateVerify (RFC 8446 4.4.3) against the leaf key. Accepts
-/// the two schemes the ClientHello offers.
+/// the schemes the ClientHello offers for it.
 fn verifyCertificateVerify(
     cert_msg: []const u8,
     certverify_msg: []const u8,
@@ -314,6 +436,13 @@ fn verifyCertificateVerify(
 
     if (scheme == @intFromEnum(SignatureScheme.ED25519)) {
         return verifyEd25519(parsed.pubKey(), sig_bytes, content);
+    }
+
+    if (scheme == @intFromEnum(SignatureScheme.RSA_PSS_RSAE_SHA256)) {
+        // `der_guard` checks the key shape for this algorithm only
+        if (parsed.pub_key_algo != .rsaEncryption) return Error.Tlz_Client_SignatureFailed;
+
+        return verifyRsa(parsed.pubKey(), sig_bytes, content);
     }
 
     return Error.Tlz_Client_UnsupportedSignatureScheme;
@@ -649,6 +778,7 @@ pub const MAX_SERVER_CERT_DER = FinishResult.MAX_SERVER_CERT_DER;
 /// const started = try tlz.Client.start(.{
 ///     .client_random = client_random,
 ///     .ephemeral_secret = ephemeral_secret,
+///     .server_name = "example.com",
 ///     .alpn = &.{.H2},
 /// }, &hello_buf);
 /// var state = started.state;
@@ -661,15 +791,24 @@ pub const MAX_SERVER_CERT_DER = FinishResult.MAX_SERVER_CERT_DER;
 /// ```
 ///
 /// Param:
-/// opts - HandshakeOptions (randoms and ALPN offer)
-/// out - []u8 (where the ClientHello is written)
+/// opts - HandshakeOptions (randoms, server name, and ALPN offer)
+/// out - []u8 (where the ClientHello is written, 512 bytes fit every offer)
 ///
 /// Return:
 /// - StartResult (`client_hello` is a view into `out`)
-/// - never fails today. The error union keeps `try start(...)` callers stable.
+/// - Error.Tlz_Client_HostMissing or HostTooLong on a bad server name
+/// - Error.Tlz_Client_OutputTooSmall when the ClientHello does not fit `out`
 pub fn start(opts: HandshakeOptions, out: []u8) Error!StartResult {
-    const client_public = X25519.recoverPublicKey(opts.ephemeral_secret);
-    const client_hello = buildClientHello(out, opts.client_random, client_public, opts.alpn);
+    const host = try sniHost(opts.server_name);
+    if (clientHelloLen(host, opts.alpn) > out.len) return Error.Tlz_Client_OutputTooSmall;
+
+    const client_hello = buildClientHello(
+        out,
+        opts.client_random,
+        X25519.recoverPublicKey(opts.ephemeral_secret),
+        host,
+        opts.alpn,
+    );
 
     var state: State = .{
         .ephemeral_secret = opts.ephemeral_secret,
@@ -767,6 +906,8 @@ pub fn connectWith(
 // Test:
 
 const connection = @import("connection.zig");
+const pem = @import("crypto/pem.zig");
+const RsaPrivateKey = @import("crypto/rsa/PrivateKey.zig");
 const OpensslContext = @import("openssl/Context.zig");
 const builtin = @import("builtin");
 
@@ -943,6 +1084,140 @@ fn tmpPath(buf: []u8, tmp: *const std.testing.TmpDir, name: []const u8) ![]const
         tmp.sub_path,
         name,
     });
+}
+
+/// Self-signed RSA-2048 CN=localhost, SAN DNS:localhost + IP:127.0.0.1, signed with
+/// sha256WithRSAEncryption, valid 2026-06-22 to 2036-06-19.
+const RSA_CERT_PEM =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIDBDCCAeygAwIBAgIUNtbUNl9Ei7fFAmUe+3fVLItifZwwDQYJKoZIhvcNAQEL
+    \\BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MDYyMjAwMDAwMFoXDTM2MDYx
+    \\OTAwMDAwMFowFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEF
+    \\AAOCAQ8AMIIBCgKCAQEA4iv7pZYRgU/zI7NXEN2+8aiALR8DI7k8Z1J3uNqlN3FK
+    \\xHh9v41o14xHgTAarfE2KdRVaQ4PrtgxlCWnWvq7RbD1WZA/9Ox1Bl2H8muocHcD
+    \\qsI5vn3SPoyCKTPjdbei5/nle+RiLvChK7kUFU7Ed0c/LjHCDf2qb1z9U7rNmNmS
+    \\IQCl/b5Ng7y+vu4Ai8ytMCZnUN+GhhMPPTEX0C1Zk6Rb2UidgfNXcWPiHYG7IYmW
+    \\25++qc3R+E78SDsA6VMVteqmO1V2RKzLUUvY52rzKSAdbE5GSymciJKMFqnnlViE
+    \\BvOUa3jsIhGMsEVGJ4SOOGAcX9F5oK9cegpyd2rcQwIDAQABo04wTDAdBgNVHQ4E
+    \\FgQUVovuoiFFdtAEPMt8hFAlINHRzy0wDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREE
+    \\EzARgglsb2NhbGhvc3SHBH8AAAEwDQYJKoZIhvcNAQELBQADggEBANEEvvIiruhY
+    \\xPsHlJU31QXlMfIWyAYvo7ibQ0nUdJsIEmIeS/sIcHzmtQueWthBglsvU9HS6pmx
+    \\EgwfomsaMHJ7X8qcDz/nThoQx22J9RHnYRvCzRGtA4oLuG3WiEs1p7VDgh30/txm
+    \\L41iUkV7u6KyiwInoRek4FJnCVMRtfiET2hJbTaQRqtZgRhEejm0QaRh/4xgWeV2
+    \\McHV5REHy76qrvtw8PyPSg5yKmbYkS8KNyTRyh0MNlSp+VMWuLoI+qMGaJpH+PxF
+    \\ju4vZ7z1lrvdC0VpbvAMreMeIsowPdMmCCdCZSCkYvd3kiyi7jXdzxHOrIpUI+ar
+    \\A6t1yG9DFtw=
+    \\-----END CERTIFICATE-----
+;
+
+/// The key of RSA_CERT_PEM.
+const RSA_KEY_PEM =
+    \\-----BEGIN PRIVATE KEY-----
+    \\MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDiK/ullhGBT/Mj
+    \\s1cQ3b7xqIAtHwMjuTxnUne42qU3cUrEeH2/jWjXjEeBMBqt8TYp1FVpDg+u2DGU
+    \\Jada+rtFsPVZkD/07HUGXYfya6hwdwOqwjm+fdI+jIIpM+N1t6Ln+eV75GIu8KEr
+    \\uRQVTsR3Rz8uMcIN/apvXP1Tus2Y2ZIhAKX9vk2DvL6+7gCLzK0wJmdQ34aGEw89
+    \\MRfQLVmTpFvZSJ2B81dxY+IdgbshiZbbn76pzdH4TvxIOwDpUxW16qY7VXZErMtR
+    \\S9jnavMpIB1sTkZLKZyIkowWqeeVWIQG85RreOwiEYywRUYnhI44YBxf0Xmgr1x6
+    \\CnJ3atxDAgMBAAECggEACaafz9KF/7MWKG1UJ0OXDL/IbGR44VLbqXsC4c/uod2D
+    \\N7v+fah+k0gImxIe6VI0IffOBzQS5j6SawRqTj8Js7EX3xEBMaXPXoyqKuV+JAJo
+    \\FSbBiQfca0/alACDUbgayvRGXxGBQQiCkBePLFOWnZJcN0/nPGqZFbRtmN+NO1rk
+    \\zTD46uKfBAFMKZLbWrK8plECMfea5h+/ysnfhpZXv5nAXuPY6cvwgDTZvphQdB4l
+    \\4mjAtuI6oEYUL4CVga1NE57vC02RxJBwylmxznJyJcRdLl52kSgOMU3xV9isrrZT
+    \\88s9Ds5ZxtGqaWUmbF+pHW1wxzTmJhrCXxEGtsrmAQKBgQD5u1KiuTlPnnVgIRfT
+    \\thzF5pBp6Ynwbw/Q0SMkF/E7yxkPDdLWMY43WIikRj9IyfDnIRxdGEBkprF7/Sm/
+    \\ehGVGRDNNT3eRaZ04jLP/EbksO9hF49ro/FlHSaaVrDSAsW3F8HBp8NQC9Sgpdlf
+    \\XwnxZsP35wpISF1hWV5be0yWAQKBgQDn2UYCjGCRFdBNdsqxbgGemPBu60/U0leE
+    \\T8xg42jN6tO2j0vesKp83NFcAl71NYh7rl8G+WnFJ3DgrjrFAPbTa6VJdnNnpjV+
+    \\3o2CSqSTAReFM2khRIZodCbQ3Ad/6P00RnahpciBemQsQKeyGRMrhrkBZbiPIWch
+    \\LgBIniOaQwKBgGcmxsVL+K44Z4cjZDIgoNXlnHUC7+UOGtxH5ln8QbpO87TSIuoy
+    \\YeneeeJQ2cb5EraFaK/TWpW4fMsYEOx0QVrylYwNl9Z9snnJDO/35liD9PyHvMfb
+    \\WdRILC/H6xVz67Lq7y9MWlJv8I3Cs3y/Rt4dcoitOAQPT/Lr9RuYXFQBAoGBAM0U
+    \\QXsrlJeBRhnfQ/eiKMiS28ohVyIXVNZyh4QEY8YRO2g2ZJP8jTGZWY8bgcdArRNJ
+    \\8ECJCegctRnow49TBQGKLFBI+Ffsi1FHpsBjKiPmSVnHWezVYlaut07z8aZQ/vfo
+    \\hDMEI9Fz43vJTQyaZXyQ1MDJq3DfyQtuV03ko/VlAoGBAJiRuT9T8EQO0gJoaS6g
+    \\W/+g7A+JUZnqIrCiL9JAaWzOy4TdKtEgbDQsLH1NfVclcnti5C/6wlCqvPcSQtF/
+    \\ZGgEuI4ajyq60Un5tOiB1rbJ5sahSLgpM21Ph6kkC6nxTuKfRPpu1+L92SFZBFrX
+    \\sIWllpzoV5pFqYoMGir8MZfp
+    \\-----END PRIVATE KEY-----
+;
+
+const RSA_4096_CONTENT = "tlz client: RSA-4096 PSS over SHA-256";
+
+/// The DER RSAPublicKey of a 4096-bit key.
+const RSA_4096_PUBLIC_HEX =
+    "3082020a0282020100ac2848b4bef2e65898ab245f7ff596a23d75bc8da20d685eacbeb38bb776bf" ++
+    "4c208fbd90ae5fa8639c734a972a2a5c9f08209047f5bff55b38b2adf435123735908d36c2b879ab" ++
+    "d463ab0de7397372792dce4f791b1e61313bd2a62688e4c866f0b4c008791683cd1df549e8ab7047" ++
+    "93f0a0f1373ee05dbe61992ce0c512b88ff6b39426c3297376fe3861140985b4f9c207c036c605e7" ++
+    "da34e55389acb1d5682bdb328f84f0c0261b469b0d137f2aa89e7dedd6d93786374533b6d91d9dcf" ++
+    "d66eed8885f10538cc374fe5c82799651a0b7f3b2724af972d7b86d424d1ae934c084231aab3e8f3" ++
+    "ebffef5063116aedc71a527846dfe8fcb343015a2637f59978e13a4f62caeef39c45dd14bc03a395" ++
+    "bcb1c6f252613add70e401450a3a98740bc05dba872e5b0cfd9708d864d03df141263be45ef0ac71" ++
+    "8aaa5e520968c9344be4e649245390925895b8ae927501963d6b6583853a761e9c9a4cdfacef31a0" ++
+    "97662cda86d9a01873ff2ab70b4d013489166b9922eb0b9a51b0c44c7a8b3ae665654dce3975416f" ++
+    "bb0bca37f9a54298b7171951d104b4a856437be59a8bf5afa9810799335cba274ce4b98384b801ac" ++
+    "3ae940c59f1d3cc27d7586ed2eb54c2ca51313301be5c1aaf2db0eb67757d1fe54f500fcc52b14f4" ++
+    "f030f51819de25ebad2a311c9fdaa591d039b2b3ed8493543b81a4928542baeaba3b2503b582d5d6" ++
+    "070203010001";
+
+/// That key's PSS signature over RSA_4096_CONTENT, SHA-256 with a 32 byte salt
+/// (openssl dgst).
+const RSA_4096_SIGNATURE_HEX =
+    "151f42bd4fe233fb7a9b374ef017708b285f0583d4039060f6a0aa20dd494fe59c57afff542ef3a6" ++
+    "7b470b59038e7e23b692c7592d02f5e12fc8214983cab474b9b9a95b17f18f76c2fba2e0286c7c68" ++
+    "9d71e2ffb8fe35933521f423b8ae23e9834559bfb2324ca3d346e484770b9b7f39e7e629f957bbb3" ++
+    "e5282e7154ccdf1ddb82aa0858a2ccdc96a64505374131548fd6014bd2fa944abbc7b1026f381adc" ++
+    "9f358f09bcb7ac84c583eb94efd046ba0b42d00d317b279deac5c24d5d2e056844646d2aec491ce3" ++
+    "ee4e2fddd9c5d55aceb395c738ec8953fc92d5b893efe6480f520a81abfa10fa82a236202a6bfbe4" ++
+    "67a83bbebee24c8e6570d7ff820e9db89b1566980c948083cf44e79abb413c9dfeb3bb825673704d" ++
+    "dab029e5fee0c92fe4f7a2ebd619df3aa381c60c2de3ea8f98b9377c0408162743a4c99a54cf87b4" ++
+    "fd97fdea81a440b0e2f5b9ca8c831a74e4803620974de723721ea3ceb09995cb07b804d51e53a504" ++
+    "aba6fec5ad24ac5da7d283b224c322cd3b635ccdaf4adff7d0988cbb7bb3f0a096c74bb9f6abdd2d" ++
+    "6bedb493fb83c5839d04e85086b62101bfc246ba80ac0cd1af5ed39ec7c8a774a327db6459286449" ++
+    "5f6f7c7d12fff41900431bae41a9a7048affb22c1adffcfd24206c40fba3acb8c48ba7e5366e7520" ++
+    "28d54712fea772534dd17a2fa124a1ec6ad0f43874722884f8240ead5e3936ac";
+
+/// Options of a tlz server that signs with the RSA key.
+fn rsaServerOptions(cert_der: []const u8) !connection.HandshakeOptions {
+    var key_buf: [2048]u8 = undefined;
+    const key_der = try pem.pemToDer(&key_buf, RSA_KEY_PEM);
+
+    return .{
+        .certificate_der = cert_der,
+        .signing_key = .{ .rsa = try RsaPrivateKey.fromDer(key_der, true) },
+        .ephemeral_secret = @splat(0x99),
+        .server_random = @splat(0x55),
+    };
+}
+
+/// The ClientHello bytes for one server name.
+fn helloWithName(server_name: ?[]const u8, out: []u8) Error![]const u8 {
+    const started = try start(.{
+        .client_random = @splat(0x11),
+        .ephemeral_secret = @splat(0x42),
+        .server_name = server_name,
+    }, out);
+
+    return started.client_hello;
+}
+
+/// The server_name a tlz server reads out of the ClientHello for `server_name`.
+fn sentName(server_name: ?[]const u8, out: []u8) !?[]const u8 {
+    return switch (handshake.parseClientHello(try helloWithName(server_name, out))) {
+        .ok => |hello| hello.sni,
+        else => error.HelloRefused,
+    };
+}
+
+/// A CertificateVerify body.
+fn certVerifyBody(out: []u8, scheme: SignatureScheme, sig_bytes: []const u8) []const u8 {
+    var writer: Writer = .{ .buf = out };
+    writer.writeU16(@intFromEnum(scheme));
+    writer.writeU16(@intCast(sig_bytes.len));
+    writer.writeBytes(sig_bytes);
+
+    return writer.slice();
 }
 
 test "tlz: client, handshake against the tlz server in memory" {
@@ -1391,6 +1666,265 @@ test "tlz: client, handshake and data against an OpenSSL server" {
         var sealed: [128]u8 = undefined;
         const request = finished.connection.writeAppData("ping", &sealed);
         try std.testing.expectEqualSlices(u8, "ping", try server.readAppData(request, &plain));
+    } else {
+        return error.SkipZigTest;
+    }
+}
+
+test "tlz: client, handshake against an RSA server" {
+    var cert_buf: [1024]u8 = undefined;
+    const cert_der = try pem.pemToDer(&cert_buf, RSA_CERT_PEM);
+    var hello_buf: [512]u8 = undefined;
+    var server_out: [4096]u8 = undefined;
+    var finished_buf: [128]u8 = undefined;
+    const started = try start(.{
+        .client_random = @splat(0x11),
+        .ephemeral_secret = @splat(0x42),
+    }, &hello_buf);
+    var state = started.state;
+    var server = try connection.serverHandshake(
+        try rsaServerOptions(cert_der),
+        started.client_hello,
+        &server_out,
+    );
+
+    var finished = try finish(&state, server.to_send, &finished_buf);
+
+    try finished.verifyServerCert(cert_der, "localhost", NOW_SEC);
+    try server.connection.verifyClientFinished(finished.client_finished);
+}
+
+test "tlz: client, an RSA signature under an ECDSA certificate fails" {
+    var cert_buf: [512]u8 = undefined;
+    const cert_der = try std.fmt.hexToBytes(&cert_buf, FIXTURE_CERT_HEX);
+    var hello_buf: [512]u8 = undefined;
+    var server_out: [4096]u8 = undefined;
+    var finished_buf: [128]u8 = undefined;
+    const started = try start(.{
+        .client_random = @splat(0x11),
+        .ephemeral_secret = @splat(0x42),
+    }, &hello_buf);
+    var state = started.state;
+
+    const server = try connection.serverHandshake(
+        try rsaServerOptions(cert_der),
+        started.client_hello,
+        &server_out,
+    );
+
+    try std.testing.expectError(
+        Error.Tlz_Client_SignatureFailed,
+        finish(&state, server.to_send, &finished_buf),
+    );
+}
+
+test "tlz: client, CertificateVerify with rsa_pkcs1_sha256 is unsupported" {
+    var cert_buf: [1024]u8 = undefined;
+    const cert_der = try pem.pemToDer(&cert_buf, RSA_CERT_PEM);
+    var cert_msg_buf: [1100]u8 = undefined;
+    const cert_msg = certificate.buildCertificate(&cert_msg_buf, cert_der);
+    var body_buf: [300]u8 = undefined;
+    const sig_bytes: [256]u8 = @splat(0x01);
+    const body = certVerifyBody(&body_buf, .RSA_PKCS1_SHA256, &sig_bytes);
+
+    try std.testing.expectError(
+        Error.Tlz_Client_UnsupportedSignatureScheme,
+        verifyCertificateVerify(cert_msg[4..], body, @splat(0x33)),
+    );
+}
+
+test "tlz: client, verifyRsa accepts a 4096-bit signature" {
+    var public_buf: [600]u8 = undefined;
+    var sig_buf: [512]u8 = undefined;
+    const public_raw = try std.fmt.hexToBytes(&public_buf, RSA_4096_PUBLIC_HEX);
+    const sig_bytes = try std.fmt.hexToBytes(&sig_buf, RSA_4096_SIGNATURE_HEX);
+
+    try verifyRsa(public_raw, sig_bytes, RSA_4096_CONTENT);
+}
+
+test "tlz: client, verifyRsa on other content fails the signature" {
+    var public_buf: [600]u8 = undefined;
+    var sig_buf: [512]u8 = undefined;
+    const public_raw = try std.fmt.hexToBytes(&public_buf, RSA_4096_PUBLIC_HEX);
+    const sig_bytes = try std.fmt.hexToBytes(&sig_buf, RSA_4096_SIGNATURE_HEX);
+
+    try std.testing.expectError(
+        Error.Tlz_Client_SignatureFailed,
+        verifyRsa(public_raw, sig_bytes, "other content"),
+    );
+}
+
+test "tlz: client, verifyRsa on a short signature fails the signature" {
+    var public_buf: [600]u8 = undefined;
+    const public_raw = try std.fmt.hexToBytes(&public_buf, RSA_4096_PUBLIC_HEX);
+    const sig_bytes: [511]u8 = @splat(0x01);
+
+    try std.testing.expectError(
+        Error.Tlz_Client_SignatureFailed,
+        verifyRsa(public_raw, &sig_bytes, RSA_4096_CONTENT),
+    );
+}
+
+test "tlz: client, verifyRsa with a 1024-bit key is unsupported" {
+    // SEQUENCE { INTEGER of 128 bytes, INTEGER 65537 }
+    var public_raw: [139]u8 = @splat(0xff);
+    @memcpy(public_raw[0..6], &[_]u8{ 0x30, 0x81, 0x88, 0x02, 0x81, 0x80 });
+    @memcpy(public_raw[134..], &[_]u8{ 0x02, 0x03, 0x01, 0x00, 0x01 });
+    const sig_bytes: [128]u8 = @splat(0x01);
+
+    try std.testing.expectError(
+        Error.Tlz_Client_UnsupportedSignatureScheme,
+        verifyRsa(&public_raw, &sig_bytes, RSA_4096_CONTENT),
+    );
+}
+
+test "tlz: client, verifyRsa with a 2041-bit key is malformed" {
+    // SEQUENCE { INTEGER of 256 bytes with only the lowest bit of the first set, 65537 }
+    var public_raw: [269]u8 = @splat(0xff);
+    @memcpy(public_raw[0..8], &[_]u8{ 0x30, 0x82, 0x01, 0x09, 0x02, 0x82, 0x01, 0x00 });
+    public_raw[8] = 0x01;
+    @memcpy(public_raw[264..], &[_]u8{ 0x02, 0x03, 0x01, 0x00, 0x01 });
+    const sig_bytes: [256]u8 = @splat(0x00);
+
+    try std.testing.expectError(
+        Error.Tlz_Client_CertificateMalformed,
+        verifyRsa(&public_raw, &sig_bytes, RSA_4096_CONTENT),
+    );
+}
+
+test "tlz: client, server name reaches the server" {
+    var hello_buf: [512]u8 = undefined;
+
+    const name = try sentName("example.com", &hello_buf);
+
+    try std.testing.expectEqualStrings("example.com", name.?);
+}
+
+test "tlz: client, server name is sent without the trailing dot" {
+    var hello_buf: [512]u8 = undefined;
+
+    const name = try sentName("example.com.", &hello_buf);
+
+    try std.testing.expectEqualStrings("example.com", name.?);
+}
+
+test "tlz: client, no server name sends no SNI" {
+    var hello_buf: [512]u8 = undefined;
+
+    try std.testing.expect(try sentName(null, &hello_buf) == null);
+}
+
+test "tlz: client, IP address sends no SNI" {
+    var hello_buf: [512]u8 = undefined;
+
+    for ([_][]const u8{ "127.0.0.1", "::1", "2001:db8::1" }) |address| {
+        try std.testing.expect(try sentName(address, &hello_buf) == null);
+    }
+}
+
+test "tlz: client, empty server name is HostMissing" {
+    var hello_buf: [512]u8 = undefined;
+
+    for ([_][]const u8{ "", "." }) |name| {
+        try std.testing.expectError(
+            Error.Tlz_Client_HostMissing,
+            helloWithName(name, &hello_buf),
+        );
+    }
+}
+
+test "tlz: client, server name at MAX_HOST_LEN is sent" {
+    var hello_buf: [512]u8 = undefined;
+    const longest: [MAX_HOST_LEN]u8 = @splat('a');
+
+    const name = try sentName(&longest, &hello_buf);
+
+    try std.testing.expectEqualStrings(&longest, name.?);
+}
+
+test "tlz: client, server name past MAX_HOST_LEN is HostTooLong" {
+    var hello_buf: [512]u8 = undefined;
+    const too_long: [MAX_HOST_LEN + 1]u8 = @splat('a');
+
+    try std.testing.expectError(
+        Error.Tlz_Client_HostTooLong,
+        helloWithName(&too_long, &hello_buf),
+    );
+}
+
+test "tlz: client, start into a buffer one byte short is OutputTooSmall" {
+    var hello_buf: [512]u8 = undefined;
+    const opts: HandshakeOptions = .{
+        .client_random = @splat(0x11),
+        .ephemeral_secret = @splat(0x42),
+        .server_name = "example.com",
+        .alpn = &.{ .H2, .HTTP_1_1 },
+    };
+    const len = (try start(opts, &hello_buf)).client_hello.len;
+
+    // The exact length fits, so the length is counted right
+    _ = try start(opts, hello_buf[0..len]);
+
+    try std.testing.expectError(
+        Error.Tlz_Client_OutputTooSmall,
+        start(opts, hello_buf[0 .. len - 1]),
+    );
+}
+
+test "tlz: client, start without a name into a buffer one byte short is OutputTooSmall" {
+    var hello_buf: [512]u8 = undefined;
+    const len = (try helloWithName(null, &hello_buf)).len;
+
+    _ = try helloWithName(null, hello_buf[0..len]);
+
+    try std.testing.expectError(
+        Error.Tlz_Client_OutputTooSmall,
+        helloWithName(null, hello_buf[0 .. len - 1]),
+    );
+}
+
+test "tlz: client, handshake against an OpenSSL RSA server" {
+    if (comptime binding_mod.isBuilt(.OPENSSL)) {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(std.testing.io, .{
+            .sub_path = "cert.pem",
+            .data = RSA_CERT_PEM,
+        });
+        try tmp.dir.writeFile(std.testing.io, .{
+            .sub_path = "key.pem",
+            .data = RSA_KEY_PEM,
+        });
+        var cert_path_buf: [128]u8 = undefined;
+        var key_path_buf: [128]u8 = undefined;
+        var ctx = try OpensslContext.init(std.testing.allocator, .{
+            .cert_path = try tmpPath(&cert_path_buf, &tmp, "cert.pem"),
+            .key_path = try tmpPath(&key_path_buf, &tmp, "key.pem"),
+        });
+        defer ctx.deinit();
+        var server = try ctx.newConnection();
+        defer server.deinit();
+
+        var cert_buf: [1024]u8 = undefined;
+        const cert_der = try pem.pemToDer(&cert_buf, RSA_CERT_PEM);
+        var hello_buf: [512]u8 = undefined;
+        var hello_rec: [600]u8 = undefined;
+        var server_out: [4096]u8 = undefined;
+        var finished_buf: [128]u8 = undefined;
+        const started = try start(.{
+            .client_random = @splat(0x11),
+            .ephemeral_secret = @splat(0x42),
+            .server_name = "localhost",
+        }, &hello_buf);
+        var state = started.state;
+
+        const hello = helloRecord(&hello_rec, started.client_hello);
+        const flight = try server.handshake(hello, &server_out);
+        const finished = try finish(&state, flight, &finished_buf);
+        try finished.verifyServerCert(cert_der, "localhost", NOW_SEC);
+
+        _ = try server.handshake(finished.client_finished, &server_out);
+        try std.testing.expect(server.handshakeDone());
     } else {
         return error.SkipZigTest;
     }

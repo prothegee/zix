@@ -40,6 +40,9 @@ const Alpn = @import("../alpn.zig").Alpn;
 client_random: [32]u8,
 /// The X25519 ephemeral private key.
 ephemeral_secret: [32]u8,
+/// The host name to ask the server for (RFC 6066 3, SNI). Null sends none, and so does
+/// an IP address, which SNI cannot carry.
+server_name: ?[]const u8 = null,
 /// ALPN protocols to offer (RFC 7301). Empty offers no ALPN.
 alpn: []const Alpn = &.{},
 
@@ -66,5 +69,14 @@ test "tlz client: HandshakeOptions, keeps the offered ALPN" {
     };
 
     try std.testing.expectEqual(Alpn.H2, opts.alpn[0]);
+}
+
+test "tlz client: HandshakeOptions, server name defaults to none" {
+    const opts: Self = .{
+        .client_random = @splat(0x11),
+        .ephemeral_secret = @splat(0x42),
+    };
+
+    try std.testing.expect(opts.server_name == null);
 }
 
