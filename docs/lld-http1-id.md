@@ -27,7 +27,7 @@ Struct polos dengan default, tanpa alokasi saat konstruksi. Field yang dibaca sa
 | `tls` | memilih jalur serve TLS saat non-null (native https), selain itu cleartext |
 | `logger` | baris lifecycle `logSystem` |
 
-`compress`, `compression_min_size`, dan `compression_max_out` (yang terakhir di-rename dari `max_gzip_out`) dibaca saat runtime pada `.ASYNC`, `.EPOLL`, dan `.URING`, di mana handler opt-in dengan `res.sendNegotiated`. `.EPOLL` dan `.URING` memasangnya sekali per worker (`compress.installWorker`), `.ASYNC` sekali per koneksi (`connEntry`). `max_response_headers` (kelas kapasitas `addHeader`) dan `conn_timeout_ms` (hanya model blocking) mendarat lewat ADR-062.
+`compress`, `compression_min_size`, dan `compression_max_out` (yang terakhir di-rename dari `max_gzip_out`) dibaca saat runtime pada `.ASYNC`, `.EPOLL`, dan `.URING`, di mana handler opt-in dengan `res.sendNegotiated`. `.EPOLL` dan `.URING` memasangnya sekali per worker dengan `compress.installWorker`, `.ASYNC` sekali per worker dengan `connection.beginWorker`. `max_response_headers` (kelas kapasitas `addHeader`) dan `conn_timeout_ms` (hanya model blocking) mendarat lewat ADR-062.
 
 ---
 
