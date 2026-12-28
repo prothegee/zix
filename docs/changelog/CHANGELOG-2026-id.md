@@ -731,6 +731,10 @@ __**Fix:**__
       memilih sertifikat dari nama. Default tidak mengirim, alamat IP juga tidak.
     - `start` mengembalikan `Tlz_Client_OutputTooSmall` jika ClientHello tidak muat, dan
       `Tlz_Client_HostMissing` atau `Tlz_Client_HostTooLong` untuk nama yang salah.
+    - `verifyServerCert` mengikuti intermediate yang dikirim server, dalam urutan apa pun,
+      sampai ke trust anchor. Sebelumnya sertifikat di balik intermediate selalu ditolak.
+    - `FinishResult.server_cert` sekarang `server_chain`, semua sertifikat yang dikirim server,
+      paling banyak 8 KiB. Sertifikat server sendiri juga boleh sebesar itu (dulu 2 KiB).
 
 - Logon `zix.Fix`: SenderCompID yang lebih dari 64 byte ditulis melewati buffer sesi.
   Logon itu sekarang ditolak dan koneksi ditutup.
