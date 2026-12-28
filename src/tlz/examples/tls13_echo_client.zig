@@ -56,7 +56,7 @@ const CERT_PEM =
     \\
 ;
 
-/// The name the client expects the certificate to carry.
+/// The name the client asks for (SNI) and expects the certificate to carry.
 const HOST = "localhost";
 
 /// The lines the client sends, one record each.
@@ -156,6 +156,7 @@ pub fn main(init: std.process.Init) !void {
     const started = try tlz.Client.start(.{
         .client_random = randomBytes(io),
         .ephemeral_secret = randomBytes(io),
+        .server_name = HOST,
     }, &hello_buf);
     var state = started.state;
 
