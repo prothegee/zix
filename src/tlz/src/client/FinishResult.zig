@@ -9,7 +9,7 @@
 //! ### brief:
 //!
 //! What `finish` produces: the client Finished record to send, the connection, the
-//! ALPN the server picked, and a copy of the server certificate to trust.
+//! ALPN the server picked, and a copy of the server certificates to trust.
 //!
 //! ### note:
 //!
@@ -32,6 +32,7 @@
 //!
 
 const std = @import("std");
+const cert_list = @import("../crypto/cert_list.zig");
 const cert_verify = @import("../crypto/cert_verify.zig");
 const ClientConnection = @import("ClientConnection.zig");
 const Alpn = @import("../alpn.zig").Alpn;
@@ -45,8 +46,12 @@ client_finished: []const u8,
 connection: ClientConnection,
 /// The ALPN protocol the server selected, null when none.
 alpn: ?Alpn = null,
-/// The server end-entity certificate DER, copied so it outlives `finish`.
-server_cert: [MAX_SERVER_CERT_DER]u8 = undefined,
+/// The certificates the server sent, back to back DER with the end-entity first,
+/// copied so they outlive `finish`.
+server_chain: [MAX_SERVER_CHAIN_DER]u8 = undefined,
+/// The bytes of `server_chain` in use.
+server_chain_len: usize = 0,
+/// The bytes of the end-entity at its start.
 server_cert_len: usize = 0,
 
 const Self = @This();
@@ -54,10 +59,13 @@ const Self = @This();
 // --------------------------------------------------------- //
 // Private:
 
-fn linkError(err: cert_verify.LinkError) Error {
+fn chainError(err: cert_verify.ChainError) Error {
     @branchHint(.cold);
 
     return switch (err) {
+        error.Tlz_CertVerify_EmptyChain => {
+            return error.Tlz_ClientFinishResult_NoServerCertificate;
+        },
         error.Tlz_CertVerify_CertificateExpired => {
             return error.Tlz_ClientFinishResult_CertificateExpired;
         },
@@ -66,6 +74,18 @@ fn linkError(err: cert_verify.LinkError) Error {
         },
         error.Tlz_CertVerify_CertificateIssuerMismatch => {
             return error.Tlz_ClientFinishResult_CertificateIssuerMismatch;
+        },
+        error.Tlz_CertVerify_IssuerNotCertificateAuthority => {
+            return error.Tlz_ClientFinishResult_IssuerNotCertificateAuthority;
+        },
+        error.Tlz_CertVerify_IssuerKeyUsageForbidsSigning => {
+            return error.Tlz_ClientFinishResult_IssuerKeyUsageForbidsSigning;
+        },
+        error.Tlz_CertVerify_PathLenConstraintExceeded => {
+            return error.Tlz_ClientFinishResult_PathLenConstraintExceeded;
+        },
+        error.Tlz_CertVerify_UnrecognizedCriticalExtension => {
+            return error.Tlz_ClientFinishResult_UnrecognizedCriticalExtension;
         },
         error.Tlz_CertVerify_UnsupportedSignatureScheme => {
             return error.Tlz_ClientFinishResult_UnsupportedSignatureScheme;
@@ -101,28 +121,36 @@ pub const Error = error{
     Tlz_ClientFinishResult_CertificateNotYetValid,
     Tlz_ClientFinishResult_CertificateIssuerMismatch,
     Tlz_ClientFinishResult_CertificateHostMismatch,
+    Tlz_ClientFinishResult_IssuerNotCertificateAuthority,
+    Tlz_ClientFinishResult_IssuerKeyUsageForbidsSigning,
+    Tlz_ClientFinishResult_PathLenConstraintExceeded,
+    Tlz_ClientFinishResult_UnrecognizedCriticalExtension,
     Tlz_ClientFinishResult_SignatureFailed,
     Tlz_ClientFinishResult_UnsupportedSignatureScheme,
     Tlz_ClientFinishResult_Malformed,
     Tlz_ClientFinishResult_CertificateHasUnrecognizedObjectId,
 };
 
-/// The largest server end-entity certificate DER kept. A P-256 leaf is about 470
-/// bytes, 2 KiB covers larger SAN lists and RSA leaves.
-pub const MAX_SERVER_CERT_DER = 2048;
+/// The most certificate bytes kept, the end-entity plus its intermediates.
+pub const MAX_SERVER_CHAIN_DER = cert_list.MAX_CHAIN_DER;
+
+/// The largest server end-entity certificate DER kept, one sent without intermediates.
+pub const MAX_SERVER_CERT_DER = MAX_SERVER_CHAIN_DER;
 
 /// The server end-entity certificate DER.
 ///
 /// Return:
 /// - []const u8 (empty when the server sent no Certificate)
 pub fn serverCertDer(self: *const Self) []const u8 {
-    return self.server_cert[0..self.server_cert_len];
+    return self.server_chain[0..self.server_cert_len];
 }
 
-/// Trust the server certificate: chain it to `anchor_der` inside its validity
-/// window (RFC 5280) and match `hostname` against its SAN (RFC 6125).
+/// Trust the server certificate: chain it to `anchor_der`, through the intermediates
+/// the server sent, inside every validity window (RFC 5280), and match `hostname`
+/// against its SAN (RFC 6125).
 ///
 /// Note:
+/// - The server may send its intermediates in any order, and more than the path needs.
 /// - For a self-signed server the anchor is that certificate, known out of band.
 ///   Passing `serverCertDer()` as the anchor only checks it signed itself.
 ///
@@ -134,7 +162,10 @@ pub fn serverCertDer(self: *const Self) []const u8 {
 /// Return:
 /// - void on a trusted, host-matching certificate
 /// - Error.Tlz_ClientFinishResult_NoServerCertificate when none was sent
-/// - Error.Tlz_ClientFinishResult_CertificateExpired, NotYetValid, or IssuerMismatch
+/// - Error.Tlz_ClientFinishResult_CertificateExpired or CertificateNotYetValid
+/// - Error.Tlz_ClientFinishResult_CertificateIssuerMismatch when no path reaches the anchor
+/// - Error.Tlz_ClientFinishResult_IssuerNotCertificateAuthority, IssuerKeyUsageForbidsSigning,
+///   PathLenConstraintExceeded, or UnrecognizedCriticalExtension on a path that is not allowed
 /// - Error.Tlz_ClientFinishResult_CertificateHostMismatch when the host does not match
 pub fn verifyServerCert(
     self: *const Self,
@@ -145,7 +176,10 @@ pub fn verifyServerCert(
     const der = self.serverCertDer();
     if (der.len == 0) return Error.Tlz_ClientFinishResult_NoServerCertificate;
 
-    cert_verify.verifyCertChain(der, anchor_der, now_sec) catch |err| return linkError(err);
+    const sent_der = self.server_chain[0..self.server_chain_len];
+    cert_verify.verifySentChain(sent_der, anchor_der, now_sec) catch |err| {
+        return chainError(err);
+    };
     cert_verify.verifyCertHostname(der, hostname) catch |err| return hostError(err);
 }
 
@@ -177,7 +211,8 @@ fn resultWithCert(cert_der: []const u8) Self {
         .client_finished = &.{},
         .connection = undefined,
     };
-    @memcpy(result.server_cert[0..cert_der.len], cert_der);
+    @memcpy(result.server_chain[0..cert_der.len], cert_der);
+    result.server_chain_len = cert_der.len;
     result.server_cert_len = cert_der.len;
 
     return result;

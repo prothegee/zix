@@ -39,6 +39,7 @@ const Writer = @import("wire/Writer.zig");
 const record = @import("record.zig");
 const handshake = @import("handshake.zig");
 const key_schedule = @import("key_schedule.zig");
+const cert_list = @import("crypto/cert_list.zig");
 const certificate = @import("crypto/certificate.zig");
 const der_guard = @import("crypto/der_guard.zig");
 const std_rsa_verify = @import("crypto/std_rsa_verify.zig");
@@ -172,6 +173,35 @@ fn leafCertDer(cert_msg: []const u8) Inner![]const u8 {
     const cert_len = try reader.readU24();
 
     return reader.readBytes(cert_len);
+}
+
+/// Copy every certificate of a TLS 1.3 Certificate body into `result`. The decrypted
+/// flight they come from is a stack buffer that dies with `finish`.
+fn keepServerChain(result: *FinishResult, cert_msg: []const u8) Inner!void {
+    var reader: Reader = .{ .buf = cert_msg };
+    _ = try reader.readBytes(try reader.readU8());
+    var entries: Reader = .{ .buf = try reader.readBytes(try reader.readU24()) };
+
+    while (entries.remaining() > 0) {
+        const cert_der = try entries.readBytes(try entries.readU24());
+        _ = try entries.readBytes(try entries.readU16());
+
+        // Kept back to back, so each one must end where its DER says it does
+        var der_end: usize = 0;
+        _ = cert_list.next(cert_der, &der_end);
+        if (cert_der.len == 0 or der_end != cert_der.len) {
+            return Error.Tlz_Client_CertificateMalformed;
+        }
+
+        const kept = result.server_chain_len;
+        if (cert_der.len > result.server_chain.len - kept) {
+            return Error.Tlz_Client_CertificateTooLarge;
+        }
+
+        @memcpy(result.server_chain[kept..][0..cert_der.len], cert_der);
+        result.server_chain_len += cert_der.len;
+        if (kept == 0) result.server_cert_len = cert_der.len;
+    }
 }
 
 fn selectedAlpnInner(ee_msg: []const u8) Reader.Error!?Alpn {
@@ -676,17 +706,12 @@ fn finishInner(state: *State, server_flight: []const u8, out: []u8) Inner!Finish
         0,
     );
 
-    // Copy the leaf out of the decrypted flight, a stack buffer that dies with finish
-    const leaf = leafCertDer(messages.cert_msg) catch |err| return malformed(err);
-    if (leaf.len > MAX_SERVER_CERT_DER) return Error.Tlz_Client_CertificateTooLarge;
-
     var result: FinishResult = .{
         .client_finished = client_finished,
         .connection = conn,
         .alpn = parseSelectedAlpn(messages.ee_msg),
     };
-    @memcpy(result.server_cert[0..leaf.len], leaf);
-    result.server_cert_len = leaf.len;
+    keepServerChain(&result, messages.cert_msg) catch |err| return malformed(err);
     state.transcript = transcript;
 
     return result;
@@ -771,6 +796,9 @@ pub const Error = error{
 /// The largest server end-entity certificate DER `finish` keeps.
 pub const MAX_SERVER_CERT_DER = FinishResult.MAX_SERVER_CERT_DER;
 
+/// The most certificate bytes `finish` keeps, the end-entity plus its intermediates.
+pub const MAX_SERVER_CHAIN_DER = FinishResult.MAX_SERVER_CHAIN_DER;
+
 /// Phase 1: build the ClientHello and start the transcript.
 ///
 /// Usage:
@@ -841,6 +869,8 @@ pub fn start(opts: HandshakeOptions, out: []u8) Error!StartResult {
 /// - Error.Tlz_Client_Truncated when the flight does not reach the server Finished yet
 /// - Error.Tlz_Client_Decode on a malformed message
 /// - Error.Tlz_Client_UnexpectedRecord or NotServerHello on a wrong record
+/// - Error.Tlz_Client_CertificateTooLarge when the server chain is past
+///   MAX_SERVER_CHAIN_DER
 /// - Error.Tlz_Client_SignatureFailed when the CertificateVerify fails
 /// - Error.Tlz_Client_ServerFinishedMismatch when the server Finished fails
 pub fn finish(state: *State, server_flight: []const u8, out: []u8) Error!FinishResult {
@@ -1218,6 +1248,51 @@ fn certVerifyBody(out: []u8, scheme: SignatureScheme, sig_bytes: []const u8) []c
     writer.writeBytes(sig_bytes);
 
     return writer.slice();
+}
+
+/// Chain fixture (ECDSA P-256): root (CA) -> intermediate (CA, pathlen 0) -> leaf
+/// (CN=localhost, its key is EC_SCALAR_HEX), valid 2026-06-22 to 2036-06-19.
+const CHAIN_ROOT_HEX =
+    "308201753082011aa003020102021412d38e7f5cebe2037a682acad809aa89553352ce300a06082a" ++
+    "8648ce3d04030230183116301406035504030c0d746c7a2d746573742d726f6f74301e170d323630" ++
+    "3632323030303030305a170d3336303631393030303030305a30183116301406035504030c0d746c" ++
+    "7a2d746573742d726f6f743059301306072a8648ce3d020106082a8648ce3d0301070342000403b2" ++
+    "aa2e1476f47c82fba4d6d6770550b98753de1d9110de779642680cea2dcf6a5acfe48151b99b524d" ++
+    "82a8b67ad4cd69e90dd277f671b71bdbedc63eaab932a3423040301d0603551d0e04160414720fd2" ++
+    "1b83bcfd4101a837b74b220b173962aae6300f0603551d130101ff040530030101ff300e0603551d" ++
+    "0f0101ff040403020204300a06082a8648ce3d0403020349003046022100d0378f9f3bf778978010" ++
+    "ef6c6854e713496644e66dde4dc06dc496ba21da8aec022100ebfe4279b88a56043ea5feceaaba97" ++
+    "d43d4442f03620bf2e8b204b117a372bd4";
+
+const CHAIN_INT_HEX =
+    "3082016030820106a003020102021444d15c238a98ae85865ca7036a00a2728276f7a4300a06082a" ++
+    "8648ce3d04030230183116301406035504030c0d746c7a2d746573742d726f6f74301e170d323630" ++
+    "3632323030303030305a170d3336303631393030303030305a3020311e301c06035504030c15746c" ++
+    "7a2d746573742d696e7465726d6564696174653059301306072a8648ce3d020106082a8648ce3d03" ++
+    "0107034200043c345b400f4c5930a990be8f5e0704e976956677e1074735b3b8a7c967491e9e2ee1" ++
+    "cc02c0f650b928a0f9a5839bd65d292c2a49b3877bb600714bdec61283a4a326302430120603551d" ++
+    "130101ff040830060101ff020100300e0603551d0f0101ff040403020204300a06082a8648ce3d04" ++
+    "0302034800304502207c89901ad9c38479410602461a7fef64f94e8f727a8cb2c6f6defd60c87fec" ++
+    "45022100979716ef161397cd3e8ed15948a70eb5d890816d0efa93feee0c51a1318a19e4";
+
+const CHAIN_LEAF_HEX =
+    "3082016d30820112a00302010202140b0652e6eeae3faa07b737d48a673aa3c66f03da300a06082a" ++
+    "8648ce3d0403023020311e301c06035504030c15746c7a2d746573742d696e7465726d6564696174" ++
+    "65301e170d3236303632323030303030305a170d3336303631393030303030305a30143112301006" ++
+    "035504030c096c6f63616c686f73743059301306072a8648ce3d020106082a8648ce3d0301070342" ++
+    "0004c2a0121b298ac9cd389200e78d94e7bde1cc7cd8074795fab4f919799d40fdc231c5a90990ac" ++
+    "8c6166ae472f33f74fced097f2edb7b8a1974be66a4ab07f253ba3363034300c0603551d130101ff" ++
+    "04023000300e0603551d0f0101ff04040302078030140603551d11040d300b82096c6f63616c686f" ++
+    "7374300a06082a8648ce3d0403020349003046022100f724830e7e4e1cfdea11da733b7ef4360a71" ++
+    "c31653f306c33f27450288ca53a1022100850440280d6c6f236b618bb3ae386e4ea4f6dccf30f93b" ++
+    "33252838ebf4a54ec6";
+
+/// A result with nothing kept yet.
+fn emptyResult() FinishResult {
+    return .{
+        .client_finished = &.{},
+        .connection = undefined,
+    };
 }
 
 test "tlz: client, handshake against the tlz server in memory" {
@@ -1928,5 +2003,106 @@ test "tlz: client, handshake against an OpenSSL RSA server" {
     } else {
         return error.SkipZigTest;
     }
+}
+
+test "tlz: client, a server chain with its intermediate is trusted" {
+    var leaf_buf: [512]u8 = undefined;
+    var int_buf: [512]u8 = undefined;
+    var root_buf: [512]u8 = undefined;
+    const leaf = try std.fmt.hexToBytes(&leaf_buf, CHAIN_LEAF_HEX);
+    const root = try std.fmt.hexToBytes(&root_buf, CHAIN_ROOT_HEX);
+    var hello_buf: [512]u8 = undefined;
+    var server_out: [4096]u8 = undefined;
+    var finished_buf: [128]u8 = undefined;
+    const started = try start(.{
+        .client_random = @splat(0x11),
+        .ephemeral_secret = @splat(0x42),
+    }, &hello_buf);
+    var state = started.state;
+    var opts = try serverOptions(leaf, &.{});
+    opts.intermediates_der = try std.fmt.hexToBytes(&int_buf, CHAIN_INT_HEX);
+    const server = try connection.serverHandshake(opts, started.client_hello, &server_out);
+
+    const finished = try finish(&state, server.to_send, &finished_buf);
+
+    try std.testing.expectEqualSlices(u8, leaf, finished.serverCertDer());
+    try finished.verifyServerCert(root, "localhost", NOW_SEC);
+}
+
+test "tlz: client, a server chain without its intermediate is an issuer mismatch" {
+    var leaf_buf: [512]u8 = undefined;
+    var root_buf: [512]u8 = undefined;
+    const leaf = try std.fmt.hexToBytes(&leaf_buf, CHAIN_LEAF_HEX);
+    const root = try std.fmt.hexToBytes(&root_buf, CHAIN_ROOT_HEX);
+    var hello_buf: [512]u8 = undefined;
+    var server_out: [4096]u8 = undefined;
+    var finished_buf: [128]u8 = undefined;
+    const started = try start(.{
+        .client_random = @splat(0x11),
+        .ephemeral_secret = @splat(0x42),
+    }, &hello_buf);
+    var state = started.state;
+    const server = try connection.serverHandshake(
+        try serverOptions(leaf, &.{}),
+        started.client_hello,
+        &server_out,
+    );
+
+    const finished = try finish(&state, server.to_send, &finished_buf);
+
+    try std.testing.expectError(
+        FinishResult.Error.Tlz_ClientFinishResult_CertificateIssuerMismatch,
+        finished.verifyServerCert(root, "localhost", NOW_SEC),
+    );
+}
+
+test "tlz: client, keepServerChain at MAX_SERVER_CHAIN_DER is kept" {
+    var cert_der: [MAX_SERVER_CHAIN_DER]u8 = @splat(0);
+    @memcpy(cert_der[0..2], &[_]u8{ 0x30, 0x82 });
+    std.mem.writeInt(u16, cert_der[2..4], cert_der.len - 4, .big);
+    var message_buf: [MAX_SERVER_CHAIN_DER + 64]u8 = undefined;
+    const message = certificate.buildCertificate(&message_buf, &cert_der);
+    var result = emptyResult();
+
+    try keepServerChain(&result, message[4..]);
+
+    try std.testing.expectEqualSlices(u8, &cert_der, result.serverCertDer());
+}
+
+test "tlz: client, keepServerChain past MAX_SERVER_CHAIN_DER is too large" {
+    var cert_der: [MAX_SERVER_CHAIN_DER + 1]u8 = @splat(0);
+    @memcpy(cert_der[0..2], &[_]u8{ 0x30, 0x82 });
+    std.mem.writeInt(u16, cert_der[2..4], cert_der.len - 4, .big);
+    var message_buf: [MAX_SERVER_CHAIN_DER + 64]u8 = undefined;
+    const message = certificate.buildCertificate(&message_buf, &cert_der);
+    var result = emptyResult();
+
+    try std.testing.expectError(
+        Error.Tlz_Client_CertificateTooLarge,
+        keepServerChain(&result, message[4..]),
+    );
+}
+
+test "tlz: client, keepServerChain with bytes after a certificate is malformed" {
+    var message_buf: [64]u8 = undefined;
+    const cert_der = [_]u8{ 0x30, 0x01, 0xaa, 0xbb };
+    const message = certificate.buildCertificate(&message_buf, &cert_der);
+    var result = emptyResult();
+
+    try std.testing.expectError(
+        Error.Tlz_Client_CertificateMalformed,
+        keepServerChain(&result, message[4..]),
+    );
+}
+
+test "tlz: client, keepServerChain with an empty certificate is malformed" {
+    var message_buf: [64]u8 = undefined;
+    const message = certificate.buildCertificate(&message_buf, "");
+    var result = emptyResult();
+
+    try std.testing.expectError(
+        Error.Tlz_Client_CertificateMalformed,
+        keepServerChain(&result, message[4..]),
+    );
 }
 
