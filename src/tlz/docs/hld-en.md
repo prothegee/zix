@@ -139,7 +139,7 @@ sequenceDiagram
 
 ## Client
 
-`tlz.Client` (1.3) and `tlz.Client12` (1.2) mirror the server. `start` builds the ClientHello (ALPN plus a signature_algorithms list of ecdsa_secp256r1_sha256 and ed25519). `finish` takes the server flight, verifies the server signature (CertificateVerify for 1.3, ServerKeyExchange for 1.2) through `std.crypto.Certificate`, and returns a `ClientConnection`. Chain and identity checks are `verifyChain`, `verifyCertChain`, `verifyCertHostname`, and `verifyCertIdentity` (RFC 5280, RFC 6125). The IP SAN check is done by hand, since std is DNS only.
+`tlz.Client` (1.3) and `tlz.Client12` (1.2) mirror the server. `start` builds the ClientHello. The 1.3 one carries the server name (SNI), ALPN, and accepts an ECDSA P-256, Ed25519, or RSA server certificate, the 1.2 one accepts ECDSA P-256 only. `finish` takes the server flight, verifies the server signature (CertificateVerify for 1.3, ServerKeyExchange for 1.2) through `std.crypto.Certificate`, and returns a `ClientConnection`. Chain and identity checks are `verifyChain`, `verifyCertChain`, `verifyCertHostname`, and `verifyCertIdentity` (RFC 5280, RFC 6125). The IP SAN check is done by hand, since std is DNS only.
 
 ## Backend model
 
