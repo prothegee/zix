@@ -139,7 +139,7 @@ sequenceDiagram
 
 ## Client
 
-`tlz.Client` (1.3) dan `tlz.Client12` (1.2) adalah cermin dari server. `start` membangun ClientHello (ALPN ditambah daftar signature_algorithms berisi ecdsa_secp256r1_sha256 dan ed25519). `finish` menerima flight server, memverifikasi signature server (CertificateVerify untuk 1.3, ServerKeyExchange untuk 1.2) lewat `std.crypto.Certificate`, dan mengembalikan `ClientConnection`. Cek rantai dan identitas adalah `verifyChain`, `verifyCertChain`, `verifyCertHostname`, dan `verifyCertIdentity` (RFC 5280, RFC 6125). Cek SAN IP dikerjakan manual, karena std hanya mendukung DNS.
+`tlz.Client` (1.3) dan `tlz.Client12` (1.2) adalah cermin dari server. `start` membangun ClientHello. Yang 1.3 membawa nama server (SNI), ALPN, dan menerima sertifikat server ECDSA P-256, Ed25519, atau RSA, yang 1.2 hanya menerima ECDSA P-256. `finish` menerima flight server, memverifikasi signature server (CertificateVerify untuk 1.3, ServerKeyExchange untuk 1.2) lewat `std.crypto.Certificate`, dan mengembalikan `ClientConnection`. Cek rantai dan identitas adalah `verifyChain`, `verifyCertChain`, `verifyCertHostname`, dan `verifyCertIdentity` (RFC 5280, RFC 6125). Cek SAN IP dikerjakan manual, karena std hanya mendukung DNS.
 
 ## Model backend
 
