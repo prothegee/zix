@@ -27,7 +27,7 @@ Plain struct with defaults, no allocations at construction. Runtime-read fields:
 | `tls` | selects the TLS serve path when non-null (native https), else cleartext |
 | `logger` | `logSystem` lifecycle lines |
 
-`compress`, `compression_min_size`, and `compression_max_out` (the last renamed from `max_gzip_out`) are read at runtime under `.ASYNC`, `.EPOLL`, and `.URING`, where a handler opts in with `res.sendNegotiated`. `.EPOLL` and `.URING` install them once per worker (`compress.installWorker`), `.ASYNC` once per connection (`connEntry`). `max_response_headers` (the `addHeader` capacity class) and `conn_timeout_ms` (blocking models only) landed with ADR-062.
+`compress`, `compression_min_size`, and `compression_max_out` (the last renamed from `max_gzip_out`) are read at runtime under `.ASYNC`, `.EPOLL`, and `.URING`, where a handler opts in with `res.sendNegotiated`. `.EPOLL` and `.URING` install them once per worker with `compress.installWorker`, `.ASYNC` once per worker with `connection.beginWorker`. `max_response_headers` (the `addHeader` capacity class) and `conn_timeout_ms` (blocking models only) landed with ADR-062.
 
 ---
 
