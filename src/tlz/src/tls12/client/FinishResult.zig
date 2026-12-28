@@ -36,7 +36,6 @@ const std = @import("std");
 const prf = @import("../prf.zig");
 const cert_verify = @import("../../crypto/cert_verify.zig");
 const ClientConnection = @import("ClientConnection.zig");
-const Tls13FinishResult = @import("../../client/FinishResult.zig");
 
 // --------------------------------------------------------- //
 // Fields:
@@ -113,8 +112,9 @@ pub const Error = error{
     Tlz_Tls12ClientFinishResult_CertificateHasUnrecognizedObjectId,
 };
 
-/// The largest server end-entity certificate DER kept, the same cap as TLS 1.3.
-pub const MAX_SERVER_CERT_DER = Tls13FinishResult.MAX_SERVER_CERT_DER;
+/// The largest server end-entity certificate DER kept. A P-256 leaf is about 470
+/// bytes, 2 KiB covers larger SAN lists.
+pub const MAX_SERVER_CERT_DER = 2048;
 
 /// The server end-entity certificate DER.
 ///
