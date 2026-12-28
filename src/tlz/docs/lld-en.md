@@ -145,12 +145,13 @@ Constant-time Montgomery arithmetic for the CRT sign: multiply, a dedicated squa
 
 - `verifyCertChain(end_entity_der, trust_anchor_der, now_sec)`: one link, the leaf against its issuer (name, validity window, signature).
 - `verifyChain(chain_der, trust_anchor_der, now_sec)`: a full [leaf, intermediate, ...] chain to an anchor. Each link through `verifyCertChain`, plus the path constraints of `cert_verify/PathConstraints.zig`: basicConstraints (cA, pathLen), keyUsage keyCertSign, and refusal of an unknown critical extension. std does not expose these, so the v3 extensions are walked by hand with the `der_guard` reader.
+- `verifySentChain(sent_der, trust_anchor_der, now_sec)`: the certificates as a server sent them, leaf first, then intermediates in any order and possibly extra ones (RFC 8446 4.4.2). It follows the issuer names to the anchor, at most 8 certificates, then runs `verifyChain` on that path. A leaf the anchor issued directly goes through `verifyCertChain`.
 - `verifyCertHostname(end_entity_der, host)`: DNS identity through std.
 - `verifyCertIdentity(end_entity_der, host)`: a DNS SAN, or an iPAddress SAN when `host` is an IPv4 literal (scanning for the `0x87 0x04 <4 bytes>` GeneralName, since std is DNS only).
 
 ## client.zig, client/
 
-`start(opts, out)` builds the ClientHello from `client_random`, `ephemeral_secret`, the server name, and the ALPN offer, and returns the bytes plus a `State`. `finish(state, server_flight, out)` reads the server flight, verifies the CertificateVerify against the server certificate, checks the server Finished, and returns `FinishResult { connection, client_finished, alpn, ... }`. `verifyServerCert` on the result runs the chain and hostname checks. `ClientConnection` mirrors the server `Connection` (`writeAppData`, `readAppData`, `closeNotify`).
+`start(opts, out)` builds the ClientHello from `client_random`, `ephemeral_secret`, the server name, and the ALPN offer, and returns the bytes plus a `State`. `finish(state, server_flight, out)` reads the server flight, verifies the CertificateVerify against the server certificate, checks the server Finished, and returns `FinishResult { connection, client_finished, alpn, ... }`. `verifyServerCert` on the result runs `verifySentChain` and the hostname check. The result keeps every certificate the server sent, at most 8 KiB of DER, past that `finish` returns `Tlz_Client_CertificateTooLarge`. `ClientConnection` mirrors the server `Connection` (`writeAppData`, `readAppData`, `closeNotify`).
 
 The flight may span any number of records, with or without a ChangeCipherSpec (RFC 8446 5.1, D.4): tlz sends three, OpenSSL one per message. `finish` decrypts until the server Finished. A flight that does not reach it is `Tlz_Client_Truncated` with `state` untouched, so the caller reads one more record and calls again. A malformed message inside a whole record is `Tlz_Client_Decode`. The decrypted flight is at most 10 KiB.
 
