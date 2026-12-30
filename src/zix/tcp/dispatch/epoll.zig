@@ -41,6 +41,7 @@ const HandlerFn = @import("../handler.zig").HandlerFn;
 const FrameFn = @import("../frame.zig").FrameFn;
 const connection = @import("../connection.zig");
 const log = @import("../log.zig");
+const AcceptPause = @import("../../multiplexers/AcceptPause.zig");
 
 // --------------------------------------------------------- //
 // Private:
@@ -94,16 +95,25 @@ fn failSetup(ctx: *const WorkerCtx) void {
 }
 
 /// Accept every queued connection on listener_fd and start one io task each.
-fn acceptAll(ctx: *const WorkerCtx, listener_fd: std.posix.fd_t, tasks: *std.Io.Group) void {
+///
+/// Return:
+/// - null when no connection is left to accept
+/// - linux.E when the process is out of descriptors or memory. The listener stays
+///   ready, so the caller pauses it.
+fn acceptAll(
+    ctx: *const WorkerCtx,
+    listener_fd: std.posix.fd_t,
+    tasks: *std.Io.Group,
+) ?linux.E {
     const io = ctx.config.io;
 
     while (true) {
         const rc = linux.accept4(listener_fd, null, null, std.posix.SOCK.CLOEXEC);
         switch (linux.errno(rc)) {
             .SUCCESS => {},
-            .AGAIN => return,
+            .AGAIN => return null,
             .INTR, .CONNABORTED => continue,
-            else => return,
+            else => |errno| return if (AcceptPause.outOfResources(errno)) errno else null,
         }
 
         const fd: std.posix.fd_t = @intCast(rc);
@@ -128,6 +138,23 @@ fn acceptAll(ctx: *const WorkerCtx, listener_fd: std.posix.fd_t, tasks: *std.Io.
     }
 }
 
+/// Leave the listener alone for a moment after an accept found no free descriptor or
+/// memory, and log it.
+fn pauseAccept(
+    config: Config,
+    pause: *AcceptPause,
+    epfd: std.posix.fd_t,
+    listener_fd: std.posix.fd_t,
+    errno: linux.E,
+) void {
+    @branchHint(.cold);
+
+    const data: u64 = @intCast(listener_fd);
+    if (!pause.beginEpoll(epfd, listener_fd, data, AcceptPause.nowMs())) return;
+
+    log.logSystem(config, .WARN, "accept error: {s}", .{@tagName(errno)});
+}
+
 fn workerMain(ctx: WorkerCtx) void {
     var worker = ctx;
     const io = worker.config.io;
@@ -149,9 +176,10 @@ fn workerMain(ctx: WorkerCtx) void {
     const epfd: std.posix.fd_t = @intCast(epfd_rc);
     defer _ = linux.close(epfd);
 
+    const listener_data: u64 = @intCast(listener_fd);
     var listener_event = linux.epoll_event{
         .events = linux.EPOLL.IN,
-        .data = .{ .fd = listener_fd },
+        .data = .{ .u64 = listener_data },
     };
     const add_rc = linux.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, listener_fd, &listener_event);
     if (linux.errno(add_rc) != .SUCCESS) {
@@ -165,9 +193,16 @@ fn workerMain(ctx: WorkerCtx) void {
     var tasks: std.Io.Group = .init;
     defer tasks.cancel(io);
 
+    var accept_pause: AcceptPause = .{};
     var events: [EPOLL_MAX_EVENTS]linux.epoll_event = undefined;
     while (!worker.stop.load(.acquire)) {
-        const wait_rc = linux.epoll_wait(epfd, &events, EPOLL_MAX_EVENTS, EPOLL_WAIT_TIMEOUT_MS);
+        const wait_ms = accept_pause.epollWaitMs(
+            epfd,
+            listener_fd,
+            listener_data,
+            EPOLL_WAIT_TIMEOUT_MS,
+        );
+        const wait_rc = linux.epoll_wait(epfd, &events, EPOLL_MAX_EVENTS, wait_ms);
         switch (linux.errno(wait_rc)) {
             .SUCCESS => {},
             .INTR => continue,
@@ -180,7 +215,11 @@ fn workerMain(ctx: WorkerCtx) void {
 
         const event_count: usize = @intCast(wait_rc);
         for (events[0..event_count]) |event| {
-            if (event.data.fd == listener_fd) acceptAll(&worker, listener_fd, &tasks);
+            if (event.data.u64 != listener_data) continue;
+
+            if (acceptAll(&worker, listener_fd, &tasks)) |errno| {
+                pauseAccept(worker.config, &accept_pause, epfd, listener_fd, errno);
+            }
         }
     }
 }
@@ -415,6 +454,42 @@ fn testRoundtrip(port: u16, payload: []const u8, out: []u8) ![]u8 {
     return frame.readFrame(&stream_reader.interface, out);
 }
 
+fn testListener() !std.Io.net.Server {
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    const listener = try address.listen(std.testing.io, .{ .mode = .stream });
+    try std.testing.expect(setNonBlock(listener.socket.handle));
+
+    return listener;
+}
+
+/// Run accept_fn while this process may open no new descriptor.
+fn withoutDescriptors(context: anytype, comptime accept_fn: anytype) !?linux.E {
+    const saved = try std.posix.getrlimit(.NOFILE);
+    var none = saved;
+    none.cur = 0;
+    try std.posix.setrlimit(.NOFILE, none);
+
+    const failure = accept_fn(context);
+    try std.posix.setrlimit(.NOFILE, saved);
+
+    return failure;
+}
+
+fn testAccept(listener_fd: std.posix.fd_t) ?linux.E {
+    const ctx = WorkerCtx{
+        .config = testConfig("127.0.0.1", 0, null),
+        .handler = null,
+        .frame_fn = null,
+        .listener = undefined,
+        .stop = undefined,
+        .failed = undefined,
+    };
+    var tasks: std.Io.Group = .init;
+    defer tasks.cancel(std.testing.io);
+
+    return acceptAll(&ctx, listener_fd, &tasks);
+}
+
 test "zix tcp: epoll, workerCount keeps an explicit count" {
     try std.testing.expectEqual(@as(usize, 3), workerCount(3));
 }
@@ -528,5 +603,28 @@ test "zix tcp: epoll, workerMain returns once stop is set" {
     worker.thread.join();
 
     try std.testing.expect(!failed.load(.acquire));
+}
+
+test "zix tcp: epoll, acceptAll with nothing pending reports no failure" {
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
+
+    var listener = try testListener();
+    defer listener.deinit(std.testing.io);
+
+    try std.testing.expectEqual(@as(?linux.E, null), testAccept(listener.socket.handle));
+}
+
+test "zix tcp: epoll, acceptAll reports MFILE when out of descriptors" {
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
+
+    var listener = try testListener();
+    defer listener.deinit(std.testing.io);
+
+    var client = try listener.socket.address.connect(std.testing.io, .{ .mode = .stream });
+    defer client.close(std.testing.io);
+
+    const failure = try withoutDescriptors(listener.socket.handle, testAccept);
+
+    try std.testing.expectEqual(@as(?linux.E, .MFILE), failure);
 }
 
