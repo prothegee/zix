@@ -336,6 +336,7 @@ These hold for every model:
 - `workers` is the worker count of every model (the optimal value is around cpu count). Oversubscribing it only adds scheduler churn.
 - Every route, including server-streaming, is dispatched inline on the worker (no per-stream thread). Under `.EPOLL` and `.URING` a long-running or unbounded stream blocks the other connections on that worker. Under `.ASYNC` it holds its worker and the other calls of its connection, so set `workers` above the number of streams expected open at once.
 - Server-streaming replies coalesce many gRPC messages into each HTTP/2 DATA frame (up to the 16 KiB default max frame size) instead of one frame per message, so a chatty stream costs far fewer frames on the wire and far less per-frame parsing on the client. See the LLD for the mechanism.
+- Under `.EPOLL` and `.URING`, when descriptors or memory run out, the worker leaves its listener alone for 10 ms and keeps serving its open connections. Waiting clients stay in the kernel backlog. A WARN line is logged at most once per second per listener.
 
 The advertised `max_streams` must be at least the client's concurrent-stream count. A client (for example a benchmark with 100 parallel streams per connection) opens streams optimistically before it sees the server SETTINGS, and any beyond `max_streams` are answered with `REFUSED_STREAM`.
 
