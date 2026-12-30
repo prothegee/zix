@@ -157,6 +157,9 @@ __**Update:**__
         - Fixed: a TLS 1.2 response of 16 KiB or more did not arrive.
         - Fixed: a TLS 1.3 client that needed a HelloRetryRequest was refused when it sent a
           ChangeCipherSpec before its second hello.
+    - Fixed: `.EPOLL` and `.URING`, with and without `tls`, used a full CPU core per worker and
+      logged nothing while the process was out of descriptors or memory. The listener now
+      waits 10 ms before the next accept, and the error is logged at WARN once per second.
     - `.EPOLL` and `.URING` also serve TLS 1.2 and answer with a HelloRetryRequest, and a refused
       handshake gets the alert for its cause (was always handshake_failure).
     - `.EPOLL` and `.URING` install `send_date_header`, `max_response_headers`,
