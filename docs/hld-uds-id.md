@@ -86,6 +86,7 @@ flowchart TD
 - Berkas socket lama di-unlink sebelum binding (restart aman setelah crash).
 - Setiap koneksi yang diterima di-dispatch sebagai task konkuren melalui `io.concurrent()`.
 - Fallback ke dispatch sinkron jika concurrent pool habis.
+- Accept yang gagal dicatat di WARN. Saat descriptor atau memori habis, accept berikutnya menunggu 10 ms.
 - Berkas socket di-unlink kembali saat `run()` selesai.
 
 ---
