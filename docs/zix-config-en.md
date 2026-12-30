@@ -318,7 +318,7 @@ Build one Logger with this config and attach it by pointer to any engine's `logg
 | save_file | "log" | base name for log files | | set the file base name | | | |
 | save_min_level | `.INFO` | minimum level for file output | | raise to log fewer lines to file | | | |
 | max_lines | 1000000 | lines per file before rotating to the next sequence number | rotation frequency | raise for fewer, larger files | more frequent rotation | larger files | |
-| write_buf_size | 65536 | file write-buffer size in bytes, batches log lines per write() to disk | log write() batching | raise to cut disk syscalls, lower to bound memory | more frequent flushes | larger buffered loss window on crash | minor |
+| write_buf_size | 131072 | file write-buffer size in bytes, batches log lines per write() to disk | log write() batching | raise to cut disk syscalls, lower to bound memory | more frequent flushes | larger buffered loss window on crash | minor |
 
 ## Notes
 
