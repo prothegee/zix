@@ -13,13 +13,13 @@ pub const Logger = struct {
     locked: std.atomic.Value(bool),   // spinlock
 
     file_fd: std.posix.fd_t,          // -1 when no file is open
-    current_date: [10]u8,             // "YYYY-MM-DD" of currently open file
+    current_day: u32,                 // days since the Unix epoch of currently open file
     file_seq: u32,                    // sequence counter for file rotation
     line_count: u64,                  // lines written to current file
     file_suspended: bool,             // true after unrecoverable file I/O error
 
-    file_sink: Sink,                  // dua buffer 64 KB untuk berkas log (kosong jika save_path == "")
-    console_sink: Sink,               // dua buffer 64 KB untuk console (kosong jika console == .OFF)
+    file_sink: Sink,                  // dua buffer 128 KB untuk berkas log (kosong jika save_path == "")
+    console_sink: Sink,               // dua buffer 128 KB untuk console (kosong jika console == .OFF)
     flusher: Flusher,                 // thread latar belakang yang memiliki setiap penulisan
     flusher_unavailable: bool,        // true saat thread gagal dijalankan, drain berjalan inline
 };
@@ -46,7 +46,7 @@ Semua metode log mengikuti pola yang sama:
 3. Format `line` ke dalam stack buffer 4096 byte melalui `std.fmt.bufPrint`.
 4. `spinLock()`.
 5. Jika console aktif: `rawWrite(STDERR_FILENO, line + "\n")`.
-6. Jika file aktif: `ensureFileLocked(&ts.date)` lalu `writeLineLocked(line)`.
+6. Jika file aktif: `ensureFileLocked(&timestamp)` lalu `writeLineLocked(line)`.
 7. `spinUnlock()`.
 
 Semua pemformatan terjadi sebelum lock diperoleh. Waktu tahan lock sebanding dengan `memcpy` ke dalam write buffer, biasanya beberapa ratus nanodetik.
@@ -83,11 +83,13 @@ CAS loop pada `locked: std.atomic.Value(bool)`:
 
 Spinlock benar di bawah konkurensi tinggi karena lock hanya dipegang untuk satu `memcpy` ke buffer aktif dan tidak lebih. Lock tidak pernah dipegang melintasi syscall: flush thread melepasnya sebelum menulis dan mengambilnya kembali setelahnya, sehingga disk yang lambat tidak dapat menahan producer.
 
+Lock, state file, dan setiap sink dimulai di cache line masing-masing. Producer membaca flag suspend dan mask level tanpa lock, jadi berbagi cache line dengan state yang ditulis pemegang lock akan memperlambat setiap producer.
+
 ---
 
 ## Write Buffer
 
-Dialokasikan oleh `init()` per destinasi yang aktif, dua buffer masing-masing (`write_buf_size`, 64 KB secara default, dinaikkan agar memuat satu record utuh bila disetel lebih kecil).
+Dialokasikan oleh `init()` per destinasi yang aktif, dua buffer masing-masing (`write_buf_size`, 128 KB secara default, dinaikkan agar memuat satu record utuh bila disetel lebih kecil).
 
 `appendLocked(sink, kind, line)`:
 1. `sink.tryAppend(line)`: `@memcpy` record dan `'\n'` penutup ke `bufs[active]` bila masih muat, lalu kembali.
@@ -112,7 +114,7 @@ Flush thread tidur 20 us antar pass selama sebuah burst mungkin masih berjalan, 
 
 ## Algoritma Rotasi
 
-`ensureFileLocked(date: *const [10]u8)` dipanggil sebelum setiap penulisan ke berkas:
+`ensureFileLocked(timestamp: *const Timestamp)` dipanggil sebelum setiap penulisan ke berkas:
 
 ```
 if file_suspended: return
@@ -146,7 +148,8 @@ Direktori tanggal dibuat dengan `mkdirat` di setiap pembukaan berkas. `mkdirat` 
 
 ## Timestamp
 
-`getTimestamp()` memanggil `clock_gettime(.REALTIME)` melalui `std.os.linux.clock_gettime` (syscall langsung). Field kalender dihitung menggunakan `std.time.epoch`. Output:
+`Timestamp.now()` memanggil `clock_gettime(.REALTIME)` melalui `std.os.linux.clock_gettime` (syscall langsung). Field kalender dihitung menggunakan `std.time.epoch`. Output:
+- `day`: jumlah hari sejak Unix epoch (`u32`), yang dibandingkan saat cek pergantian hari
 - `date`: `"YYYY-MM-DD"` (10 byte, stack)
 - `time`: `"HH:MM:SS.mmm"` (12 byte, stack)
 
