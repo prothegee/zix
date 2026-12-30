@@ -40,6 +40,7 @@ const ConnArgs = @import("../ConnArgs.zig");
 const ServeOpts = @import("../ServeOpts.zig");
 const connection = @import("../connection.zig");
 const log = @import("../log.zig");
+const AcceptPause = @import("../../../multiplexers/AcceptPause.zig");
 const cpu_affinity = @import("../../../multiplexers/cpu_affinity.zig");
 const reuseport = @import("../../../multiplexers/reuseport.zig");
 
@@ -90,23 +91,32 @@ fn failSetup(ctx: *const WorkerCtx) void {
     ctx.stop.store(true, .release);
 }
 
-/// Accept every queued connection on listener_fd and start one session task
-/// each. Return the count accepted.
-fn acceptAll(ctx: *const WorkerCtx, listener_fd: std.posix.fd_t, tasks: *std.Io.Group) u64 {
+/// Accept every queued connection on listener_fd, start one session task each, and
+/// add the count to accepted.
+///
+/// Return:
+/// - null when no connection is left to accept
+/// - linux.E when the process is out of descriptors or memory. The listener stays
+///   ready, so the caller pauses it.
+fn acceptAll(
+    ctx: *const WorkerCtx,
+    listener_fd: std.posix.fd_t,
+    tasks: *std.Io.Group,
+    accepted: *u64,
+) ?linux.E {
     const io = ctx.config.io;
-    var accepted: u64 = 0;
 
     while (true) {
         const rc = linux.accept4(listener_fd, null, null, std.posix.SOCK.CLOEXEC);
         switch (linux.errno(rc)) {
             .SUCCESS => {},
-            .AGAIN => return accepted,
+            .AGAIN => return null,
             .INTR, .CONNABORTED => continue,
-            else => return accepted,
+            else => |errno| return if (AcceptPause.outOfResources(errno)) errno else null,
         }
 
         const fd: std.posix.fd_t = @intCast(rc);
-        accepted += 1;
+        accepted.* += 1;
 
         const args = .{ConnArgs{
             .io = io,
@@ -124,6 +134,23 @@ fn acceptAll(ctx: *const WorkerCtx, listener_fd: std.posix.fd_t, tasks: *std.Io.
             error.ConcurrencyUnavailable => @call(.auto, connection.dispatchConn, args),
         };
     }
+}
+
+/// Leave the listener alone for a moment after an accept found no free descriptor or
+/// memory, and log it.
+fn pauseAccept(
+    config: Config,
+    pause: *AcceptPause,
+    epfd: std.posix.fd_t,
+    listener_fd: std.posix.fd_t,
+    errno: linux.E,
+) void {
+    @branchHint(.cold);
+
+    const data: u64 = @intCast(listener_fd);
+    if (!pause.beginEpoll(epfd, listener_fd, data, AcceptPause.nowMs())) return;
+
+    log.logSystem(config, .WARN, "accept error: {s}", .{@tagName(errno)});
 }
 
 fn workerMain(ctx: WorkerCtx) void {
@@ -149,9 +176,10 @@ fn workerMain(ctx: WorkerCtx) void {
     const epfd: std.posix.fd_t = @intCast(epfd_rc);
     defer _ = linux.close(epfd);
 
+    const listener_data: u64 = @intCast(listener_fd);
     var listener_event = linux.epoll_event{
         .events = linux.EPOLL.IN,
-        .data = .{ .fd = listener_fd },
+        .data = .{ .u64 = listener_data },
     };
     const add_rc = linux.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, listener_fd, &listener_event);
     if (linux.errno(add_rc) != .SUCCESS) {
@@ -166,9 +194,16 @@ fn workerMain(ctx: WorkerCtx) void {
     defer tasks.cancel(io);
 
     var accepted: u64 = 0;
+    var accept_pause: AcceptPause = .{};
     var events: [EPOLL_MAX_EVENTS]linux.epoll_event = undefined;
     while (!worker.stop.load(.acquire)) {
-        const wait_rc = linux.epoll_wait(epfd, &events, EPOLL_MAX_EVENTS, EPOLL_WAIT_TIMEOUT_MS);
+        const wait_ms = accept_pause.epollWaitMs(
+            epfd,
+            listener_fd,
+            listener_data,
+            EPOLL_WAIT_TIMEOUT_MS,
+        );
+        const wait_rc = linux.epoll_wait(epfd, &events, EPOLL_MAX_EVENTS, wait_ms);
         switch (linux.errno(wait_rc)) {
             .SUCCESS => {},
             .INTR => continue,
@@ -181,8 +216,10 @@ fn workerMain(ctx: WorkerCtx) void {
 
         const event_count: usize = @intCast(wait_rc);
         for (events[0..event_count]) |event| {
-            if (event.data.fd == listener_fd) {
-                accepted += acceptAll(&worker, listener_fd, &tasks);
+            if (event.data.u64 != listener_data) continue;
+
+            if (acceptAll(&worker, listener_fd, &tasks, &accepted)) |errno| {
+                pauseAccept(worker.config, &accept_pause, epfd, listener_fd, errno);
             }
         }
     }
@@ -466,6 +503,44 @@ fn testStopWorker(worker: TestWorker) void {
     worker.thread.join();
 }
 
+fn testListener() !std.Io.net.Server {
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    const listener = try address.listen(std.testing.io, .{ .mode = .stream });
+    try std.testing.expect(setNonBlock(listener.socket.handle));
+
+    return listener;
+}
+
+/// Run accept_fn while this process may open no new descriptor.
+fn withoutDescriptors(context: anytype, comptime accept_fn: anytype) !?linux.E {
+    const saved = try std.posix.getrlimit(.NOFILE);
+    var none = saved;
+    none.cur = 0;
+    try std.posix.setrlimit(.NOFILE, none);
+
+    const failure = accept_fn(context);
+    try std.posix.setrlimit(.NOFILE, saved);
+
+    return failure;
+}
+
+fn testAccept(listener_fd: std.posix.fd_t) ?linux.E {
+    const ctx = WorkerCtx{
+        .config = testConfig("127.0.0.1", 0, null),
+        .opts = .{},
+        .listener = undefined,
+        .worker_id = 0,
+        .stop = undefined,
+        .failed = undefined,
+    };
+    var tasks: std.Io.Group = .init;
+    defer tasks.cancel(std.testing.io);
+
+    var accepted: u64 = 0;
+
+    return acceptAll(&ctx, listener_fd, &tasks, &accepted);
+}
+
 test "zix fix: epoll, workerCount uses the configured count" {
     if (comptime !linux_only) return error.SkipZigTest;
 
@@ -574,5 +649,28 @@ test "zix fix: epoll, workerMain returns once stop is set" {
     worker.thread.join();
 
     try std.testing.expect(!failed.load(.acquire));
+}
+
+test "zix fix: epoll, acceptAll with nothing pending reports no failure" {
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
+
+    var listener = try testListener();
+    defer listener.deinit(std.testing.io);
+
+    try std.testing.expectEqual(@as(?linux.E, null), testAccept(listener.socket.handle));
+}
+
+test "zix fix: epoll, acceptAll reports MFILE when out of descriptors" {
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
+
+    var listener = try testListener();
+    defer listener.deinit(std.testing.io);
+
+    var client = try listener.socket.address.connect(std.testing.io, .{ .mode = .stream });
+    defer client.close(std.testing.io);
+
+    const failure = try withoutDescriptors(listener.socket.handle, testAccept);
+
+    try std.testing.expectEqual(@as(?linux.E, .MFILE), failure);
 }
 
