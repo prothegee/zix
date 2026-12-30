@@ -439,7 +439,15 @@ layers as primitives too, so a peer or a test harness can build the other side o
 
 | Module | Coverage |
 | :- | :- |
-| `logger/logger.zig` | `refAllDecls` + behavioral: init and deinit with no save_path, system() below save_min_level is silent, access() below save_min_level is silent, statusLevel mapping (100=DEBUG 200=INFO 301=INFO 404=WARN 500=ERROR), conn/packet/frame/session/rpc below save_min_level are silent |
+| `logger/Logger.zig` | no destination writes nothing, `init` creates the day file, every line format and its level, console gates and `console_fd`, rotation at `max_lines`, the `999999` sequence cap suspends and reports once, `ERROR` / `flush` / `deinit` drain, inline drain without a flush thread, eight threads lose and tear no line, a new day gets its own directory and sequence 0, the suspend flag and level masks share no cache line with hot state, `init` frees every buffer when an allocation fails |
+| `logger/Config.zig` | every default (`write_buf_size` 128 KB, `max_lines` 1000000), a partial literal keeps the other defaults |
+| `logger/Sink.zig` | disabled sink, append and its newline, refuse when full, exact fit and one byte past the cap, swap, pending bytes, idle |
+| `logger/Flusher.zig` | stop without a start, passes run until stopped, one final pass on stop, restart after a stop |
+| `logger/FileSink.zig` | `writeAll` partial / EINTR / zero / errno / empty, `open` creates the day file, append, a bad `save_path` suspends and reports once |
+| `logger/Timestamp.zig` | epoch, known date, leap day, last second of the day, day number, rollover at midnight and back, three digits of milliseconds |
+| `logger/format.zig` | a record that fits, overflow mark, exact fit, level labels, status mapping, system record prefix |
+| `logger/console_mode.zig`, `logger/dir.zig` | enum values and member count |
+| `logger/windows_file.zig` | open failure off Windows, empty path rejected on Windows |
 
 ### zix.Utils
 
