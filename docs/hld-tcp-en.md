@@ -38,7 +38,7 @@ src/zix/tcp
 |___/http2                   (zix.Http2 and zix.Grpc, separate engines)
 |___Config.zig               (server config, exported as ServerConfig)
 |___ConnArgs.zig             (what one accepted connection needs)
-|___RespSink.zig             (coalescing reply buffer of the ring path)
+|___RespSink.zig             (coalescing reply buffer of the frame loops)
 |___Server.zig               (Server: init variants, model gate, run)
 |___Tcp.zig                  (namespace: zix.Tcp)
 |___args.zig                 (--ip and --port overrides)
@@ -142,7 +142,8 @@ flowchart TD
 ```
 
 - When the io has no concurrency left, the connection runs inline on the accept loop.
-- An accept failure is logged and the loop keeps accepting. A canceled or shut down listener ends `run()`, and the open connections are canceled with it.
+- Every connection sets `TCP_NODELAY`. The replies of a `FrameFn` to frames that arrived together leave in one write, under every model.
+- An accept failure is logged and the loop keeps accepting. When descriptors or memory run out, the next accept waits 10 ms. A canceled or shut down listener ends `run()`, and the open connections are canceled with it.
 
 ### EPOLL
 
@@ -151,6 +152,7 @@ Shared-nothing: each worker owns one `SO_REUSEPORT` listener and one epoll insta
 - All listeners bind in `run()` before any worker starts, so a bind failure returns from `run()` as `ZixTcp_Server_ListenFailed`.
 - A worker only accepts. Each accepted connection runs as an io task, so a long connection never blocks the accept loop.
 - `workers = 0` means one worker per CPU (`std.Thread.getCpuCount`). Each worker thread uses `worker_stack_size_bytes`.
+- When descriptors or memory run out, the worker leaves its listener alone for 10 ms and the open connections go on. Waiting clients stay in the kernel backlog. A WARN line is logged at most once per second per listener. `.URING` does the same.
 - A worker that cannot set up its epoll loop stops the whole group, and `run()` returns `ZixTcp_Server_SetupFailed`.
 
 ### URING (framed path only)
@@ -276,7 +278,7 @@ A matching `tcp_client` example lands with `zix.Client.Tcp`.
 
 `ServerConfig.logger: ?*Logger = null`. When set:
 
-- `system(level, "tcp", ...)` for the listening line, setup failures, accept errors under `.ASYNC`, and the per-worker frame count of a `.URING` worker when it stops.
+- `system(level, "tcp", ...)` for the listening line, setup failures, accept errors, and the per-worker frame count of a `.URING` worker when it stops.
 - `conn(peer, dur_ms, err)` after each connection closes under `.ASYNC` and `.EPOLL`. `peer` is the remote address (`"1.2.3.4:54321"`, or `"-"` when it cannot be read). `dur_ms` is the connection duration on the monotonic clock. `err` is null.
 
 Without a logger, the lifecycle lines go to `std.log`.
