@@ -318,7 +318,7 @@ Bangun satu Logger dengan config ini dan lampirkan lewat pointer ke field `logge
 | save_file | "log" | nama dasar file log | | set nama dasar file | | | |
 | save_min_level | `.INFO` | level minimum untuk output file | | naikkan untuk menulis lebih sedikit baris ke file | | | |
 | max_lines | 1000000 | baris per file sebelum rotasi ke nomor urut berikutnya | frekuensi rotasi | naikkan untuk file lebih sedikit dan besar | rotasi lebih sering | file lebih besar | |
-| write_buf_size | 65536 | ukuran buffer write file (byte), membatch baris log per write() ke disk | batching write() log | naikkan untuk memangkas syscall disk, turunkan untuk membatasi memori | flush lebih sering | window kehilangan ter-buffer lebih besar saat crash | minor |
+| write_buf_size | 131072 | ukuran buffer write file (byte), membatch baris log per write() ke disk | batching write() log | naikkan untuk memangkas syscall disk, turunkan untuk membatasi memori | flush lebih sering | window kehilangan ter-buffer lebih besar saat crash | minor |
 
 ## Catatan
 
