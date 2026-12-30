@@ -38,7 +38,7 @@ src/zix/tcp
 |___/http2                   (zix.Http2 dan zix.Grpc, engine terpisah)
 |___Config.zig               (config server, di-export sebagai ServerConfig)
 |___ConnArgs.zig             (yang dibutuhkan satu koneksi yang diterima)
-|___RespSink.zig             (buffer balasan coalescing untuk jalur ring)
+|___RespSink.zig             (buffer balasan coalescing untuk frame loop)
 |___Server.zig               (Server: varian init, gate model, run)
 |___Tcp.zig                  (namespace: zix.Tcp)
 |___args.zig                 (override --ip dan --port)
@@ -142,7 +142,8 @@ flowchart TD
 ```
 
 - Saat io tidak punya sisa konkurensi, koneksi berjalan inline di accept loop.
-- Kegagalan accept dicatat dan loop tetap menerima koneksi. Listener yang di-cancel atau di-shutdown mengakhiri `run()`, dan koneksi yang masih terbuka ikut di-cancel.
+- Setiap koneksi memasang `TCP_NODELAY`. Balasan `FrameFn` untuk frame yang datang bersamaan keluar dalam satu write, di semua model.
+- Kegagalan accept dicatat dan loop tetap menerima koneksi. Saat descriptor atau memori habis, accept berikutnya menunggu 10 ms. Listener yang di-cancel atau di-shutdown mengakhiri `run()`, dan koneksi yang masih terbuka ikut di-cancel.
 
 ### EPOLL
 
@@ -151,6 +152,7 @@ Shared-nothing: setiap worker memiliki satu listener `SO_REUSEPORT` dan satu epo
 - Semua listener di-bind di `run()` sebelum worker mana pun mulai, sehingga kegagalan bind kembali dari `run()` sebagai `ZixTcp_Server_ListenFailed`.
 - Worker hanya melakukan accept. Setiap koneksi yang diterima berjalan sebagai io task, sehingga koneksi panjang tidak pernah memblokir accept loop.
 - `workers = 0` berarti satu worker per CPU (`std.Thread.getCpuCount`). Setiap thread worker memakai `worker_stack_size_bytes`.
+- Saat descriptor atau memori habis, worker membiarkan listener-nya selama 10 ms dan koneksi yang terbuka tetap berjalan. Client yang menunggu tetap di backlog kernel. Satu baris WARN dicatat paling banyak sekali per detik per listener. `.URING` melakukan hal yang sama.
 - Worker yang gagal menyiapkan loop epoll menghentikan seluruh grup, dan `run()` mengembalikan `ZixTcp_Server_SetupFailed`.
 
 ### URING (hanya jalur framed)
@@ -276,7 +278,7 @@ Contoh `tcp_client` yang sepadan menyusul bersama `zix.Client.Tcp`.
 
 `ServerConfig.logger: ?*Logger = null`. Saat diisi:
 
-- `system(level, "tcp", ...)` untuk baris listening, kegagalan setup, error accept di `.ASYNC`, dan jumlah frame per worker `.URING` saat worker berhenti.
+- `system(level, "tcp", ...)` untuk baris listening, kegagalan setup, error accept, dan jumlah frame per worker `.URING` saat worker berhenti.
 - `conn(peer, dur_ms, err)` setelah setiap koneksi ditutup di `.ASYNC` dan `.EPOLL`. `peer` adalah alamat remote (`"1.2.3.4:54321"`, atau `"-"` saat tidak bisa dibaca). `dur_ms` adalah durasi koneksi pada monotonic clock. `err` bernilai null.
 
 Tanpa logger, baris lifecycle masuk ke `std.log`.
