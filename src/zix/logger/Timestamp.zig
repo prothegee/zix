@@ -37,6 +37,8 @@ const builtin = @import("builtin");
 // --------------------------------------------------------- //
 // Fields:
 
+/// Days since the Unix epoch, the same day `date` spells out.
+day: u32,
 /// `YYYY-MM-DD`.
 date: [10]u8,
 /// `HH:MM:SS.mmm`.
@@ -49,6 +51,7 @@ const Self = @This();
 
 const Cache = struct {
     secs: u64 = std.math.maxInt(u64),
+    day: u32 = undefined,
     date: [10]u8 = undefined,
     hms: [8]u8 = undefined,
 };
@@ -81,6 +84,7 @@ fn fromEpoch(secs: u64, ms: u16) Self {
     const month_day = year_day.calculateMonthDay();
 
     var timestamp: Self = undefined;
+    timestamp.day = @intCast(epoch_day.day);
 
     write4(timestamp.date[0..4], year_day.year);
     timestamp.date[4] = '-';
@@ -142,22 +146,38 @@ fn clockNs() u64 {
 
 /// Read the current UTC stamp.
 ///
+/// Return:
+/// - Timestamp of this moment
+/// - Timestamp of the Unix epoch when the clock cannot be read
+pub fn now() Self {
+    return fromNs(clockNs());
+}
+
+/// Build the UTC stamp of a moment given in nanoseconds since the Unix epoch.
+///
 /// Note:
 /// - The civil date and `HH:MM:SS` are cached per thread for the whole second,
 ///   so a burst formats only the milliseconds per record.
-pub fn now() Self {
-    const ns = clockNs();
+///
+/// Param:
+/// ns - u64 (nanoseconds since the Unix epoch)
+///
+/// Return:
+/// - Timestamp
+pub fn fromNs(ns: u64) Self {
     const secs: u64 = ns / std.time.ns_per_s;
     const ms: u16 = @intCast((ns % std.time.ns_per_s) / std.time.ns_per_ms);
 
     if (cache.secs != secs) {
         const fresh = fromEpoch(secs, 0);
         cache.secs = secs;
+        cache.day = fresh.day;
         cache.date = fresh.date;
         @memcpy(&cache.hms, fresh.time[0..8]);
     }
 
     var timestamp: Self = .{
+        .day = cache.day,
         .date = cache.date,
         .time = undefined,
     };
@@ -171,6 +191,9 @@ pub fn now() Self {
 // --------------------------------------------------------- //
 // --------------------------------------------------------- //
 // Test:
+
+/// 2024-01-01 00:00:00 UTC.
+const MIDNIGHT_NS: u64 = 1_704_067_200 * std.time.ns_per_s;
 
 test "zix logger: Timestamp, epoch renders the exact UTC date and time" {
     const timestamp = fromEpoch(0, 0);
@@ -198,5 +221,56 @@ test "zix logger: Timestamp, last second of the day" {
 
     try std.testing.expectEqualStrings("1970-01-01", &timestamp.date);
     try std.testing.expectEqualStrings("23:59:59.999", &timestamp.time);
+}
+
+test "zix logger: Timestamp, day counts from the epoch" {
+    try std.testing.expectEqual(@as(u32, 0), fromEpoch(0, 0).day);
+    try std.testing.expectEqual(@as(u32, 0), fromEpoch(86_399, 999).day);
+    try std.testing.expectEqual(@as(u32, 1), fromEpoch(86_400, 0).day);
+}
+
+test "zix logger: Timestamp, fromNs rolls the day over at midnight" {
+    const before = fromNs(MIDNIGHT_NS - 1);
+    const after = fromNs(MIDNIGHT_NS);
+
+    try std.testing.expectEqualStrings("2023-12-31", &before.date);
+    try std.testing.expectEqualStrings("23:59:59.999", &before.time);
+    try std.testing.expectEqualStrings("2024-01-01", &after.date);
+    try std.testing.expectEqualStrings("00:00:00.000", &after.time);
+    try std.testing.expectEqual(before.day + 1, after.day);
+}
+
+test "zix logger: Timestamp, fromNs goes back to the day before midnight" {
+    _ = fromNs(MIDNIGHT_NS);
+    const before = fromNs(MIDNIGHT_NS - 1);
+
+    try std.testing.expectEqualStrings("2023-12-31", &before.date);
+    try std.testing.expectEqualStrings("23:59:59.999", &before.time);
+}
+
+test "zix logger: Timestamp, fromNs keeps three digits of milliseconds" {
+    const cases = [_]struct { ms: u64, time: []const u8 }{
+        .{
+            .ms = 0,
+            .time = "00:00:00.000",
+        },
+        .{
+            .ms = 7,
+            .time = "00:00:00.007",
+        },
+        .{
+            .ms = 42,
+            .time = "00:00:00.042",
+        },
+        .{
+            .ms = 999,
+            .time = "00:00:00.999",
+        },
+    };
+
+    for (cases) |case| {
+        const timestamp = fromNs(MIDNIGHT_NS + case.ms * std.time.ns_per_ms);
+        try std.testing.expectEqualStrings(case.time, &timestamp.time);
+    }
 }
 

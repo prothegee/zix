@@ -170,6 +170,7 @@ test "zix logger: format, status maps to the expected level" {
 
 test "zix logger: format, system record renders prefix and message" {
     const timestamp: Timestamp = .{
+        .day = 20_763,
         .date = "2026-11-06".*,
         .time = "22:15:00.123".*,
     };

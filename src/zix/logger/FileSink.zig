@@ -33,6 +33,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const Timestamp = @import("Timestamp.zig");
 const format = @import("format.zig");
 const windows_file = @import("windows_file.zig");
 
@@ -41,8 +42,8 @@ const windows_file = @import("windows_file.zig");
 
 /// Open descriptor, or NO_FILE_FD.
 fd: std.posix.fd_t = NO_FILE_FD,
-/// `YYYY-MM-DD` of the open file.
-current_date: [10]u8 = "0000-00-00".*,
+/// Days since the Unix epoch of the open file. Meaningless without a file.
+current_day: u32 = 0,
 /// Sequence counter for rotation.
 file_seq: u32 = 0,
 /// Lines written to the current file.
@@ -302,22 +303,24 @@ pub fn hasFd(self: *const Self) bool {
     return hasFileFd(self.fd);
 }
 
-/// Open the file for `date` and `seq`, resetting the line count.
+/// Open the file for the day of `timestamp` and `seq`, resetting the line count.
 ///
 /// Note:
 /// - A failure suspends the file sink and reports once. It does not return
 ///   an error, because the caller has no destination left to fail into.
-pub fn open(self: *Self, date: *const [10]u8, seq: u32) void {
-    self.current_date = date.*;
+pub fn open(self: *Self, timestamp: *const Timestamp, seq: u32) void {
+    @branchHint(.cold);
+
+    self.current_day = timestamp.day;
     self.file_seq = seq;
     self.line_count = 0;
 
     if (comptime builtin.os.tag == .windows) {
-        self.openWindows(date);
+        self.openWindows(&timestamp.date);
         return;
     }
 
-    self.openPosix(date);
+    self.openPosix(&timestamp.date);
 }
 
 pub fn close(self: *Self) void {
@@ -334,6 +337,8 @@ pub fn close(self: *Self) void {
 
 /// Stop writing to the file and report the cause once.
 pub fn suspendFile(self: *Self, cause: []const u8, subject: []const u8) void {
+    @branchHint(.cold);
+
     if (self.suspended.swap(true, .acq_rel)) return;
 
     var report_buf: [FILE_PATH_BUF_SIZE + 192]u8 = undefined;
@@ -494,8 +499,8 @@ test "zix logger: FileSink, open creates the day file" {
     var sink = Self.init(root, "log", 1_000_000, stderrFd());
     defer sink.deinit();
 
-    const timestamp = @import("Timestamp.zig").now();
-    sink.open(&timestamp.date, 0);
+    const timestamp = Timestamp.now();
+    sink.open(&timestamp, 0);
 
     try std.testing.expect(sink.hasFd());
     try std.testing.expect(!sink.isSuspended());
@@ -518,12 +523,12 @@ test "zix logger: FileSink, writeAll appends bytes to the open file" {
     var sink = Self.init(root, "log", 1_000_000, stderrFd());
     defer sink.deinit();
 
-    const timestamp = @import("Timestamp.zig").now();
-    sink.open(&timestamp.date, 0);
+    const timestamp = Timestamp.now();
+    sink.open(&timestamp, 0);
     try std.testing.expectEqual(@as(?std.posix.E, null), writeAll(sink.fd, "hello\n"));
     sink.close();
 
-    var day = try tmp.dir.openDir(std.testing.io, &sink.current_date, .{});
+    var day = try tmp.dir.openDir(std.testing.io, &timestamp.date, .{});
     defer day.close(std.testing.io);
 
     const content = try day.readFileAlloc(
@@ -558,12 +563,12 @@ test "zix logger: FileSink, a bad save_path suspends and reports once" {
     var sink = Self.init(root, "log", 1_000_000, capture.handle);
     defer sink.deinit();
 
-    const timestamp = @import("Timestamp.zig").now();
-    sink.open(&timestamp.date, 0);
+    const timestamp = Timestamp.now();
+    sink.open(&timestamp, 0);
     try std.testing.expect(sink.isSuspended());
     try std.testing.expect(!sink.hasFd());
 
-    sink.open(&timestamp.date, 0);
+    sink.open(&timestamp, 0);
     try std.testing.expect(sink.isSuspended());
 
     const content = try tmp.dir.readFileAlloc(

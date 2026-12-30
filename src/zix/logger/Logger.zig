@@ -48,7 +48,7 @@ const dir_mod = @import("dir.zig");
 config: Config,
 allocator: std.mem.Allocator,
 /// Serializes buffer handoff and counters. Kept on its own cache line.
-locked: std.atomic.Value(bool) align(64) = .init(false),
+locked: std.atomic.Value(bool) align(CACHE_LINE) = .init(false),
 console_fd: std.posix.fd_t,
 /// Bits of levels that reach the console.
 console_mask: u8 = 0,
@@ -56,9 +56,11 @@ console_mask: u8 = 0,
 file_mask: u8 = 0,
 /// Whether a file destination was configured.
 file_enabled: bool = false,
-file: FileSink,
-file_sink: Sink = .{},
-console_sink: Sink = .{},
+/// On its own cache lines, because producers read its suspend flag without the
+/// lock while the lock holder writes the lock and the sinks.
+file: FileSink align(CACHE_LINE),
+file_sink: Sink align(CACHE_LINE) = .{},
+console_sink: Sink align(CACHE_LINE) = .{},
 flusher: Flusher = .{},
 /// Set when the flush thread could not spawn, so drains run inline.
 flusher_unavailable: bool = false,
@@ -69,6 +71,9 @@ const Self = @This();
 // Private:
 
 const SinkKind = enum { CONSOLE, FILE };
+
+/// Bytes kept apart so two threads do not fight over one cache line.
+const CACHE_LINE: usize = 64;
 
 /// Maximum sequence number in one day.
 const MAX_FILE_SEQ: u32 = 999_999;
@@ -97,6 +102,8 @@ fn ensureFlusherLocked(self: *Self) void {
 
     self.flusher.start(self, pumpTrampoline) catch |err| switch (err) {
         error.ZixLogger_Flusher_SpawnFailed => {
+            @branchHint(.cold);
+
             self.flusher_unavailable = true;
         },
     };
@@ -217,24 +224,33 @@ fn appendLocked(self: *Self, sink: *Sink, kind: SinkKind, line: []const u8) void
     }
 }
 
-fn ensureFileLocked(self: *Self, date: *const [10]u8) void {
+fn ensureFileLocked(self: *Self, timestamp: *const Timestamp) void {
     if (self.file.isSuspended()) return;
 
     if (!self.file.hasFd()) {
-        self.file.open(date, 0);
+        @branchHint(.cold);
+
+        self.file.open(timestamp, 0);
 
         return;
     }
 
-    if (!std.mem.eql(u8, &self.file.current_date, date)) {
+    if (self.file.current_day != timestamp.day) {
+        @branchHint(.cold);
+
         self.drainSinkLocked(&self.file_sink, .FILE);
         self.file.close();
-        self.file.open(date, 0);
+        self.file.open(timestamp, 0);
 
         return;
     }
 
-    if (self.file.line_count < self.config.max_lines) return;
+    if (self.file.line_count >= self.config.max_lines) self.rotateLocked(timestamp);
+}
+
+/// Move on to the next file of the same day, or suspend after the last one.
+fn rotateLocked(self: *Self, timestamp: *const Timestamp) void {
+    @branchHint(.cold);
 
     self.drainSinkLocked(&self.file_sink, .FILE);
     self.file.close();
@@ -248,10 +264,10 @@ fn ensureFileLocked(self: *Self, date: *const [10]u8) void {
         return;
     }
 
-    self.file.open(date, self.file.file_seq + 1);
+    self.file.open(timestamp, self.file.file_seq + 1);
 }
 
-fn emit(self: *Self, level: Level, date: *const [10]u8, line: []const u8) void {
+fn emit(self: *Self, level: Level, timestamp: *const Timestamp, line: []const u8) void {
     self.spinLock();
     defer self.spinUnlock();
 
@@ -266,7 +282,7 @@ fn emit(self: *Self, level: Level, date: *const [10]u8, line: []const u8) void {
     if (self.file_enabled and !self.file.isSuspended() and
         (self.file_mask & bit) != 0)
     {
-        self.ensureFileLocked(date);
+        self.ensureFileLocked(timestamp);
         if (!self.file.isSuspended()) {
             self.appendLocked(&self.file_sink, .FILE, line);
             self.file.line_count += 1;
@@ -374,17 +390,18 @@ pub fn init(allocator: std.mem.Allocator, config: Config) Error!Self {
         self.console_sink.alloc(allocator, each) catch |err| switch (err) {
             error.ZixLogger_Sink_OutOfMemory => return Error.ZixLogger_Logger_OutOfMemory,
         };
-        errdefer self.console_sink.free(allocator);
     }
+
+    // At function scope, so a failed file buffer below also frees these.
+    errdefer self.console_sink.free(allocator);
 
     if (self.file_enabled) {
         self.file_sink.alloc(allocator, each) catch |err| switch (err) {
             error.ZixLogger_Sink_OutOfMemory => return Error.ZixLogger_Logger_OutOfMemory,
         };
-        errdefer self.file_sink.free(allocator);
 
         const timestamp = Timestamp.now();
-        self.file.open(&timestamp.date, 0);
+        self.file.open(&timestamp, 0);
     }
 
     return self;
@@ -475,7 +492,7 @@ pub fn access(
         },
     );
 
-    self.emit(level, &timestamp.date, line);
+    self.emit(level, &timestamp, line);
 }
 
 /// Log a TCP connection lifecycle event.
@@ -505,7 +522,7 @@ pub fn conn(
         },
     );
 
-    self.emit(level, &timestamp.date, line);
+    self.emit(level, &timestamp, line);
 }
 
 /// Log a UDP datagram event.
@@ -538,7 +555,7 @@ pub fn packet(
         },
     );
 
-    self.emit(level, &timestamp.date, line);
+    self.emit(level, &timestamp, line);
 }
 
 /// Log a UDS frame event.
@@ -571,7 +588,7 @@ pub fn frame(
         },
     );
 
-    self.emit(level, &timestamp.date, line);
+    self.emit(level, &timestamp, line);
 }
 
 /// Log a FIX session message event.
@@ -604,7 +621,7 @@ pub fn session(
         },
     );
 
-    self.emit(level, &timestamp.date, line);
+    self.emit(level, &timestamp, line);
 }
 
 /// Log a gRPC RPC event.
@@ -640,7 +657,7 @@ pub fn rpc(
         },
     );
 
-    self.emit(level, &timestamp.date, line);
+    self.emit(level, &timestamp, line);
 }
 
 /// Log a system event.
@@ -665,7 +682,7 @@ pub fn system(
         args,
     );
 
-    self.emit(level, &timestamp.date, line);
+    self.emit(level, &timestamp, line);
 }
 
 // --------------------------------------------------------- //
@@ -714,7 +731,14 @@ fn readDayFile(root: std.Io.Dir, allocator: std.mem.Allocator, name: []const u8)
 
 const RACE_THREADS = 8;
 
+fn cacheLineOf(comptime field: []const u8) usize {
+    return @offsetOf(Self, field) / CACHE_LINE;
+}
+
 const CAPTURE_NAME = "console-capture.log";
+
+/// 2024-01-01 00:00:00 UTC.
+const MIDNIGHT_NS: u64 = 1_704_067_200 * std.time.ns_per_s;
 
 fn fileLogger(root: []const u8) !Self {
     return Self.init(std.testing.allocator, .{
@@ -1545,5 +1569,99 @@ test "zix logger: Logger, an inline drain loses no record" {
     defer std.testing.allocator.free(content);
 
     try std.testing.expectEqual(@as(usize, records), std.mem.count(u8, content, "\n"));
+}
+
+test "zix logger: Logger, a new day starts its own day directory" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var root_buf: [64]u8 = undefined;
+    const root = try rootPath(&root_buf, &tmp.sub_path);
+
+    var logger = try fileLogger(root);
+    defer logger.deinit();
+
+    const last = Timestamp.fromNs(MIDNIGHT_NS - 1);
+    const first = Timestamp.fromNs(MIDNIGHT_NS);
+    logger.emit(.INFO, &last, "last record of the year");
+    logger.emit(.INFO, &first, "first record of the year");
+    logger.flush();
+
+    const old_day = try tmp.dir.readFileAlloc(
+        std.testing.io,
+        "2023-12-31/log-000000.log",
+        std.testing.allocator,
+        .limited(1024),
+    );
+    defer std.testing.allocator.free(old_day);
+
+    const new_day = try tmp.dir.readFileAlloc(
+        std.testing.io,
+        "2024-01-01/log-000000.log",
+        std.testing.allocator,
+        .limited(1024),
+    );
+    defer std.testing.allocator.free(new_day);
+
+    try std.testing.expectEqualStrings("last record of the year\n", old_day);
+    try std.testing.expectEqualStrings("first record of the year\n", new_day);
+}
+
+test "zix logger: Logger, a new day starts again at sequence 0" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var root_buf: [64]u8 = undefined;
+    const root = try rootPath(&root_buf, &tmp.sub_path);
+
+    var logger = try fileLogger(root);
+    defer logger.deinit();
+
+    logger.file.file_seq = 7;
+    logger.file.line_count = 42;
+
+    const first = Timestamp.fromNs(MIDNIGHT_NS);
+    logger.emit(.INFO, &first, "first record of the year");
+
+    try std.testing.expectEqual(@as(u32, 0), logger.file.file_seq);
+    try std.testing.expectEqual(@as(u64, 1), logger.file.line_count);
+    try std.testing.expectEqual(first.day, logger.file.current_day);
+}
+
+test "zix logger: Logger, the suspend flag shares no cache line with hot state" {
+    const suspended_offset = @offsetOf(Self, "file") + @offsetOf(FileSink, "suspended");
+    const line_count_offset = @offsetOf(Self, "file") + @offsetOf(FileSink, "line_count");
+    const suspended_line = suspended_offset / CACHE_LINE;
+
+    try std.testing.expect(suspended_line != cacheLineOf("locked"));
+    try std.testing.expect(suspended_line != line_count_offset / CACHE_LINE);
+    try std.testing.expect(suspended_line != cacheLineOf("file_sink"));
+    try std.testing.expect(suspended_line != cacheLineOf("console_sink"));
+}
+
+test "zix logger: Logger, the level masks share no cache line with the lock" {
+    try std.testing.expect(cacheLineOf("console_mask") != cacheLineOf("locked"));
+    try std.testing.expect(cacheLineOf("file_mask") != cacheLineOf("locked"));
+    try std.testing.expect(cacheLineOf("file_enabled") != cacheLineOf("locked"));
+}
+
+test "zix logger: Logger, init frees every buffer when an allocation fails" {
+    // Two buffers for the console, then two for the file.
+    const buffer_count = 4;
+
+    for (0..buffer_count) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+            .fail_index = fail_index,
+        });
+
+        try std.testing.expectError(
+            Error.ZixLogger_Logger_OutOfMemory,
+            Self.init(failing.allocator(), .{
+                .console = .ALWAYS,
+                .save_path = "never-opened",
+            }),
+        );
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
 }
 
