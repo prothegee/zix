@@ -336,6 +336,7 @@ Hal berikut berlaku untuk semua model:
 - `workers` adalah jumlah worker di semua model (nilai optimal sekitar jumlah cpu). Memberi nilai terlalu besar hanya menambah churn scheduler.
 - Setiap route, termasuk server-streaming, di-dispatch inline pada worker (tanpa thread per stream). Pada `.EPOLL` dan `.URING`, stream yang berjalan lama atau tak terbatas memblokir koneksi lain pada worker itu. Pada `.ASYNC`, stream itu memegang worker-nya dan panggilan lain di koneksinya, jadi setel `workers` di atas jumlah stream yang diperkirakan terbuka bersamaan.
 - Reply server-streaming memadatkan banyak pesan gRPC ke tiap DATA frame HTTP/2 (hingga max frame size default 16 KiB) alih-alih satu frame per pesan, jadi stream yang banyak-pesan memakai jauh lebih sedikit frame di wire dan jauh lebih sedikit parsing per-frame di klien. Lihat LLD untuk mekanismenya.
+- Di `.EPOLL` dan `.URING`, saat descriptor atau memori habis, worker membiarkan listener-nya selama 10 ms dan tetap melayani koneksi yang terbuka. Client yang menunggu tetap di backlog kernel. Satu baris WARN dicatat paling banyak sekali per detik per listener.
 
 `max_streams` yang diiklankan harus minimal sebanyak jumlah stream konkuren client. Sebuah client (misalnya benchmark dengan 100 stream paralel per koneksi) membuka stream secara optimistis sebelum melihat SETTINGS server, dan yang melebihi `max_streams` dijawab dengan `REFUSED_STREAM`.
 
