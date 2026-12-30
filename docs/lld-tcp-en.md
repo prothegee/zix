@@ -133,12 +133,12 @@ pub fn frameRespond(fd: std.posix.fd_t, payload: []const u8) Error!void
 | `readFrame` | reads the 4-byte big-endian length, rejects 0 (`Empty`) and a length past `buf.len` (`TooLarge`), then reads the payload |
 | `writeFrame` | writes the prefix and the payload, then flushes. A payload past the u32 max is `TooLarge` |
 | `writeAllDirectFD` | POSIX `write` loop, retries `EINTR`, any other failure or a 0-byte write is `BrokenPipe` |
-| `writeAllFD` | appends to `tl_resp_sink` when one is installed, otherwise `writeAllDirectFD` |
+| `writeAllFD` | appends to `tl_resp_sink` when one is installed for the same fd, otherwise `writeAllDirectFD` |
 | `frameRespond` | the `FrameFn` reply helper: prefix then payload through `writeAllFD` |
 
 `Error` members: `ZixTcp_Frame_Closed`, `ZixTcp_Frame_ReadFailed`, `ZixTcp_Frame_WriteFailed`, `ZixTcp_Frame_BrokenPipe`, `ZixTcp_Frame_Empty`, `ZixTcp_Frame_TooLarge`.
 
-`tl_resp_sink` is set only by the `.URING` worker, around each batch of `FrameFn` calls. On the blocking frame loop it stays null, so a reply goes straight to the socket.
+`tl_resp_sink` is set by the `.URING` worker around each batch of `FrameFn` calls, and by the blocking frame loop around each call. A `FrameFn` that writes to another connection skips the sink, so those bytes reach that connection.
 
 ---
 
@@ -187,6 +187,7 @@ pub fn dispatchConn(args: ConnArgs) void
 ```
 peer  = getPeerAddr(stream fd)               <- "1.2.3.4:5678" or "-"
 start = std.Io.Timestamp.now(io, .awake)
+setNoDelay(stream fd)                        <- best effort, not on Windows
 frame_fn set -> serveFrames(stream, io, frame_fn)   <- closes the stream
 handler set  -> handler(stream, io)                 <- the handler closes the stream
 neither      -> stream.close(io)
@@ -200,10 +201,14 @@ The blocking frame loop of a `FrameFn` server on `.ASYNC` and `.EPOLL`. A `Frame
 ```
 defer stream.close(io)
 payload_buf = smp_allocator.alloc(FRAME_MAX_PAYLOAD)   <- out of memory drops the connection
+sink = RespSink{ fd, 4 KiB stack buffer }              <- flushed when the loop ends
 loop:
+    no whole frame buffered -> sink.flush()             <- replies leave before a read may wait
     payload = frame.readFrame(reader, payload_buf)      <- any error ends the loop
-    frame_fn(payload, fd)
+    frame_fn(payload, fd) with tl_resp_sink = &sink
 ```
+
+The replies to frames that arrived together leave in one write. Without `TCP_NODELAY` and the sink, `frameRespond` made two small writes, and the kernel held the second one until the client acknowledged the first (about 40 ms per reply).
 
 ### applyConnTimeout()
 
@@ -236,7 +241,8 @@ group: std.Io.Group, defer group.cancel(io)
 loop:
     stream = server.accept(io)
         Canceled, SocketNotListening -> return
-        other error                  -> log WARN, keep accepting
+        other error                  -> log WARN, keep accepting (after 10 ms when
+                                        out of descriptors or memory)
     applyConnTimeout(stream fd, recv_timeout_ms, send_timeout_ms)
     group.concurrent(io, dispatchConn, ConnArgs)    <- ConcurrencyUnavailable runs it inline
 ```
@@ -271,6 +277,7 @@ while !stop:
     epoll_wait(events, 512, 1000 ms)
     listener readable -> acceptAll:
         loop accept4(CLOEXEC) until EAGAIN (EINTR and ECONNABORTED retry)
+            out of descriptors or memory -> AcceptPause: unwatch the listener for 10 ms
             applyConnTimeout(fd, recv_timeout_ms, send_timeout_ms)
             group.concurrent(io, dispatchConn, ConnArgs)   <- inline when no concurrency is left
 ```
@@ -332,7 +339,7 @@ pub fn service(self: *Self, stop: *std.atomic.Value(bool)) Error!void
 ### user_data codec (private)
 
 ```
-bits 63..56  OpKind (accept, recv, send, close)
+bits 63..56  OpKind (accept, recv, send, close, accept_resume)
 bits 55..32  gen (u24)
 bits 31..0   fd (bit cast from i32)
 ```
@@ -347,6 +354,7 @@ bits 31..0   fd (bit cast from i32)
 | recv | `res <= 0` begins close. Otherwise add to `filled`, run `dispatch`, then send, close, or arm recv |
 | send | a failure begins close. A short send moves `staged_off` and sends the rest. A full send closes when `closing`, otherwise arms recv |
 | close | nothing to do |
+| accept_resume | the 10 ms pause after an accept without a free descriptor is over, arm the accept again |
 
 ### dispatch() (private)
 
