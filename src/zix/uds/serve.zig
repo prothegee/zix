@@ -41,6 +41,22 @@ const HandlerFn = @import("handler.zig").HandlerFn;
 // --------------------------------------------------------- //
 // Private:
 
+/// How long the accept loop waits when descriptors or memory ran out, in
+/// milliseconds. The client that waits is reported again at once.
+const ACCEPT_PAUSE_MS: u32 = 10;
+
+/// Whether an accept failed for lack of descriptors or memory, so trying again at
+/// once cannot work.
+fn outOfResources(err: std.Io.net.Server.AcceptError) bool {
+    return switch (err) {
+        error.ProcessFdQuotaExceeded,
+        error.SystemFdQuotaExceeded,
+        error.SystemResources,
+        => true,
+        else => false,
+    };
+}
+
 /// Convert milliseconds into the timeval a socket timeout option takes.
 fn msToTimeval(ms: u32) std.posix.timeval {
     return .{
@@ -154,7 +170,8 @@ pub fn applyConnTimeout(sock_fd: std.posix.socket_t, recv_ms: u32, send_ms: u32)
 /// - Each connection runs as a concurrent task. When the io has no
 ///   concurrency left, the connection runs inline on the accept loop.
 /// - An accept failure is logged and the loop keeps accepting, except a
-///   canceled or shut down listener, which ends run().
+///   canceled or shut down listener, which ends run(). Out of descriptors or
+///   memory, the next accept waits ACCEPT_PAUSE_MS.
 ///
 /// Param:
 /// config - Config (server configuration, config.io drives every call)
@@ -216,6 +233,13 @@ pub fn run(config: Config, handler: *const HandlerFn) Error!void {
             => return,
             else => {
                 logSystem(config, .WARN, "accept error: {s}", .{@errorName(err)});
+                if (!outOfResources(err)) continue;
+
+                // Only this loop pauses, every open connection has its own task.
+                const pause: std.Io.Duration = .fromMilliseconds(ACCEPT_PAUSE_MS);
+                io.sleep(pause, .awake) catch |sleep_err| switch (sleep_err) {
+                    error.Canceled => return,
+                };
 
                 continue;
             },
@@ -483,5 +507,15 @@ test "zix uds: serve, run echoes a frame and removes the socket on cancel" {
         error.FileNotFound,
         tmp.dir.access(std.testing.io, "serve.sock", .{}),
     );
+}
+
+test "zix uds: serve, outOfResources is true for descriptors and memory" {
+    try std.testing.expect(outOfResources(error.ProcessFdQuotaExceeded));
+    try std.testing.expect(outOfResources(error.SystemFdQuotaExceeded));
+    try std.testing.expect(outOfResources(error.SystemResources));
+}
+
+test "zix uds: serve, outOfResources is false for a lost client" {
+    try std.testing.expect(!outOfResources(error.ConnectionAborted));
 }
 
