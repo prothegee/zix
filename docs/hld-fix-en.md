@@ -465,7 +465,7 @@ flowchart TD
 ```
 
 - When the io has no concurrency left, the session runs inline on the accept loop.
-- An accept failure is logged and the loop keeps accepting. A canceled or shut down listener ends `run()`, and the open sessions are canceled with it.
+- An accept failure is logged and the loop keeps accepting. When descriptors or memory run out, the next accept waits 10 ms. A canceled or shut down listener ends `run()`, and the open sessions are canceled with it.
 
 ### EPOLL
 
@@ -474,6 +474,7 @@ Shared-nothing: each worker owns one `SO_REUSEPORT` listener and one epoll insta
 - All listeners bind in `run()` before any worker starts, so a bind failure returns from `run()` as `ZixFix_Server_ListenFailed`.
 - A worker only accepts. Each accepted connection runs `serveConn` as an io task.
 - `reuseport_cbpf` attaches CPU steering to the listener group.
+- When descriptors or memory run out, the worker leaves its listener alone for 10 ms and the open sessions go on. Waiting clients stay in the kernel backlog. A WARN line is logged at most once per second per listener. `.URING` does the same.
 - A worker that cannot set up its epoll loop stops the whole group, and `run()` returns `ZixFix_Server_SetupFailed`.
 
 ### URING
@@ -561,7 +562,7 @@ Build both with `zig build zix-example-fix`. The client examples (`fix_client`, 
 
 `ServerConfig.logger: ?*Logger = null`. When set:
 
-- `system(level, "fix", ...)` for the listening line, setup failures, accept errors under `.ASYNC`, a refused `reuseport_cbpf`, and the per-worker count when a worker stops (connections accepted under `.EPOLL`, messages served under `.URING`).
+- `system(level, "fix", ...)` for the listening line, setup failures, accept errors, a refused `reuseport_cbpf`, and the per-worker count when a worker stops (connections accepted under `.EPOLL`, messages served under `.URING`).
 - `session(msg_type, sender, target, seq, state)` after each message. `state` is `Logon`, `Logout`, `Heartbeat`, `TestRequest`, `msg` (echo), or `dispatch` (handler).
 
 Without a logger, the lifecycle lines go to `std.log` and the `session()` lines are skipped.
