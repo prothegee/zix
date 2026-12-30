@@ -439,7 +439,15 @@ mengekspor lapisnya sebagai primitif, sehingga peer atau harness test bisa memba
 
 | Modul | Cakupan |
 | :- | :- |
-| `logger/logger.zig` | `refAllDecls` + perilaku: init dan deinit tanpa save_path, system() di bawah save_min_level tidak menghasilkan output, access() di bawah save_min_level tidak menghasilkan output, pemetaan statusLevel (100=DEBUG 200=INFO 301=INFO 404=WARN 500=ERROR), conn/packet/frame/session/rpc di bawah save_min_level tidak menghasilkan output |
+| `logger/Logger.zig` | tanpa tujuan tidak menulis apa pun, `init` membuat file hari itu, setiap format baris dan level-nya, gate console dan `console_fd`, rotasi di `max_lines`, batas sequence `999999` menangguhkan dan melapor sekali, drain oleh `ERROR` / `flush` / `deinit`, drain inline tanpa flush thread, delapan thread tanpa baris hilang atau terpotong, hari baru mendapat direktori sendiri dan sequence 0, flag suspend dan mask level tidak berbagi cache line dengan hot state, `init` membebaskan setiap buffer saat alokasi gagal |
+| `logger/Config.zig` | setiap default (`write_buf_size` 128 KB, `max_lines` 1000000), literal parsial mempertahankan default lain |
+| `logger/Sink.zig` | sink nonaktif, append beserta newline, menolak saat penuh, pas penuh dan satu byte melewati batas, swap, byte pending, idle |
+| `logger/Flusher.zig` | stop tanpa start, pass berjalan sampai dihentikan, satu pass terakhir saat stop, start ulang setelah stop |
+| `logger/FileSink.zig` | `writeAll` partial / EINTR / zero / errno / kosong, `open` membuat file hari itu, append, `save_path` yang salah menangguhkan dan melapor sekali |
+| `logger/Timestamp.zig` | epoch, tanggal yang diketahui, hari kabisat, detik terakhir hari itu, nomor hari, pergantian saat tengah malam dan kembali, milidetik tiga digit |
+| `logger/format.zig` | record yang muat, tanda overflow, pas penuh, label level, pemetaan status, prefix record system |
+| `logger/console_mode.zig`, `logger/dir.zig` | nilai enum dan jumlah member |
+| `logger/windows_file.zig` | gagal open di luar Windows, path kosong ditolak di Windows |
 
 ### zix.Utils
 
