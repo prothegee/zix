@@ -33,7 +33,8 @@ The built-in echo default is the public `zix.Uds.echoHandler`, passed explicitly
 6. accept loop:
        stream = server.accept(io)
            Canceled, SocketNotListening -> return
-           any other error              -> log WARN, accept again
+           any other error              -> log WARN, accept again (after 10 ms when
+                                           out of descriptors or memory)
        applyConnTimeout(stream.socket.handle, config.recv_timeout_ms, config.send_timeout_ms)
        connections.concurrent(io, dispatchConn, args), or inline when no concurrency is left
 ```
