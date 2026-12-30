@@ -58,6 +58,7 @@ flowchart TD
 - Each worker owns a private listener, epoll instance, and connection table. The kernel load-balances new connections across the per-worker listeners (`SO_REUSEPORT`), so there is no accept thread, no shared queue, and no cross-thread fd handoff.
 - Pipelined requests arriving in one readable event are all parsed and dispatched in that pass, and their responses are coalesced into a single `write()` via a per-event response sink.
 - Off Linux, `run()` returns `error.ZixDispatchModelUnsupported` after logging which model was rejected: pick `.ASYNC` there.
+- When descriptors or memory run out, the worker leaves its listener alone for 10 ms and keeps serving its open connections. Waiting clients stay in the kernel backlog. A WARN line is logged at most once per second per listener. `.URING` does the same.
 - This is the only model that honors engine-owned WebSocket promotion (see WebSocket section).
 
 ### .URING: Shared-Nothing io_uring Event Loop (Linux only)
