@@ -341,6 +341,8 @@ Conn = {
 
 `accept4(NONBLOCK | CLOEXEC)` drained to EAGAIN (level-triggered listener, so nothing is missed). Each accepted fd: TCP_NODELAY, `table.alloc(fd, max_recv_buf)`, `CTL_ADD` with `EPOLLIN | EPOLLRDHUP`. Registration failure closes the fd.
 
+Out of descriptors or memory (`MFILE`, `NFILE`, `NOBUFS`, `NOMEM`) it returns the errno. The waiting client keeps the level-triggered listener ready, so `AcceptPause` (`multiplexers/AcceptPause.zig`) stops watching the listener for `PAUSE_MS` (10 ms). Until then `epoll_wait` blocks no longer than the rest of the pause. Each listener of a worker has its own pause.
+
 #### serveEpollConn() / serveEpollConnInner()
 
 Outer function installs the `RespSink` over `out_buf` around the parse pass, flushes it after, and hands a just-promoted connection to `serveEpollWs` immediately (a client can pipeline its first frame with the handshake request, and the flush guarantees the 101 precedes the first echo).
@@ -425,6 +427,8 @@ UringConn = {
 4. wait_nr = clamp(count / 2, 1, 32)
 5. per CQE, switch on user_data.op:
       accept -> handleAccept   // re-arm on !IORING_CQE_F_MORE, alloc conn, armRecv, ring.submit()
+                               // out of descriptors: a 10 ms timeout SQE instead of the re-arm
+      accept_resume -> armListener  // the timeout fired, accept again
       recv   -> handleRecv
       send   -> handleSend
       close  -> no-op          // teardown completion, slot already recycled
