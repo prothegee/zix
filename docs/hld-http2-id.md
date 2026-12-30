@@ -81,6 +81,7 @@ flowchart TD
 - Setiap frame yang ditulis oleh readable batch (HEADERS plus DATA per stream, dikali jumlah stream dalam batch) di-coalesce menjadi satu `write()` melalui sink per-worker (`beginCoalesce` / `endCoalesce`), alih-alih satu write per frame.
 - `workers` adalah jumlah mux worker (0 = jumlah CPU tersedia). Setiap worker di-pin ke satu CPU yang diizinkan, physical core lebih dulu. Handler berjalan inline pada worker, jadi harus tetap terbatas: handler yang lama memblokir koneksi lain pada worker itu.
 - `worker_stack_size_bytes` mengatur stack setiap thread worker, `busy_poll_us` mengeset `SO_BUSY_POLL` pada koneksi yang di-accept, dan `reuseport_cbpf` memasang program CPU steering ke grup listener (kernel yang menolaknya mencatat warning dan tetap memakai hash default).
+- Saat descriptor atau memori habis, worker membiarkan listener-nya selama 10 ms dan tetap melayani koneksi yang terbuka. Client yang menunggu tetap di backlog kernel. Satu baris WARN dicatat paling banyak sekali per detik per listener. `.URING` melakukan hal yang sama.
 - Di luar Linux, `run()` mengembalikan `Error.ZixHttp2_Server_DispatchModel_NotSupported` setelah mencatat model mana yang ditolak: pakai `.ASYNC` di sana.
 
 ### .URING: Event Loop io_uring Shared-Nothing (khusus Linux)
