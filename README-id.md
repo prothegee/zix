@@ -2272,7 +2272,7 @@ File log ditulis ke `save_path/YYYY-MM-DD/save_file-NNNNNN.log`. Setiap baris ad
 | `session(msg_type, sender, target, seq, state)` | server FIX | `DATE TIME LEVEL  [fix:sess] 35=TYPE sender=S target=T seq=N STATE` |
 | `rpc(peer, path, grpc_status, recv, sent, dur_ms)` | server gRPC | `DATE TIME LEVEL  [grpc:rpc] PEER PATH status=N recv=N sent=N dur=Nms` |
 
-Level: `.DEBUG`(0) `.INFO`(1) `.WARN`(2) `.ERROR`(3). Backend file menggunakan write buffer 64 KB yang di-flush saat rollover tanggal, rotasi urutan, `logger.flush()` eksplisit, atau `logger.deinit()`.
+Level: `.DEBUG`(0) `.INFO`(1) `.WARN`(2) `.ERROR`(3). Backend file menggunakan write buffer 128 KB yang di-flush saat rollover tanggal, rotasi urutan, `logger.flush()` eksplisit, atau `logger.deinit()`.
 
 Pasangkan logger ke server mana saja dengan mengatur `logger: &logger` di konfigurasinya. Lihat [`docs/hld-logger-id.md`](docs/hld-logger-id.md) untuk dokumentasi lengkap.
 
