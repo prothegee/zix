@@ -162,6 +162,10 @@ __**Update:**__
         - Perbaikan: response TLS 1.2 sebesar 16 KiB atau lebih tidak sampai.
         - Perbaikan: client TLS 1.3 yang butuh HelloRetryRequest ditolak saat mengirim
           ChangeCipherSpec sebelum hello keduanya.
+    - Perbaikan: `.EPOLL` dan `.URING`, dengan maupun tanpa `tls`, memakai satu core CPU penuh
+      per worker tanpa log apa pun saat proses kehabisan descriptor atau memori. Sekarang
+      listener menunggu 10 ms sebelum accept berikutnya, dan error dicatat di WARN sekali
+      per detik.
     - `.EPOLL` dan `.URING` juga melayani TLS 1.2 dan menjawab dengan HelloRetryRequest, dan
       handshake yang ditolak mendapat alert sesuai sebabnya (dulu selalu handshake_failure).
     - `.EPOLL` dan `.URING` memasang `send_date_header`, `max_response_headers`,
