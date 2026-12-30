@@ -57,6 +57,7 @@ const WS_RECV_BUF_DEFAULT = @import("../ServeOpts.zig").WS_RECV_BUF_DEFAULT;
 const ResponseCache = @import("../../../utils/cache/ResponseCache.zig");
 const tls_mux = @import("../tls_mux.zig");
 const tls_conn = @import("../../../multiplexers/tls_conn.zig");
+const AcceptPause = @import("../../../multiplexers/AcceptPause.zig");
 
 // --------------------------------------------------------- //
 // Private:
@@ -68,6 +69,9 @@ const OUT_BUF: usize = 64 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 const EPOLL_MAX_EVENTS: usize = 256;
+
+/// Data word of the cleartext listener. No connection lives at address 0.
+const LISTENER_DATA: u64 = 0;
 
 /// Data word of the dual-listener TLS listener: tagged, with no real fd under it.
 const TLS_LISTENER_DATA: u64 = tls_conn.TLS_EVENT_TAG | std.math.maxInt(u32);
@@ -793,12 +797,18 @@ fn serveWs(
     }
 }
 
+/// Accept every pending connection and register each in epfd.
+///
+/// Return:
+/// - null when no connection is left to accept
+/// - linux.E when the process is out of descriptors or memory. The listener stays
+///   ready, so the caller pauses it.
 fn acceptAll(
     epfd: std.posix.fd_t,
     listener_fd: std.posix.fd_t,
     allocator: std.mem.Allocator,
     buf_size: usize,
-) void {
+) ?linux.E {
     while (true) {
         const rc = linux.accept4(
             listener_fd,
@@ -808,9 +818,9 @@ fn acceptAll(
         );
         switch (linux.errno(rc)) {
             .SUCCESS => {},
-            .AGAIN => return,
+            .AGAIN => return null,
             .INTR, .CONNABORTED => continue,
-            else => return,
+            else => |errno| return if (AcceptPause.outOfResources(errno)) errno else null,
         }
 
         const fd: std.posix.fd_t = @intCast(rc);
@@ -873,7 +883,7 @@ fn workerMain(ctx: WorkerCtx) void {
 
     var listener_event = linux.epoll_event{
         .events = linux.EPOLL.IN,
-        .data = .{ .ptr = 0 },
+        .data = .{ .u64 = LISTENER_DATA },
     };
     const add_rc = linux.epoll_ctl(
         epfd,
@@ -964,14 +974,23 @@ fn workerMain(ctx: WorkerCtx) void {
         .ws_payload_buf = ws_payload_buf,
     };
 
+    var accept_pause: AcceptPause = .{};
+    var tls_accept_pause: AcceptPause = .{};
     var events: [EPOLL_MAX_EVENTS]linux.epoll_event = undefined;
     while (!worker.stop.load(.acquire)) {
-        const wait_rc = linux.epoll_wait(
+        const cleartext_wait_ms = accept_pause.epollWaitMs(
             epfd,
-            &events,
-            EPOLL_MAX_EVENTS,
+            listener_fd,
+            LISTENER_DATA,
             EPOLL_WAIT_TIMEOUT_MS,
         );
+        const wait_ms = tls_accept_pause.epollWaitMs(
+            epfd,
+            tls_listener_fd,
+            TLS_LISTENER_DATA,
+            cleartext_wait_ms,
+        );
+        const wait_rc = linux.epoll_wait(epfd, &events, EPOLL_MAX_EVENTS, wait_ms);
         switch (linux.errno(wait_rc)) {
             .SUCCESS => {},
             .INTR => continue,
@@ -985,13 +1004,23 @@ fn workerMain(ctx: WorkerCtx) void {
         for (events[0..event_count]) |event| {
             if (tls_table) |*table| {
                 if (event.data.u64 == TLS_LISTENER_DATA) {
-                    tls_mux.acceptAll(table, epfd, tls_listener_fd, .{
+                    const failure = tls_mux.acceptAll(table, epfd, tls_listener_fd, .{
                         .io = io,
                         .handler = worker.handler,
                         .ctx = worker.config.tls.?,
                         .max_request_body = worker.config.max_request_body,
                         .ev_tag = tls_conn.TLS_EVENT_TAG,
                     });
+                    if (failure) |errno| {
+                        tls_mux.pauseAccept(
+                            worker.config,
+                            &tls_accept_pause,
+                            epfd,
+                            tls_listener_fd,
+                            TLS_LISTENER_DATA,
+                            errno,
+                        );
+                    }
                     continue;
                 }
 
@@ -1001,8 +1030,17 @@ fn workerMain(ctx: WorkerCtx) void {
                 }
             }
 
-            if (event.data.ptr == 0) {
-                acceptAll(epfd, listener_fd, worker.allocator, recv_size);
+            if (event.data.u64 == LISTENER_DATA) {
+                if (acceptAll(epfd, listener_fd, worker.allocator, recv_size)) |errno| {
+                    tls_mux.pauseAccept(
+                        worker.config,
+                        &accept_pause,
+                        epfd,
+                        listener_fd,
+                        LISTENER_DATA,
+                        errno,
+                    );
+                }
                 continue;
             }
 
@@ -1319,6 +1357,29 @@ fn testPair() ![2]std.posix.fd_t {
     try pair.open(std.testing.io, &fds);
 
     return fds;
+}
+
+fn testListener() !std.Io.net.Server {
+    const address = try std.Io.net.IpAddress.resolve(std.testing.io, "127.0.0.1", 0);
+
+    return address.listen(std.testing.io, .{ .mode = .stream });
+}
+
+/// Run accept_fn while this process may open no new descriptor.
+fn withoutDescriptors(context: anytype, comptime accept_fn: anytype) !?linux.E {
+    const saved = try std.posix.getrlimit(.NOFILE);
+    var none = saved;
+    none.cur = 0;
+    try std.posix.setrlimit(.NOFILE, none);
+
+    const failure = accept_fn(context);
+    try std.posix.setrlimit(.NOFILE, saved);
+
+    return failure;
+}
+
+fn testAccept(listener_fd: std.posix.fd_t) ?linux.E {
+    return acceptAll(-1, listener_fd, std.testing.allocator, 1024);
 }
 
 const compression = @import("../../../utils/compression/compression.zig");
@@ -2426,5 +2487,35 @@ test "zix http1: epoll, serveTlsEvent on an unknown fd is a no-op" {
     serveTlsEvent(&table, -1, event, &.{}, &.{});
 
     try std.testing.expect(table.get(42) == null);
+}
+
+test "zix http1: epoll, acceptAll with nothing pending reports no failure" {
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
+
+    var listener = try testListener();
+    defer listener.deinit(std.testing.io);
+
+    try std.testing.expect(setNonBlock(listener.socket.handle));
+    try std.testing.expectEqual(@as(?linux.E, null), testAccept(listener.socket.handle));
+}
+
+test "zix http1: epoll, acceptAll reports MFILE when out of descriptors" {
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
+
+    var listener = try testListener();
+    defer listener.deinit(std.testing.io);
+
+    try std.testing.expect(setNonBlock(listener.socket.handle));
+
+    var client = try listener.socket.address.connect(std.testing.io, .{ .mode = .stream });
+    defer client.close(std.testing.io);
+
+    const failure = try withoutDescriptors(listener.socket.handle, testAccept);
+
+    try std.testing.expectEqual(@as(?linux.E, .MFILE), failure);
+}
+
+test "zix http1: epoll, LISTENER_DATA differs from TLS_LISTENER_DATA" {
+    try std.testing.expect(LISTENER_DATA != TLS_LISTENER_DATA);
 }
 
