@@ -14,7 +14,7 @@
 //! ### note:
 //!
 //! The frame loop here is the blocking path of a framed server. It runs on
-//! .ASYNC and .EPOLL, and on .URING when io_uring is not usable.
+//! .ASYNC and .EPOLL. .URING has its own loop in dispatch/UringWorker.zig.
 //!
 //! ---------------------------------------------------------
 //!
@@ -36,6 +36,7 @@ const builtin = @import("builtin");
 const ConnArgs = @import("ConnArgs.zig");
 const frame = @import("frame.zig");
 const FrameFn = frame.FrameFn;
+const RespSink = @import("RespSink.zig");
 const peer_address = @import("../utils/peer_address.zig");
 
 // --------------------------------------------------------- //
@@ -44,6 +45,9 @@ const peer_address = @import("../utils/peer_address.zig");
 /// Reader buffer size of the frame loop. It only sets how often the socket is
 /// read, not the frame limit.
 const FRAME_READ_BUF_SIZE: usize = 4 * 1024;
+
+/// Reply staging size of the frame loop. A larger reply is written directly.
+const FRAME_SEND_BUF_SIZE: usize = 4 * 1024;
 
 /// Convert milliseconds into the timeval a socket timeout option takes.
 fn msToTimeval(ms: u32) std.posix.timeval {
@@ -68,6 +72,30 @@ fn setTimeoutOpt(sock_fd: std.posix.socket_t, option: u32, ms: u32) void {
     };
 }
 
+/// Send every reply at once instead of waiting for the acknowledgement of the last one.
+///
+/// Note:
+/// - Without it a second small write waits for the peer, about 40 ms on Linux.
+/// - Best effort: a socket without TCP_NODELAY still serves the connection.
+/// - Not std.posix.setsockopt: it panics on EINVAL, which macOS returns when the
+///   peer already closed.
+fn setNoDelay(fd: std.posix.fd_t) void {
+    // std.posix.TCP is void on the BSDs: TCP_NODELAY is 1 there.
+    const nodelay: u32 = if (comptime std.posix.TCP != void) std.posix.TCP.NODELAY else 1;
+
+    const enable: c_int = 1;
+    const rc = std.posix.system.setsockopt(
+        fd,
+        std.posix.IPPROTO.TCP,
+        nodelay,
+        std.mem.asBytes(&enable),
+        @sizeOf(c_int),
+    );
+    switch (std.posix.errno(rc)) {
+        else => {},
+    }
+}
+
 /// Milliseconds since start on the monotonic clock, 0 if it went backwards.
 fn elapsedMs(io: std.Io, start: std.Io.Timestamp) u64 {
     const elapsed = start.untilNow(io, .awake).toMilliseconds();
@@ -76,9 +104,33 @@ fn elapsedMs(io: std.Io, start: std.Io.Timestamp) u64 {
     return @intCast(elapsed);
 }
 
+/// Whether the next readFrame can finish without waiting for the peer.
+fn frameBuffered(reader: *std.Io.Reader) bool {
+    const buffered = reader.buffered();
+    if (buffered.len < frame.FRAME_LEN_PREFIX) return false;
+
+    const len = std.mem.readInt(u32, buffered[0..frame.FRAME_LEN_PREFIX], .big);
+
+    return buffered.len - frame.FRAME_LEN_PREFIX >= len;
+}
+
+/// Call frame_fn with its replies staged in sink.
+///
+/// Note:
+/// - The sink is installed for this call only, so no other code of this thread
+///   writes into it.
+fn callFrame(frame_fn: FrameFn, payload: []const u8, sink: *RespSink) void {
+    frame.tl_resp_sink = sink;
+    defer frame.tl_resp_sink = null;
+
+    frame_fn(payload, sink.fd);
+}
+
 /// Read frames from stream and call frame_fn once per frame.
 ///
 /// Note:
+/// - The replies to frames that arrived together leave in one write. They are
+///   always out before a read that may wait for the peer.
 /// - Runs until the peer closes, a read fails, or a frame is empty or larger
 ///   than FRAME_MAX_PAYLOAD. The stream is closed on return.
 fn serveFrames(stream: std.Io.net.Stream, io: std.Io, frame_fn: FrameFn) void {
@@ -93,9 +145,17 @@ fn serveFrames(stream: std.Io.net.Stream, io: std.Io, frame_fn: FrameFn) void {
 
     var read_buf: [FRAME_READ_BUF_SIZE]u8 = undefined;
     var stream_reader = stream.reader(io, &read_buf);
-    const fd = stream.socket.handle;
 
-    while (true) {
+    var send_buf: [FRAME_SEND_BUF_SIZE]u8 = undefined;
+    var sink: RespSink = .{
+        .fd = stream.socket.handle,
+        .buf = &send_buf,
+    };
+    defer sink.flush();
+
+    while (!sink.failed) {
+        if (!frameBuffered(&stream_reader.interface)) sink.flush();
+
         const payload = frame.readFrame(
             &stream_reader.interface,
             payload_buf,
@@ -104,7 +164,7 @@ fn serveFrames(stream: std.Io.net.Stream, io: std.Io, frame_fn: FrameFn) void {
             else => return,
         };
 
-        frame_fn(payload, fd);
+        callFrame(frame_fn, payload, &sink);
     }
 }
 
@@ -160,6 +220,8 @@ pub fn dispatchConn(args: ConnArgs) void {
     var peer_buf: [peer_address.MAX_LEN]u8 = undefined;
     const peer = getPeerAddr(args.stream.socket.handle, &peer_buf);
     const start = std.Io.Timestamp.now(args.io, .awake);
+
+    if (comptime builtin.target.os.tag != .windows) setNoDelay(args.stream.socket.handle);
 
     if (args.frame_fn) |frame_fn| {
         serveFrames(args.stream, args.io, frame_fn);
@@ -430,6 +492,120 @@ test "zix tcp: connection, dispatchConn routes frames to frame_fn" {
     served.thread.join();
 
     try std.testing.expectEqualStrings("ping", reply);
+}
+
+test "zix tcp: connection, setNoDelay turns the option on" {
+    if (comptime !linux_only) return error.SkipZigTest;
+
+    const linux = std.os.linux;
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const fd: std.posix.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+
+    setNoDelay(fd);
+
+    var value: c_int = 0;
+    var len: linux.socklen_t = @sizeOf(c_int);
+    const got = linux.getsockopt(
+        fd,
+        linux.IPPROTO.TCP,
+        linux.TCP.NODELAY,
+        std.mem.asBytes(&value),
+        &len,
+    );
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(got));
+    try std.testing.expect(value != 0);
+}
+
+test "zix tcp: connection, setNoDelay on a bad fd is ignored" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    setNoDelay(-1);
+}
+
+test "zix tcp: connection, frameBuffered is true for one whole frame" {
+    var reader = std.Io.Reader.fixed(&.{ 0, 0, 0, 2, 'h', 'i' });
+
+    try std.testing.expect(frameBuffered(&reader));
+}
+
+test "zix tcp: connection, frameBuffered is false for a partial frame" {
+    var no_bytes = std.Io.Reader.fixed(&.{});
+    var part_prefix = std.Io.Reader.fixed(&.{ 0, 0, 0 });
+    var part_payload = std.Io.Reader.fixed(&.{ 0, 0, 0, 2, 'h' });
+
+    try std.testing.expect(!frameBuffered(&no_bytes));
+    try std.testing.expect(!frameBuffered(&part_prefix));
+    try std.testing.expect(!frameBuffered(&part_payload));
+}
+
+test "zix tcp: connection, frameBuffered with the u32 max length is false" {
+    var reader = std.Io.Reader.fixed(&.{ 0xff, 0xff, 0xff, 0xff, 'x' });
+
+    try std.testing.expect(!frameBuffered(&reader));
+}
+
+test "zix tcp: connection, frame loop answers a batch in order" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    var args = testArgs();
+    args.frame_fn = testEchoFrame;
+
+    const served = try testDispatch(args);
+
+    const batch = "\x00\x00\x00\x01a" ++ "\x00\x00\x00\x02bb" ++ "\x00\x00\x00\x03ccc";
+    try frame.writeAllDirectFD(served.client.socket.handle, batch);
+
+    var read_buf: [64]u8 = undefined;
+    var stream_reader = served.client.reader(std.testing.io, &read_buf);
+    var got: [batch.len]u8 = undefined;
+    try stream_reader.interface.readSliceAll(&got);
+
+    served.client.close(std.testing.io);
+    served.thread.join();
+
+    try std.testing.expectEqualStrings(batch, &got);
+}
+
+test "zix tcp: connection, frame loop answers before it waits for the rest of a frame" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    var args = testArgs();
+    args.frame_fn = testEchoFrame;
+
+    const served = try testDispatch(args);
+
+    // One whole frame, then a prefix whose payload never comes.
+    try frame.writeAllDirectFD(served.client.socket.handle, "\x00\x00\x00\x01a\x00\x00\x00\x05");
+
+    var read_buf: [16]u8 = undefined;
+    var stream_reader = served.client.reader(std.testing.io, &read_buf);
+    var out: [8]u8 = undefined;
+    const reply = try frame.readFrame(&stream_reader.interface, &out);
+
+    served.client.close(std.testing.io);
+    served.thread.join();
+
+    try std.testing.expectEqualStrings("a", reply);
+}
+
+test "zix tcp: connection, frame loop sends a reply larger than the staging buffer" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    var args = testArgs();
+    args.frame_fn = testEchoFrame;
+
+    const served = try testDispatch(args);
+
+    const payload: [FRAME_SEND_BUF_SIZE + 1]u8 = @splat('z');
+    var out: [FRAME_SEND_BUF_SIZE + 1]u8 = undefined;
+    const reply = try testFrameRoundtrip(served.client, &payload, &out);
+
+    served.client.close(std.testing.io);
+    served.thread.join();
+
+    try std.testing.expectEqualStrings(&payload, reply);
 }
 
 test "zix tcp: connection, dispatchConn prefers frame_fn when both are set" {
