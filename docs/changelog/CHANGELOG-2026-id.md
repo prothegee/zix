@@ -338,6 +338,10 @@ __**Update:**__
         - Perbaikan: response TLS 1.2 sebesar 16 KiB atau lebih tidak sampai.
         - Perbaikan: client TLS 1.3 yang butuh HelloRetryRequest ditolak saat mengirim
           ChangeCipherSpec sebelum hello keduanya.
+    - Perbaikan: `.EPOLL` dan `.URING`, dengan maupun tanpa `tls`, memakai satu core CPU penuh
+      per worker tanpa log apa pun saat proses kehabisan descriptor atau memori. Sekarang
+      listener menunggu 10 ms sebelum accept berikutnya, dan error dicatat di WARN sekali
+      per detik.
     - `.EPOLL` dan `.URING` juga melayani TLS 1.2 dan menjawab dengan HelloRetryRequest, dan
       handshake yang ditolak mendapat alert sesuai sebabnya (dulu selalu handshake_failure).
     - `zix.Grpc.serveConn` menjalankan setiap panggilan server-streaming di grup milik
@@ -372,6 +376,17 @@ __**Update:**__
     - `.EPOLL` mem-bind semua listener worker sebelum worker mana pun mulai, sehingga
       kegagalan bind kembali dari `run()`.
     - `.ASYNC` mencatat error accept dan tetap menerima koneksi (dulu: loop berhenti).
+    - Perbaikan: setiap model memakai satu core CPU penuh per accept loop saat proses
+      kehabisan descriptor atau memori. `.ASYNC` juga menulis sekitar satu juta baris log per
+      detik, `.EPOLL` dan `.URING` tidak mencatat apa pun. Sekarang accept berikutnya
+      menunggu 10 ms, dan error dicatat di WARN.
+    - Perbaikan: balasan `FrameFn` butuh sekitar 40 ms di `.ASYNC` dan `.EPOLL`, 25 request
+      per detik untuk satu client. Sekarang setiap koneksi memasang `TCP_NODELAY`, dan
+      balasan untuk frame yang datang bersamaan keluar dalam satu write: sekitar 76 ribu per
+      detik untuk satu client, secepat `.URING`. Server `HandlerFn` ikut lebih cepat saat
+      client mengirim beberapa frame sekaligus.
+    - Perbaikan: di `.URING`, `FrameFn` yang menulis ke fd koneksi lain mengirim byte itu ke
+      koneksinya sendiri.
     - `reuseport_cbpf` dipertahankan tetapi tidak berefek. CPU pinning tidak di-port.
     - `worker_stack_size_bytes` (512 KiB) diterapkan ke thread worker `.EPOLL` dan `.URING`.
     - Override `--ip` dan `--port` juga dilewati di WASI (dulu hanya Windows).
@@ -407,6 +422,10 @@ __**Update:**__
       yang di-cancel atau ditutup yang mengakhiri `run()` (dulu: setiap error accept selain
       `ConnectionAborted` mengakhirinya). Sesi yang masih terbuka di-cancel saat `run()`
       kembali.
+    - Perbaikan: setiap model memakai satu core CPU penuh per accept loop saat proses
+      kehabisan descriptor atau memori. `.ASYNC` juga menulis sekitar satu juta baris log per
+      detik, `.EPOLL` dan `.URING` tidak mencatat apa pun. Sekarang accept berikutnya
+      menunggu 10 ms, dan error dicatat di WARN.
     - Contoh: `examples/fix_server.zig` (9048) dan `examples/fix_server_trading.zig` (9053),
       di-build dengan `zig build zix-example-fix`. Contoh trading menulis `orders.jsonl` di
       semua target (dulu dilewati di Windows).
@@ -424,6 +443,9 @@ __**Update:**__
       `ZixUds_Server_PathInvalid`, dan `error.ZixUdsListenFailed` sekarang
       `ZixUds_Server_ListenFailed`.
     - `run()` menolak `max_recv_buf` 0 dengan `ZixUds_Server_MaxRecvBufZero`.
+    - Perbaikan: accept loop memakai satu core CPU penuh dan menulis lebih dari satu juta
+      baris log per detik saat proses kehabisan descriptor atau memori. Sekarang accept
+      berikutnya menunggu 10 ms.
     - Breaking: `zix.Uds.Client` dan `zix.Uds.ClientConfig` dihapus, client pindah ke
       `zix.Client.Uds` (belum di-port).
     - Contoh: `examples/uds_server.zig`, di-build dengan `zig build zix-example-uds`.
