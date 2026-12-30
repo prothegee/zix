@@ -40,6 +40,9 @@ const RespSink = @import("../RespSink.zig");
 const frame = @import("../frame.zig");
 const FrameFn = frame.FrameFn;
 const slab = @import("../../multiplexers/slab.zig");
+const AcceptPause = @import("../../multiplexers/AcceptPause.zig");
+const Logger = @import("../../logger/Logger.zig");
+const log = @import("../log.zig");
 
 // --------------------------------------------------------- //
 // Fields:
@@ -58,6 +61,10 @@ send_buf_size: usize,
 gen_counter: u24 = 0,
 /// Set when the accept could not be armed. The next loop pass retries it.
 accept_pending: bool = false,
+/// Limits the log lines of failed accepts, the ring times the pause itself.
+accept_pause: AcceptPause = .{},
+/// Lifecycle logger, from config.logger. null falls back to std.log.
+logger: ?*Logger = null,
 /// Frames handed to frame_fn by this worker.
 frames_served: u64 = 0,
 
@@ -89,6 +96,8 @@ const OpKind = enum(u8) {
     recv,
     send,
     close,
+    /// The pause after an accept without a free descriptor is over.
+    accept_resume,
 };
 
 /// Decoded user_data fields.
@@ -279,6 +288,20 @@ fn armAccept(self: *Self) void {
     sqe.user_data = packUserData(.accept, 0, self.listener_fd);
 }
 
+/// Accept again after a failed accept. Out of descriptors or memory the ring waits
+/// first, because an accept armed now fails at once and spins the loop.
+fn retryAccept(self: *Self, errno: linux.E) void {
+    if (!AcceptPause.outOfResources(errno)) return self.armAccept();
+
+    if (self.accept_pause.begin(AcceptPause.nowMs())) {
+        log.logWith(self.logger, .WARN, "accept error: {s}", .{@tagName(errno)});
+    }
+
+    const sqe = self.getSqe() orelse return self.armAccept();
+    sqe.prep_timeout(&AcceptPause.PAUSE_TIMESPEC, 0, 0);
+    sqe.user_data = packUserData(.accept_resume, 0, self.listener_fd);
+}
+
 fn armRecv(self: *Self, conn: *Conn) void {
     if (conn.filled >= conn.buf.len) {
         self.beginClose(conn);
@@ -343,9 +366,12 @@ fn finishClose(self: *Self, conn: *Conn) void {
 
 fn handleAccept(self: *Self, cqe: linux.io_uring_cqe) void {
     const rearm = (cqe.flags & linux.IORING_CQE_F_MORE) == 0;
-    defer if (rearm) self.armAccept();
+    if (cqe.res < 0) {
+        if (rearm) self.retryAccept(cqe.err());
 
-    if (cqe.res < 0) return;
+        return;
+    }
+    defer if (rearm) self.armAccept();
 
     const conn_fd: std.posix.fd_t = cqe.res;
     const idx: usize = @intCast(conn_fd);
@@ -541,6 +567,7 @@ pub fn init(
         .frame_fn = frame_fn,
         .recv_buf_size = config.max_recv_buf,
         .send_buf_size = config.uring_send_buf_size,
+        .logger = config.logger,
     };
 }
 
@@ -588,6 +615,7 @@ pub fn service(self: *Self, stop: *std.atomic.Value(bool)) Error!void {
                 .recv => self.handleRecv(cqe, decoded),
                 .send => self.handleSend(cqe, decoded),
                 .close => {},
+                .accept_resume => self.armAccept(),
             }
         }
     }
@@ -663,6 +691,22 @@ fn testServe(listener_fd: std.posix.fd_t, stop: *std.atomic.Value(bool)) Error!v
     defer worker.deinit();
 
     try worker.service(stop);
+}
+
+/// Opcode of the only entry waiting in the submission queue.
+fn testStagedOp(ring: *IoUring) !linux.IORING_OP {
+    try std.testing.expectEqual(@as(u32, 1), ring.sq_ready());
+
+    return ring.sq.sqes[ring.sq.sqe_head & ring.sq.mask].opcode;
+}
+
+/// Completion of a multishot accept that ended with errno.
+fn testFailedAccept(errno: linux.E) linux.io_uring_cqe {
+    return .{
+        .user_data = 0,
+        .res = -@as(i32, @intFromEnum(errno)),
+        .flags = 0,
+    };
 }
 
 test "zix tcp: UringWorker, user_data round trip keeps every field" {
@@ -866,5 +910,28 @@ test "zix tcp: UringWorker, service serves frames over a loopback listener" {
     try sent;
     try served;
     try std.testing.expectEqualStrings("ring", try reply);
+}
+
+test "zix tcp: UringWorker, handleAccept waits before the next accept when out of descriptors" {
+    if (!testRingAvailable()) return error.SkipZigTest;
+
+    var worker = try Self.init(std.testing.allocator, testConfig(), -1, testCountFrame);
+    defer worker.deinit();
+
+    worker.accept_pause.log_after_ms = std.math.maxInt(u64);
+    worker.handleAccept(testFailedAccept(.MFILE));
+
+    try std.testing.expectEqual(linux.IORING_OP.TIMEOUT, try testStagedOp(&worker.ring));
+}
+
+test "zix tcp: UringWorker, handleAccept accepts again at once after a lost client" {
+    if (!testRingAvailable()) return error.SkipZigTest;
+
+    var worker = try Self.init(std.testing.allocator, testConfig(), -1, testCountFrame);
+    defer worker.deinit();
+
+    worker.handleAccept(testFailedAccept(.CONNABORTED));
+
+    try std.testing.expectEqual(linux.IORING_OP.ACCEPT, try testStagedOp(&worker.ring));
 }
 
