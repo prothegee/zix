@@ -81,6 +81,7 @@ flowchart TD
 - Every frame a readable batch writes (HEADERS plus DATA per stream, times the streams in the batch) coalesces into a single `write()` through a per-worker sink (`beginCoalesce` / `endCoalesce`), instead of one write per frame.
 - `workers` is the mux worker count (0 = available CPU count). Each worker pins to one allowed CPU, physical cores first. A handler runs inline on the worker, so it must stay bounded: a long handler blocks that worker's other connections.
 - `worker_stack_size_bytes` sets each worker thread stack, `busy_poll_us` sets `SO_BUSY_POLL` on accepted connections, and `reuseport_cbpf` attaches the CPU steering program to the listener group (a kernel that refuses it logs a warning and keeps the default hash).
+- When descriptors or memory run out, the worker leaves its listener alone for 10 ms and keeps serving its open connections. Waiting clients stay in the kernel backlog. A WARN line is logged at most once per second per listener. `.URING` does the same.
 - Off Linux, `run()` returns `Error.ZixHttp2_Server_DispatchModel_NotSupported` after logging which model was rejected: pick `.ASYNC` there.
 
 ### .URING: Shared-Nothing io_uring Event Loop (Linux only)
