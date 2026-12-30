@@ -91,12 +91,6 @@ const CQE_BATCH: usize = 256;
 /// How long a worker may sleep between stop checks, in seconds.
 const WAIT_SECONDS: i64 = 1;
 
-/// How long a listener is left alone when the process is out of descriptors.
-const ACCEPT_PAUSE: linux.kernel_timespec = .{
-    .sec = 0,
-    .nsec = AcceptPause.PAUSE_MS * std.time.ns_per_ms,
-};
-
 const RESPONSE_100_CONTINUE = "HTTP/1.1 100 Continue\r\n\r\n";
 const RESPONSE_400_CLOSE =
     "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -289,7 +283,7 @@ const Worker = struct {
         }
 
         const sqe = self.getSqe() orelse return self.armListener(listener_fd);
-        sqe.prep_timeout(&ACCEPT_PAUSE, 0, 0);
+        sqe.prep_timeout(&AcceptPause.PAUSE_TIMESPEC, 0, 0);
         sqe.user_data = packUserData(.accept_resume, 0, listener_fd);
     }
 
