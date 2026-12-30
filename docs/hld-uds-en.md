@@ -86,6 +86,7 @@ flowchart TD
 - Stale socket file is unlinked before binding (safe restart after crash).
 - Each accepted connection is dispatched as a concurrent task via `io.concurrent()`.
 - Fallback to synchronous dispatch if concurrent pool is exhausted.
+- A failed accept is logged at WARN. When descriptors or memory run out, the next accept waits 10 ms.
 - Socket file is unlinked again when `run()` returns.
 
 ---
