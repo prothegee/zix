@@ -49,6 +49,7 @@ test {
     _ = @import("logger/dir.zig");
     _ = @import("logger/format.zig");
     _ = @import("logger/windows_file.zig");
+    _ = @import("multiplexers/AcceptPause.zig");
     _ = @import("multiplexers/ConnPark.zig");
     _ = @import("multiplexers/cpu_affinity.zig");
     _ = @import("multiplexers/reuseport.zig");
