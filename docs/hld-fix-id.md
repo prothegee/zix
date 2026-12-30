@@ -465,7 +465,7 @@ flowchart TD
 ```
 
 - Saat io tidak punya sisa konkurensi, sesi berjalan inline di accept loop.
-- Kegagalan accept dicatat dan loop tetap menerima koneksi. Listener yang di-cancel atau di-shutdown mengakhiri `run()`, dan sesi yang masih terbuka ikut di-cancel.
+- Kegagalan accept dicatat dan loop tetap menerima koneksi. Saat descriptor atau memori habis, accept berikutnya menunggu 10 ms. Listener yang di-cancel atau di-shutdown mengakhiri `run()`, dan sesi yang masih terbuka ikut di-cancel.
 
 ### EPOLL
 
@@ -474,6 +474,7 @@ Shared-nothing: setiap worker memiliki satu listener `SO_REUSEPORT` dan satu epo
 - Semua listener di-bind di `run()` sebelum worker mana pun mulai, sehingga kegagalan bind kembali dari `run()` sebagai `ZixFix_Server_ListenFailed`.
 - Worker hanya melakukan accept. Setiap koneksi yang diterima menjalankan `serveConn` sebagai io task.
 - `reuseport_cbpf` memasang CPU steering ke grup listener.
+- Saat descriptor atau memori habis, worker membiarkan listener-nya selama 10 ms dan sesi yang terbuka tetap berjalan. Client yang menunggu tetap di backlog kernel. Satu baris WARN dicatat paling banyak sekali per detik per listener. `.URING` melakukan hal yang sama.
 - Worker yang gagal menyiapkan loop epoll menghentikan seluruh grup, dan `run()` mengembalikan `ZixFix_Server_SetupFailed`.
 
 ### URING
@@ -561,7 +562,7 @@ Build keduanya dengan `zig build zix-example-fix`. Contoh client (`fix_client`, 
 
 `ServerConfig.logger: ?*Logger = null`. Saat diisi:
 
-- `system(level, "fix", ...)` untuk baris listening, kegagalan setup, error accept di `.ASYNC`, `reuseport_cbpf` yang ditolak, dan hitungan per worker saat worker berhenti (koneksi yang diterima di `.EPOLL`, pesan yang dilayani di `.URING`).
+- `system(level, "fix", ...)` untuk baris listening, kegagalan setup, error accept, `reuseport_cbpf` yang ditolak, dan hitungan per worker saat worker berhenti (koneksi yang diterima di `.EPOLL`, pesan yang dilayani di `.URING`).
 - `session(msg_type, sender, target, seq, state)` setelah setiap pesan. `state` adalah `Logon`, `Logout`, `Heartbeat`, `TestRequest`, `msg` (echo), atau `dispatch` (handler).
 
 Tanpa logger, baris lifecycle masuk ke `std.log` dan baris `session()` dilewati.
