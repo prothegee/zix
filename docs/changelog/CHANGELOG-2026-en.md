@@ -271,6 +271,17 @@ __**Update:**__
     - Unit and edge tests cover every record format, the console gates, rotation,
       the `999999` sequence cap, the inline drain when the flush thread cannot
       start, eight producer threads, and partial / EINTR / zero file writes.
+    - Faster with many threads: the lock, the file state, and the buffers no longer
+      share a cache line. Eight threads went from about 4.4 to 6.8 million records
+      per second, one thread is unchanged at about 10 million.
+    - `write_buf_size` defaults to 128 KB, it was 64 KB. One thread gains about 13%,
+      eight threads about 5%. Each enabled destination uses 128 KB more memory.
+    - Fixed: `Logger.init` leaked the console buffers when the file buffers could not be
+      allocated.
+    - The day change check compares a day number instead of the date text.
+    - New tests: the day directory changes at midnight, `zix.Http1` logs a failed
+      handler as status 500, and writes no access line without a logger, `Logger.init`
+      frees every buffer when an allocation fails.
 
     ---
 
