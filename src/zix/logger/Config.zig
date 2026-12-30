@@ -53,7 +53,7 @@ save_min_level: Level = .INFO,
 /// Lines per file before rotating.
 max_lines: u64 = 1_000_000,
 /// Bytes per write buffer, raised to fit one whole record.
-write_buf_size: usize = 64 * 1024,
+write_buf_size: usize = 128 * 1024,
 
 const Self = @This();
 
@@ -71,7 +71,7 @@ test "zix logger: Config, defaults match the old logger" {
     try std.testing.expectEqualStrings("log", config.save_file);
     try std.testing.expectEqual(Level.INFO, config.save_min_level);
     try std.testing.expectEqual(@as(u64, 1_000_000), config.max_lines);
-    try std.testing.expectEqual(@as(usize, 64 * 1024), config.write_buf_size);
+    try std.testing.expectEqual(@as(usize, 128 * 1024), config.write_buf_size);
 }
 
 test "zix logger: Config, a partial literal keeps the other defaults" {
@@ -83,6 +83,6 @@ test "zix logger: Config, a partial literal keeps the other defaults" {
     try std.testing.expectEqual(ConsoleMode.ALWAYS, config.console);
     try std.testing.expectEqual(@as(u64, 10), config.max_lines);
     try std.testing.expectEqualStrings("log", config.save_file);
-    try std.testing.expectEqual(@as(usize, 64 * 1024), config.write_buf_size);
+    try std.testing.expectEqual(@as(usize, 128 * 1024), config.write_buf_size);
 }
 
