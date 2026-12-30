@@ -331,6 +331,9 @@ __**Update:**__
         - Fixed: a TLS 1.2 response of 16 KiB or more did not arrive.
         - Fixed: a TLS 1.3 client that needed a HelloRetryRequest was refused when it sent a
           ChangeCipherSpec before its second hello.
+    - Fixed: `.EPOLL` and `.URING`, with and without `tls`, used a full CPU core per worker and
+      logged nothing while the process was out of descriptors or memory. The listener now
+      waits 10 ms before the next accept, and the error is logged at WARN once per second.
     - `.EPOLL` and `.URING` also serve TLS 1.2 and answer with a HelloRetryRequest, and a refused
       handshake gets the alert for its cause (was always handshake_failure).
     - `zix.Grpc.serveConn` runs each server-streaming call in a group owned by the
@@ -364,6 +367,17 @@ __**Update:**__
     - `.EPOLL` binds every worker listener before any worker starts, so a bind failure
       returns from `run()`.
     - `.ASYNC` logs an accept error and keeps accepting (was: the loop stopped).
+    - Fixed: every model used a full CPU core per accept loop while the process was out of
+      descriptors or memory. `.ASYNC` also wrote about a million log lines per second,
+      `.EPOLL` and `.URING` logged nothing. The next accept now waits 10 ms, and the error is
+      logged at WARN.
+    - Fixed: a `FrameFn` reply took about 40 ms under `.ASYNC` and `.EPOLL`, 25 requests per
+      second for one client. Every connection sets `TCP_NODELAY` now, and the replies to
+      frames that arrived together leave in one write: about 76 thousand per second for one
+      client, as fast as `.URING`. A `HandlerFn` server gains the same way when a client
+      sends several frames at once.
+    - Fixed: under `.URING`, a `FrameFn` that wrote to the fd of another connection sent
+      those bytes to its own connection.
     - `reuseport_cbpf` is kept but has no effect. CPU pinning is not ported.
     - `worker_stack_size_bytes` (512 KiB) is applied to the `.EPOLL` and `.URING` worker
       threads.
@@ -399,6 +413,10 @@ __**Update:**__
     - `.ASYNC` logs a failed accept at WARN and keeps accepting, only a canceled or closed
       listener ends `run()` (was: any accept error except `ConnectionAborted` ended it).
       Open sessions are canceled when `run()` returns.
+    - Fixed: every model used a full CPU core per accept loop while the process was out of
+      descriptors or memory. `.ASYNC` also wrote about a million log lines per second,
+      `.EPOLL` and `.URING` logged nothing. The next accept now waits 10 ms, and the error is
+      logged at WARN.
     - Example: `examples/fix_server.zig` (9048) and `examples/fix_server_trading.zig` (9053),
       built with `zig build zix-example-fix`. The trading example writes `orders.jsonl` on
       every target (was skipped on Windows).
@@ -415,6 +433,9 @@ __**Update:**__
       `error.ZixUdsPathInvalid` is now `ZixUds_Server_PathInvalid`, and
       `error.ZixUdsListenFailed` is now `ZixUds_Server_ListenFailed`.
     - `run()` rejects `max_recv_buf` 0 with `ZixUds_Server_MaxRecvBufZero`.
+    - Fixed: the accept loop used a full CPU core and wrote more than a million log lines per
+      second while the process was out of descriptors or memory. The next accept now waits
+      10 ms.
     - Breaking: `zix.Uds.Client` and `zix.Uds.ClientConfig` are removed, the client moves to
       `zix.Client.Uds` (not ported yet).
     - Example: `examples/uds_server.zig`, built with `zig build zix-example-uds`.
