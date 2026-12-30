@@ -374,13 +374,13 @@ Tiap worker mem-pin dirinya ke satu CPU (`cpu_affinity.pinToCpu`), memasang resp
 
 `.EPOLL` (level-triggered):
 
-- event listener menjalankan `acceptAll`: `accept4` sampai EAGAIN, satu `MuxConn` per fd, didaftarkan untuk `EPOLLIN | EPOLLRDHUP`.
+- event listener menjalankan `acceptAll`: `accept4` sampai EAGAIN, satu `MuxConn` per fd, didaftarkan untuk `EPOLLIN | EPOLLRDHUP`. Saat descriptor atau memori habis, `acceptAll` mengembalikan errno-nya dan `AcceptPause` (`multiplexers/AcceptPause.zig`) berhenti memantau listener selama 10 ms.
 - event koneksi menjalankan `serveEvent`: `EPOLLHUP` / `EPOLLERR` menutupnya, selain itu `process.onReadable` membaca, memproses, dan mem-flush stage dalam satu write. `.close` membatalkan pendaftaran, membebaskan, dan menutup fd.
 
 `.URING`:
 
 - satu ring per worker (single issuer, deferred task run, 16 Ki entry CQ, turun ke ring polos). Tidak ada fallback ke `.EPOLL`.
-- multishot accept. Re-arm yang hilang karena SQ penuh diulang di putaran berikutnya (`accept_pending`).
+- multishot accept. Re-arm yang hilang karena SQ penuh diulang di putaran berikutnya (`accept_pending`). Saat accept berakhir karena descriptor atau memori habis, timeout 10 ms (`accept_resume`) yang memasang accept berikutnya.
 - `user_data` membawa op (`accept`, `recv`, `send`), generation 24-bit, dan fd, jadi completion untuk koneksi lama di fd yang dipakai ulang dibuang.
 - completion recv menjalankan `process.processRing`, lalu mengirim `conn.stage` lewat ring. Hanya satu recv atau satu send yang berjalan per koneksi, jadi read buffer dan stage tidak pernah disentuh selama kernel memegangnya. Send parsial mengirim ulang sisanya.
 - hang-up di tengah request men-stage GOAWAY (`mux_dispatch.hangupGoaway`) dan koneksi ditutup setelah send itu selesai (`closing`). Error send langsung menutup.
