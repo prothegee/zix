@@ -262,6 +262,56 @@ fn testHead() ParsedHead {
     };
 }
 
+fn writesThenFails(req: *Request, res: *Response, _: *Context) anyerror!void {
+    _ = req;
+    try res.send("ok");
+
+    return error.ZixTest_AfterWrite;
+}
+
+fn accessProbeHandler(_: *Request, res: *Response, _: *Context) anyerror!void {
+    res.setStatus(.CREATED);
+
+    try res.send("hello");
+}
+
+fn readLoggedLine(root: std.Io.Dir, allocator: std.mem.Allocator) ![]u8 {
+    var days = root.iterate();
+
+    while (try days.next(std.testing.io)) |entry| {
+        if (entry.kind != .directory) continue;
+
+        var day = try root.openDir(std.testing.io, entry.name, .{});
+        defer day.close(std.testing.io);
+
+        const bytes = day.readFileAlloc(
+            std.testing.io,
+            "log-000000.log",
+            allocator,
+            .limited(64 * 1024),
+        ) catch continue;
+        if (bytes.len > 0) return bytes;
+
+        allocator.free(bytes);
+    }
+
+    return error.ZixNoLogLine;
+}
+
+/// Serve one request with `handler_fn` while `logger` is attached to this thread.
+fn serveLogged(logger: ?*Logger, handler_fn: HandlerFn) !void {
+    var fds: [2]std.posix.fd_t = undefined;
+    try pair.open(std.testing.io, &fds);
+    defer _ = std.posix.system.close(fds[0]);
+    defer _ = std.posix.system.close(fds[1]);
+
+    setAccessLogger(logger);
+    defer setAccessLogger(null);
+
+    const parsed = testHead();
+    invokeHandler(handler_fn, &parsed, "", fds[0], std.testing.io, std.testing.allocator);
+}
+
 test "zix http1: handler, error becomes 500" {
     var fds: [2]std.posix.fd_t = undefined;
     try pair.open(std.testing.io, &fds);
@@ -305,13 +355,6 @@ test "zix http1: handler, body info reaches the request" {
     try std.testing.expect(tl_body_info == null);
 }
 
-fn writesThenFails(req: *Request, res: *Response, _: *Context) anyerror!void {
-    _ = req;
-    try res.send("ok");
-
-    return error.ZixTest_AfterWrite;
-}
-
 test "zix http1: handler, answered then failed gets no second response" {
     var fds: [2]std.posix.fd_t = undefined;
     try pair.open(std.testing.io, &fds);
@@ -332,12 +375,6 @@ test "zix http1: handler, answered then failed gets no second response" {
         "HTTP/1.1 200 Ok\r\nContent-Length: 2\r\n\r\nok",
         buf[0..n],
     );
-}
-
-fn accessProbeHandler(_: *Request, res: *Response, _: *Context) anyerror!void {
-    res.setStatus(.CREATED);
-
-    try res.send("hello");
 }
 
 test "zix http1: handler, access record names the engine" {
@@ -400,29 +437,6 @@ test "zix http1: handler, access record names the engine" {
     ) != null);
 }
 
-fn readLoggedLine(root: std.Io.Dir, allocator: std.mem.Allocator) ![]u8 {
-    var days = root.iterate();
-
-    while (try days.next(std.testing.io)) |entry| {
-        if (entry.kind != .directory) continue;
-
-        var day = try root.openDir(std.testing.io, entry.name, .{});
-        defer day.close(std.testing.io);
-
-        const bytes = day.readFileAlloc(
-            std.testing.io,
-            "log-000000.log",
-            allocator,
-            .limited(64 * 1024),
-        ) catch continue;
-        if (bytes.len > 0) return bytes;
-
-        allocator.free(bytes);
-    }
-
-    return error.ZixNoLogLine;
-}
-
 test "zix http1: handler, isExpired is false without a deadline" {
     setTimeout(std.testing.io, 0);
 
@@ -480,5 +494,45 @@ test "zix http1: handler, no budget leaves the context deadline empty" {
     );
 
     try std.testing.expect(tl_seen_deadline == null);
+}
+
+test "zix http1: handler, a failed handler logs status 500" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var root_buf: [64]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var logger = try Logger.init(std.testing.allocator, .{ .save_path = root });
+    defer logger.deinit();
+
+    try serveLogged(&logger, failingHandler);
+    logger.flush();
+
+    const line = try readLoggedLine(tmp.dir, std.testing.allocator);
+    defer std.testing.allocator.free(line);
+
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        line,
+        "ERROR  [http1:access] GET / 500 ",
+    ) != null);
+}
+
+test "zix http1: handler, no access line without a logger" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var root_buf: [64]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var logger = try Logger.init(std.testing.allocator, .{ .save_path = root });
+    defer logger.deinit();
+
+    try serveLogged(&logger, accessProbeHandler);
+    try std.testing.expectEqual(@as(u64, 1), logger.fileBatchCounts().lines);
+
+    try serveLogged(null, accessProbeHandler);
+    try std.testing.expectEqual(@as(u64, 1), logger.fileBatchCounts().lines);
 }
 
