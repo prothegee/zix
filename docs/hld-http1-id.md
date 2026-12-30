@@ -58,6 +58,7 @@ flowchart TD
 - Setiap worker memiliki listener pribadi, instance epoll pribadi, dan connection table pribadi. Kernel menyeimbangkan koneksi baru di antara listener per-worker (`SO_REUSEPORT`), sehingga tidak ada accept thread, tidak ada queue bersama, dan tidak ada perpindahan fd antar thread.
 - Request pipelined yang tiba dalam satu readable event semuanya di-parse dan di-dispatch dalam satu pass, dan response-nya digabung menjadi satu `write()` melalui response sink per-event.
 - Di luar Linux, `run()` mengembalikan `error.ZixDispatchModelUnsupported` setelah mencatat model mana yang ditolak: pakai `.ASYNC` di sana.
+- Saat descriptor atau memori habis, worker membiarkan listener-nya selama 10 ms dan tetap melayani koneksi yang terbuka. Client yang menunggu tetap di backlog kernel. Satu baris WARN dicatat paling banyak sekali per detik per listener. `.URING` melakukan hal yang sama.
 - Ini satu-satunya model yang menghormati promosi WebSocket milik engine (lihat bagian WebSocket).
 
 ### .URING: Event Loop io_uring Shared-Nothing (khusus Linux)
