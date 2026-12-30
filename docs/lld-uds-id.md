@@ -33,7 +33,8 @@ Default echo bawaan adalah `zix.Uds.echoHandler` publik, dilewatkan secara ekspl
 6. loop accept:
        stream = server.accept(io)
            Canceled, SocketNotListening -> return
-           error lain                   -> log WARN, accept lagi
+           error lain                   -> log WARN, accept lagi (setelah 10 ms bila
+                                           descriptor atau memori habis)
        applyConnTimeout(stream.socket.handle, config.recv_timeout_ms, config.send_timeout_ms)
        connections.concurrent(io, dispatchConn, args), atau inline saat concurrency habis
 ```
