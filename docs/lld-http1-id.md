@@ -341,6 +341,8 @@ Conn = {
 
 `accept4(NONBLOCK | CLOEXEC)` dikuras sampai EAGAIN (listener level-triggered, sehingga tidak ada accept yang terlewat). Setiap fd yang diterima: TCP_NODELAY, `table.alloc(fd, max_recv_buf)`, `CTL_ADD` dengan `EPOLLIN | EPOLLRDHUP`. Gagal registrasi menutup fd.
 
+Saat descriptor atau memori habis (`MFILE`, `NFILE`, `NOBUFS`, `NOMEM`) fungsi ini mengembalikan errno-nya. Client yang menunggu membuat listener level-triggered tetap ready, jadi `AcceptPause` (`multiplexers/AcceptPause.zig`) berhenti memantau listener selama `PAUSE_MS` (10 ms). Selama itu `epoll_wait` menunggu tidak lebih lama dari sisa jeda. Setiap listener milik worker punya jeda sendiri.
+
 #### serveEpollConn() / serveEpollConnInner()
 
 Fungsi luar memasang `RespSink` di atas `out_buf` di sekeliling pass parse, mem-flush setelahnya, dan langsung menyerahkan koneksi yang baru dipromosikan ke `serveEpollWs` (client bisa mem-pipeline frame pertamanya bersama request handshake, dan flush menjamin 101 mendahului echo pertama).
@@ -426,6 +428,8 @@ UringConn = {
 4. wait_nr = clamp(count / 2, 1, 32)
 5. per CQE, switch pada user_data.op:
       accept -> handleAccept   // re-arm saat !IORING_CQE_F_MORE, alloc conn, armRecv, ring.submit()
+                               // descriptor habis: SQE timeout 10 ms, bukan re-arm
+      accept_resume -> armListener  // timeout selesai, accept lagi
       recv   -> handleRecv
       send   -> handleSend
 6. tiap 16 CQE dari batch berkedalaman >= 128: ring.submit() saat ada SQE ter-stage
