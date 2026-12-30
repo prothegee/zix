@@ -276,6 +276,17 @@ __**Update:**__
     - Unit dan edge test mencakup setiap format record, gate console, rotasi,
       batas sequence `999999`, drain inline saat flush thread tidak bisa dimulai,
       delapan producer thread, serta penulisan file partial / EINTR / zero.
+    - Lebih cepat dengan banyak thread: lock, state file, dan buffer tidak lagi berbagi
+      cache line. Delapan thread naik dari sekitar 4.4 ke 6.8 juta record per detik,
+      satu thread tetap di sekitar 10 juta.
+    - Default `write_buf_size` sekarang 128 KB, sebelumnya 64 KB. Satu thread naik sekitar
+      13%, delapan thread sekitar 5%. Setiap tujuan yang aktif memakai 128 KB memori lebih.
+    - Perbaikan: `Logger.init` membocorkan buffer console saat buffer file gagal
+      dialokasikan.
+    - Pengecekan pergantian hari membandingkan nomor hari, bukan teks tanggal.
+    - Test baru: direktori hari berganti saat tengah malam, `zix.Http1` mencatat handler
+      yang gagal sebagai status 500, dan tidak menulis access line tanpa logger,
+      `Logger.init` membebaskan setiap buffer saat alokasi gagal.
 
     ---
 
