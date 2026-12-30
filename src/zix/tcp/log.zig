@@ -57,8 +57,27 @@ pub fn logSystem(
     comptime fmt: []const u8,
     args: anytype,
 ) void {
-    if (config.logger) |logger| {
-        logger.system(level, "tcp", fmt, args);
+    logWith(config.logger, level, fmt, args);
+}
+
+/// Emit a server line through logger, for a worker that holds no Config.
+///
+/// Param:
+/// logger - ?*Logger (null falls back to std.log)
+/// level - Logger.Level (severity of the line)
+/// fmt - []const u8 (comptime format string)
+/// args - anytype (format arguments)
+///
+/// Return:
+/// - void
+pub fn logWith(
+    logger: ?*Logger,
+    level: Logger.Level,
+    comptime fmt: []const u8,
+    args: anytype,
+) void {
+    if (logger) |attached| {
+        attached.system(level, "tcp", fmt, args);
 
         return;
     }
@@ -117,5 +136,36 @@ test "zix tcp: log, logSystem writes to the attached logger" {
 test "zix tcp: log, logSystem without a logger falls back to std.log" {
     logSystem(testConfig(null), .INFO, "fallback line {d}", .{1});
     logSystem(testConfig(null), .DEBUG, "fallback line {d}", .{2});
+}
+
+test "zix tcp: log, logWith writes to the given logger" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var capture = try tmp.dir.createFile(std.testing.io, "capture.log", .{});
+    defer capture.close(std.testing.io);
+
+    var logger = try Logger.init(std.testing.allocator, .{
+        .console = .ALWAYS,
+        .console_fd = capture.handle,
+    });
+    defer logger.deinit();
+
+    logWith(&logger, .WARN, "accept error: {s}", .{"MFILE"});
+    logger.flush();
+
+    const content = try tmp.dir.readFileAlloc(
+        std.testing.io,
+        "capture.log",
+        std.testing.allocator,
+        .limited(1024),
+    );
+    defer std.testing.allocator.free(content);
+
+    try std.testing.expect(std.mem.indexOf(u8, content, "[tcp] accept error: MFILE") != null);
+}
+
+test "zix tcp: log, logWith without a logger falls back to std.log" {
+    logWith(null, .DEBUG, "fallback line {d}", .{3});
 }
 
