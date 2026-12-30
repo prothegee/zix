@@ -73,6 +73,12 @@ fn epollInterest(
 /// How long the listener is left alone, in milliseconds.
 pub const PAUSE_MS: u32 = 10;
 
+/// PAUSE_MS as an io_uring timeout. Constant, so an armed entry may point at it.
+pub const PAUSE_TIMESPEC: linux.kernel_timespec = .{
+    .sec = 0,
+    .nsec = PAUSE_MS * std.time.ns_per_ms,
+};
+
 /// At most one log line per listener in this time, in milliseconds.
 pub const LOG_EVERY_MS: u64 = 1000;
 
@@ -321,5 +327,12 @@ test "zix multiplexers: AcceptPause, epollWaitMs retries when the watch fails" {
 
     try std.testing.expectEqual(@as(i32, PAUSE_MS), pause.epollWaitMs(-1, -1, TEST_DATA, 1000));
     try std.testing.expect(pause.resume_ms != 0);
+}
+
+test "zix multiplexers: AcceptPause, PAUSE_TIMESPEC is as long as PAUSE_MS" {
+    const pause_ns: u64 = @intCast(PAUSE_TIMESPEC.nsec);
+
+    try std.testing.expectEqual(@as(@TypeOf(PAUSE_TIMESPEC.sec), 0), PAUSE_TIMESPEC.sec);
+    try std.testing.expectEqual(@as(u64, PAUSE_MS), pause_ns / std.time.ns_per_ms);
 }
 
