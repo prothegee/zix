@@ -38,6 +38,25 @@ const connection = @import("../connection.zig");
 const log = @import("../log.zig");
 
 // --------------------------------------------------------- //
+// Private:
+
+/// How long the accept loop waits when descriptors or memory ran out, in
+/// milliseconds. The client that waits is reported again at once.
+const ACCEPT_PAUSE_MS: u32 = 10;
+
+/// Whether an accept failed for lack of descriptors or memory, so trying again at
+/// once cannot work.
+fn outOfResources(err: std.Io.net.Server.AcceptError) bool {
+    return switch (err) {
+        error.ProcessFdQuotaExceeded,
+        error.SystemFdQuotaExceeded,
+        error.SystemResources,
+        => true,
+        else => false,
+    };
+}
+
+// --------------------------------------------------------- //
 // Public:
 
 pub const Error = error {
@@ -53,7 +72,8 @@ pub const Error = error {
 /// - Each session runs as a concurrent task. When the io has no concurrency
 ///   left, the session runs inline on the accept loop.
 /// - An accept failure is logged and the loop keeps accepting, except a
-///   canceled or shut down listener, which ends run().
+///   canceled or shut down listener, which ends run(). Out of descriptors or
+///   memory, the next accept waits ACCEPT_PAUSE_MS.
 ///
 /// Param:
 /// config - Config (server configuration, config.io drives every call)
@@ -116,6 +136,13 @@ pub fn run(config: Config, opts: ServeOpts) Error!void {
             => return,
             else => {
                 log.logSystem(config, .WARN, "accept error: {s}", .{@errorName(err)});
+                if (!outOfResources(err)) continue;
+
+                // Only this loop pauses, every open connection has its own task.
+                const pause: std.Io.Duration = .fromMilliseconds(ACCEPT_PAUSE_MS);
+                io.sleep(pause, .awake) catch |sleep_err| switch (sleep_err) {
+                    error.Canceled => return,
+                };
 
                 continue;
             },
@@ -275,5 +302,15 @@ test "zix fix: async, a non-local address is ListenFailed" {
         Error.ZixFix_Async_ListenFailed,
         run(testConfig("192.0.2.1", 9048, &logger), .{}),
     );
+}
+
+test "zix fix: async, outOfResources is true for descriptors and memory" {
+    try std.testing.expect(outOfResources(error.ProcessFdQuotaExceeded));
+    try std.testing.expect(outOfResources(error.SystemFdQuotaExceeded));
+    try std.testing.expect(outOfResources(error.SystemResources));
+}
+
+test "zix fix: async, outOfResources is false for a lost client" {
+    try std.testing.expect(!outOfResources(error.ConnectionAborted));
 }
 
