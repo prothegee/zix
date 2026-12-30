@@ -13,13 +13,13 @@ pub const Logger = struct {
     locked: std.atomic.Value(bool),   // spinlock
 
     file_fd: std.posix.fd_t,          // -1 when no file is open
-    current_date: [10]u8,             // "YYYY-MM-DD" of currently open file
+    current_day: u32,                 // days since the Unix epoch of currently open file
     file_seq: u32,                    // sequence counter for file rotation
     line_count: u64,                  // lines written to current file
     file_suspended: bool,             // true after unrecoverable file I/O error
 
-    file_sink: Sink,                  // two 64 KB buffers for the log file (empty if save_path == "")
-    console_sink: Sink,               // two 64 KB buffers for the console (empty if console == .OFF)
+    file_sink: Sink,                  // two 128 KB buffers for the log file (empty if save_path == "")
+    console_sink: Sink,               // two 128 KB buffers for the console (empty if console == .OFF)
     flusher: Flusher,                 // the background thread that owns every write
     flusher_unavailable: bool,        // true when the thread could not spawn, so drains run inline
 };
@@ -46,7 +46,7 @@ All log methods follow the same pattern:
 3. Format `line` into a 4096-byte stack buffer via `std.fmt.bufPrint`.
 4. `spinLock()`.
 5. If console active: `rawWrite(STDERR_FILENO, line + "\n")`.
-6. If file active: `ensureFileLocked(&ts.date)` then `writeLineLocked(line)`.
+6. If file active: `ensureFileLocked(&timestamp)` then `writeLineLocked(line)`.
 7. `spinUnlock()`.
 
 All formatting happens before the lock is acquired. Lock hold time is proportional to `memcpy` into the write buffer, typically a few hundred nanoseconds.
@@ -83,11 +83,13 @@ CAS loop on `locked: std.atomic.Value(bool)`:
 
 The spinlock is correct under high concurrency because the lock is held for a `memcpy` into the active buffer and nothing else. It is never held across a syscall: the flush thread releases it before writing and takes it back afterwards, so a slow disk cannot stall a producer.
 
+The lock, the file state, and each sink start on their own cache line. Producers read the suspend flag and the level masks without the lock, so sharing a line with the state the lock holder writes would slow every producer down.
+
 ---
 
 ## Write Buffer
 
-Allocated by `init()` per enabled destination, two buffers each (`write_buf_size`, 64 KB by default, raised to fit one whole record if configured smaller).
+Allocated by `init()` per enabled destination, two buffers each (`write_buf_size`, 128 KB by default, raised to fit one whole record if configured smaller).
 
 `appendLocked(sink, kind, line)`:
 1. `sink.tryAppend(line)`: `@memcpy` the record and a trailing `'\n'` into `bufs[active]` when there is room, and return.
@@ -112,7 +114,7 @@ The flush thread naps 20 us between passes while a burst may still be running, s
 
 ## File Rotation
 
-`ensureFileLocked(date: *const [10]u8)` is called before every file write:
+`ensureFileLocked(timestamp: *const Timestamp)` is called before every file write:
 
 ```
 if file_suspended: return
@@ -146,7 +148,8 @@ The date directory is created with `mkdirat` at each open. `mkdirat` is idempote
 
 ## Timestamp
 
-`getTimestamp()` calls `clock_gettime(.REALTIME)` via `std.os.linux.clock_gettime` (direct syscall). Calendar fields are computed using `std.time.epoch`. Output:
+`Timestamp.now()` calls `clock_gettime(.REALTIME)` via `std.os.linux.clock_gettime` (direct syscall). Calendar fields are computed using `std.time.epoch`. Output:
+- `day`: days since the Unix epoch (`u32`), what the day change check compares
 - `date`: `"YYYY-MM-DD"` (10 bytes, stack)
 - `time`: `"HH:MM:SS.mmm"` (12 bytes, stack)
 
