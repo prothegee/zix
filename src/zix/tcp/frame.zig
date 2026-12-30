@@ -14,7 +14,7 @@
 //! ### note:
 //!
 //! writeAllFD and frameRespond go into tl_resp_sink when one is installed for
-//! the thread (the .URING framed worker), otherwise straight to the fd.
+//! the thread and the fd, otherwise straight to the fd.
 //!
 //! ---------------------------------------------------------
 //!
@@ -80,8 +80,8 @@ pub const Error = error {
     ZixTcp_Frame_TooLarge,
 };
 
-/// Coalescing sink of the current thread. Set by the .URING framed worker
-/// around each FrameFn call, null everywhere else.
+/// Coalescing sink of the current thread. Set by the frame loops of every
+/// dispatch model around the FrameFn calls, null everywhere else.
 pub threadlocal var tl_resp_sink: ?*RespSink = null;
 
 /// Read one frame into buf.
@@ -160,8 +160,12 @@ pub fn writeAllDirectFD(fd: std.posix.fd_t, data: []const u8) Error!void {
     }
 }
 
-/// Write data to the connection: into tl_resp_sink when one is installed,
+/// Write data to the connection: into tl_resp_sink when one is installed for fd,
 /// otherwise straight to fd.
+///
+/// Note:
+/// - A FrameFn may write to another connection. Those bytes skip the sink, which
+///   belongs to the connection being served.
 ///
 /// Param:
 /// fd - std.posix.fd_t (connection fd)
@@ -171,15 +175,12 @@ pub fn writeAllDirectFD(fd: std.posix.fd_t, data: []const u8) Error!void {
 /// - void
 /// - Error.ZixTcp_Frame_BrokenPipe when the write fails
 pub fn writeAllFD(fd: std.posix.fd_t, data: []const u8) Error!void {
-    if (tl_resp_sink) |sink| {
-        sink.append(data);
+    const sink = tl_resp_sink orelse return writeAllDirectFD(fd, data);
+    if (sink.fd != fd) return writeAllDirectFD(fd, data);
 
-        if (sink.failed) return Error.ZixTcp_Frame_BrokenPipe;
+    sink.append(data);
 
-        return;
-    }
-
-    return writeAllDirectFD(fd, data);
+    if (sink.failed) return Error.ZixTcp_Frame_BrokenPipe;
 }
 
 /// Send one frame as a FrameFn reply: the length prefix, then the payload.
@@ -406,6 +407,32 @@ test "zix tcp: frame, writeAllFD stages into the installed sink" {
     try writeAllFD(-1, "abc");
 
     try std.testing.expectEqualStrings("abc", sink.buf[0..sink.len]);
+}
+
+test "zix tcp: frame, writeAllFD to another fd skips the sink" {
+    if (comptime !posix_only) return error.SkipZigTest;
+
+    var fds: [2]std.posix.fd_t = undefined;
+    try @import("../utils/socket/pair.zig").open(std.testing.io, &fds);
+    defer _ = std.posix.system.close(fds[0]);
+    defer _ = std.posix.system.close(fds[1]);
+
+    var buf: [16]u8 = undefined;
+    var sink: RespSink = .{
+        .fd = -1,
+        .buf = &buf,
+    };
+
+    tl_resp_sink = &sink;
+    defer tl_resp_sink = null;
+
+    try writeAllFD(fds[0], "peer");
+
+    var got: [8]u8 = undefined;
+    const count = try std.posix.read(fds[1], &got);
+
+    try std.testing.expectEqualStrings("peer", got[0..count]);
+    try std.testing.expectEqual(@as(usize, 0), sink.len);
 }
 
 test "zix tcp: frame, frameRespond coalesces into the installed sink" {
