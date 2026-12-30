@@ -41,6 +41,7 @@ const builtin = @import("builtin");
 const tlz = @import("tlz");
 const Config = @import("Config.zig");
 const log = @import("log.zig");
+const Logger = @import("../../../logger/Logger.zig");
 const mux_dispatch = @import("mux/mux_dispatch.zig");
 const process = @import("mux/process.zig");
 const writer = @import("../writer.zig");
@@ -49,6 +50,7 @@ const TlsConn = @import("tls_mux/TlsConn.zig");
 const WorkerCtx = @import("tls_mux/WorkerCtx.zig");
 const Session = @import("../../../tls/tls_session.zig").Session;
 const tls_conn = @import("../../../multiplexers/tls_conn.zig");
+const AcceptPause = @import("../../../multiplexers/AcceptPause.zig");
 const cpu_affinity = @import("../../../multiplexers/cpu_affinity.zig");
 
 const linux = std.os.linux;
@@ -246,14 +248,16 @@ fn WorkerEntry(comptime RouterType: type) type {
             };
             defer table.deinit();
 
+            var accept_pause: AcceptPause = .{};
             var events: [EPOLL_MAX_EVENTS]linux.epoll_event = undefined;
             while (!worker.stop.load(.acquire)) {
-                const wait_rc = linux.epoll_wait(
+                const wait_ms = accept_pause.epollWaitMs(
                     epfd,
-                    &events,
-                    EPOLL_MAX_EVENTS,
+                    listener_fd,
+                    LISTENER_DATA,
                     EPOLL_WAIT_TIMEOUT_MS,
                 );
+                const wait_rc = linux.epoll_wait(epfd, &events, EPOLL_MAX_EVENTS, wait_ms);
                 switch (linux.errno(wait_rc)) {
                     .SUCCESS => {},
                     .INTR => continue,
@@ -263,12 +267,22 @@ fn WorkerEntry(comptime RouterType: type) type {
                 const event_count: usize = @intCast(wait_rc);
                 for (events[0..event_count]) |event| {
                     if (event.data.u64 == LISTENER_DATA) {
-                        acceptAll(&table, epfd, listener_fd, .{
+                        const failure = acceptAll(&table, epfd, listener_fd, .{
                             .io = io,
                             .ctx = worker.ctx,
                             .opts = worker.opts,
                             .ev_tag = 0,
                         });
+                        if (failure) |errno| {
+                            pauseAccept(
+                                worker.opts.logger,
+                                &accept_pause,
+                                epfd,
+                                listener_fd,
+                                LISTENER_DATA,
+                                errno,
+                            );
+                        }
                         continue;
                     }
 
@@ -433,14 +447,36 @@ pub fn onEvent(
     return keep;
 }
 
+/// Leave a listener alone for a moment after an accept found no free descriptor or
+/// memory, and log it.
+pub fn pauseAccept(
+    logger: ?*Logger,
+    pause: *AcceptPause,
+    epfd: std.posix.fd_t,
+    listener_fd: std.posix.fd_t,
+    data: u64,
+    errno: linux.E,
+) void {
+    @branchHint(.cold);
+
+    if (!pause.beginEpoll(epfd, listener_fd, data, AcceptPause.nowMs())) return;
+
+    log.logWith(logger, .WARN, "accept error: {s}", .{@tagName(errno)});
+}
+
 /// Accept every pending TLS connection and register each in epfd with
 /// ev_tag | fd as the event data.
+///
+/// Return:
+/// - null when no connection is left to accept
+/// - linux.E when the process is out of descriptors or memory. The listener stays
+///   ready, so the caller pauses it.
 pub fn acceptAll(
     table: *ConnTable,
     epfd: std.posix.fd_t,
     listener_fd: std.posix.fd_t,
     opts: AcceptOpts,
-) void {
+) ?linux.E {
     while (true) {
         const rc = linux.accept4(
             listener_fd,
@@ -450,9 +486,9 @@ pub fn acceptAll(
         );
         switch (linux.errno(rc)) {
             .SUCCESS => {},
-            .AGAIN => return,
+            .AGAIN => return null,
             .INTR, .CONNABORTED => continue,
-            else => return,
+            else => |errno| return if (AcceptPause.outOfResources(errno)) errno else null,
         }
 
         const fd: std.posix.fd_t = @intCast(rc);
@@ -897,6 +933,42 @@ fn startGrpc(
     _ = session.tally();
 }
 
+fn testListener() !std.Io.net.Server {
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    const listener = try address.listen(std.testing.io, .{ .mode = .stream });
+    try std.testing.expect(setNonBlock(listener.socket.handle));
+
+    return listener;
+}
+
+/// Run accept_fn while this process may open no new descriptor.
+fn withoutDescriptors(context: anytype, comptime accept_fn: anytype) !?linux.E {
+    const saved = try std.posix.getrlimit(.NOFILE);
+    var none = saved;
+    none.cur = 0;
+    try std.posix.setrlimit(.NOFILE, none);
+
+    const failure = accept_fn(context);
+    try std.posix.setrlimit(.NOFILE, saved);
+
+    return failure;
+}
+
+fn testAccept(listener_fd: std.posix.fd_t) ?linux.E {
+    var table = ConnTable.init() catch |err| switch (err) {
+        else => return null,
+    };
+    defer table.deinit();
+
+    // No connection is accepted here, so the TLS context is never read.
+    return acceptAll(&table, -1, listener_fd, .{
+        .io = std.testing.io,
+        .ctx = undefined,
+        .opts = .{},
+        .ev_tag = 0,
+    });
+}
+
 test "zix http2 grpc: tls_mux, answers one unary call sealed" {
     var ctx = try testContext();
     defer ctx.deinit();
@@ -1147,5 +1219,28 @@ test "zix http2 grpc: tls_mux, a worker on the default stack serves a request" {
 
     try waitTrailers(&session);
     try std.testing.expect(!failed.load(.acquire));
+}
+
+test "zix http2 grpc: tls_mux, acceptAll with nothing pending reports no failure" {
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
+
+    var listener = try testListener();
+    defer listener.deinit(std.testing.io);
+
+    try std.testing.expectEqual(@as(?linux.E, null), testAccept(listener.socket.handle));
+}
+
+test "zix http2 grpc: tls_mux, acceptAll reports MFILE when out of descriptors" {
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
+
+    var listener = try testListener();
+    defer listener.deinit(std.testing.io);
+
+    var client = try listener.socket.address.connect(std.testing.io, .{ .mode = .stream });
+    defer client.close(std.testing.io);
+
+    const failure = try withoutDescriptors(listener.socket.handle, testAccept);
+
+    try std.testing.expectEqual(@as(?linux.E, .MFILE), failure);
 }
 

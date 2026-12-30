@@ -53,6 +53,7 @@ const slab = @import("../../../../multiplexers/slab.zig");
 const tlz = @import("tlz");
 const tls_mux = @import("../tls_mux.zig");
 const tls_conn = @import("../../../../multiplexers/tls_conn.zig");
+const AcceptPause = @import("../../../../multiplexers/AcceptPause.zig");
 
 // --------------------------------------------------------- //
 // Private:
@@ -236,6 +237,11 @@ fn closeAll(slots: []?*MuxConn) void {
 
 /// Accept every pending connection and register each one. Level-triggered,
 /// so draining to EAGAIN misses no accept.
+///
+/// Return:
+/// - null when no connection is left to accept
+/// - linux.E when the process is out of descriptors or memory. The listener stays
+///   ready, so the caller pauses it.
 fn acceptAll(
     epfd: std.posix.fd_t,
     listener_fd: std.posix.fd_t,
@@ -243,7 +249,7 @@ fn acceptAll(
     opts: ServeOpts,
     busy_poll_us: u32,
     io: std.Io,
-) void {
+) ?linux.E {
     while (true) {
         const rc = linux.accept4(
             listener_fd,
@@ -253,9 +259,9 @@ fn acceptAll(
         );
         switch (linux.errno(rc)) {
             .SUCCESS => {},
-            .AGAIN => return,
+            .AGAIN => return null,
             .INTR, .CONNABORTED => continue,
-            else => return,
+            else => |errno| return if (AcceptPause.outOfResources(errno)) errno else null,
         }
 
         const fd: std.posix.fd_t = @intCast(rc);
@@ -403,10 +409,25 @@ fn WorkerEntry(comptime RouterType: type) type {
                 };
             }
 
+            const listener_data: u64 = @intCast(listener_fd);
+            var accept_pause: AcceptPause = .{};
+            var tls_accept_pause: AcceptPause = .{};
             var events: [EPOLL_MAX_EVENTS]linux.epoll_event = undefined;
             var timeout_ms: i32 = EPOLL_WAIT_TIMEOUT_MS;
             while (!worker.stop.load(.acquire)) {
-                const wait_rc = linux.epoll_wait(epfd, &events, EPOLL_MAX_EVENTS, timeout_ms);
+                const cleartext_wait_ms = accept_pause.epollWaitMs(
+                    epfd,
+                    listener_fd,
+                    listener_data,
+                    timeout_ms,
+                );
+                const wait_ms = tls_accept_pause.epollWaitMs(
+                    epfd,
+                    tls_listener_fd,
+                    TLS_LISTENER_DATA,
+                    cleartext_wait_ms,
+                );
+                const wait_rc = linux.epoll_wait(epfd, &events, EPOLL_MAX_EVENTS, wait_ms);
                 switch (linux.errno(wait_rc)) {
                     .SUCCESS => {},
                     .INTR => continue,
@@ -425,12 +446,22 @@ fn WorkerEntry(comptime RouterType: type) type {
                 for (events[0..event_count]) |event| {
                     if (tls_table) |*table| {
                         if (event.data.u64 == TLS_LISTENER_DATA) {
-                            tls_mux.acceptAll(table, epfd, tls_listener_fd, .{
+                            const failure = tls_mux.acceptAll(table, epfd, tls_listener_fd, .{
                                 .io = io,
                                 .ctx = worker.tls_ctx.?,
                                 .opts = worker.opts,
                                 .ev_tag = tls_conn.TLS_EVENT_TAG,
                             });
+                            if (failure) |errno| {
+                                tls_mux.pauseAccept(
+                                    worker.opts.logger,
+                                    &tls_accept_pause,
+                                    epfd,
+                                    tls_listener_fd,
+                                    TLS_LISTENER_DATA,
+                                    errno,
+                                );
+                            }
                             continue;
                         }
 
@@ -442,7 +473,7 @@ fn WorkerEntry(comptime RouterType: type) type {
 
                     const fd: std.posix.fd_t = @intCast(event.data.u64);
                     if (fd == listener_fd) {
-                        acceptAll(
+                        const failure = acceptAll(
                             epfd,
                             listener_fd,
                             slots,
@@ -450,6 +481,16 @@ fn WorkerEntry(comptime RouterType: type) type {
                             worker.busy_poll_us,
                             io,
                         );
+                        if (failure) |errno| {
+                            tls_mux.pauseAccept(
+                                worker.opts.logger,
+                                &accept_pause,
+                                epfd,
+                                listener_fd,
+                                listener_data,
+                                errno,
+                            );
+                        }
                         continue;
                     }
 
@@ -818,6 +859,23 @@ fn testServeOverWorker() !usize {
     return countStatusOk(client.socket.handle, &buf);
 }
 
+/// Run accept_fn while this process may open no new descriptor.
+fn withoutDescriptors(context: anytype, comptime accept_fn: anytype) !?linux.E {
+    const saved = try std.posix.getrlimit(.NOFILE);
+    var none = saved;
+    none.cur = 0;
+    try std.posix.setrlimit(.NOFILE, none);
+
+    const failure = accept_fn(context);
+    try std.posix.setrlimit(.NOFILE, saved);
+
+    return failure;
+}
+
+fn testAccept(listener_fd: std.posix.fd_t) ?linux.E {
+    return acceptAll(-1, listener_fd, &.{}, .{}, 0, std.testing.io);
+}
+
 test "zix http2 grpc: epoll, workerCount keeps an explicit count" {
     try std.testing.expectEqual(@as(usize, 3), workerCount(3));
 }
@@ -917,8 +975,9 @@ test "zix http2 grpc: epoll, acceptAll with nothing pending registers nothing" {
     defer _ = linux.close(epfd);
 
     var slots: [64]?*MuxConn = @splat(null);
-    acceptAll(epfd, listener.socket.handle, &slots, .{}, 0, std.testing.io);
+    const failure = acceptAll(epfd, listener.socket.handle, &slots, .{}, 0, std.testing.io);
 
+    try std.testing.expectEqual(@as(?linux.E, null), failure);
     try std.testing.expectEqual(@as(usize, 0), countSlots(&slots));
 }
 
@@ -940,8 +999,9 @@ test "zix http2 grpc: epoll, acceptAll registers a pending connection" {
     defer slab.unmapSlots(slots);
     defer closeAll(slots);
 
-    acceptAll(epfd, listener.socket.handle, slots, .{}, 0, std.testing.io);
+    const failure = acceptAll(epfd, listener.socket.handle, slots, .{}, 0, std.testing.io);
 
+    try std.testing.expectEqual(@as(?linux.E, null), failure);
     try std.testing.expectEqual(@as(usize, 1), countSlots(slots));
 }
 
@@ -1035,5 +1095,19 @@ test "zix http2 grpc: epoll, a dual listener with an unresolvable ip is ResolveF
         Error.ZixHttp2_GrpcEpoll_ResolveFailed,
         bindTlsListeners(config, 1, std.testing.allocator),
     );
+}
+
+test "zix http2 grpc: epoll, acceptAll reports MFILE when out of descriptors" {
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
+
+    var listener = try testListener();
+    defer listener.deinit(std.testing.io);
+
+    var client = try listener.socket.address.connect(std.testing.io, .{ .mode = .stream });
+    defer client.close(std.testing.io);
+
+    const failure = try withoutDescriptors(listener.socket.handle, testAccept);
+
+    try std.testing.expectEqual(@as(?linux.E, .MFILE), failure);
 }
 
