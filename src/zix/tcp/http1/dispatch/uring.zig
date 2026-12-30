@@ -60,6 +60,7 @@ const slab = @import("../../../multiplexers/slab.zig");
 const tlz = @import("tlz");
 const tls_mux = @import("../tls_mux.zig");
 const tls_conn = @import("../../../multiplexers/tls_conn.zig");
+const AcceptPause = @import("../../../multiplexers/AcceptPause.zig");
 const UringTlsConn = @import("UringTlsConn.zig");
 const TlsPeers = @import("../TlsPeers.zig");
 
@@ -89,6 +90,12 @@ const CQE_BATCH: usize = 256;
 
 /// How long a worker may sleep between stop checks, in seconds.
 const WAIT_SECONDS: i64 = 1;
+
+/// How long a listener is left alone when the process is out of descriptors.
+const ACCEPT_PAUSE: linux.kernel_timespec = .{
+    .sec = 0,
+    .nsec = AcceptPause.PAUSE_MS * std.time.ns_per_ms,
+};
 
 const RESPONSE_100_CONTINUE = "HTTP/1.1 100 Continue\r\n\r\n";
 const RESPONSE_400_CLOSE =
@@ -120,6 +127,9 @@ const OpKind = enum(u8) {
     tls_accept,
     tls_recv,
     tls_send,
+    /// The pause after an accept without a free descriptor is over. The fd names
+    /// the listener.
+    accept_resume,
 };
 
 /// Decoded user_data fields.
@@ -189,6 +199,11 @@ const Worker = struct {
     body_buf: []u8,
     arena: *std.heap.ArenaAllocator,
     accept_pending: bool = false,
+    /// Limits the log lines of failed accepts, the ring times the pause itself.
+    accept_pause: AcceptPause = .{},
+    tls_accept_pause: AcceptPause = .{},
+    /// Server configuration for log lines. null logs nothing.
+    config: ?*const Config = null,
     /// Per-connection receive buffer size, from config.max_recv_buf.
     recv_buf_size: usize,
     /// Per-handler budget in milliseconds, from config.handler_timeout_ms. 0 disables it.
@@ -248,6 +263,34 @@ const Worker = struct {
 
         sqe.prep_multishot_accept(self.listener_fd, null, null, 0);
         sqe.user_data = packUserData(.accept, 0, self.listener_fd);
+    }
+
+    /// Accept on a listener again after its multishot accept ended.
+    fn armListener(self: *Worker, listener_fd: std.posix.fd_t) void {
+        if (listener_fd == self.listener_fd) return self.armAccept();
+
+        self.armTlsAccept();
+    }
+
+    /// Accept again after a failed accept. Out of descriptors or memory the ring
+    /// waits first, because an accept armed now fails at once and spins the loop.
+    fn retryAccept(
+        self: *Worker,
+        errno: linux.E,
+        listener_fd: std.posix.fd_t,
+        pause: *AcceptPause,
+    ) void {
+        if (!AcceptPause.outOfResources(errno)) return self.armListener(listener_fd);
+
+        if (pause.begin(AcceptPause.nowMs())) {
+            if (self.config) |config| {
+                log.logSystem(config.*, .WARN, "accept error: {s}", .{@tagName(errno)});
+            }
+        }
+
+        const sqe = self.getSqe() orelse return self.armListener(listener_fd);
+        sqe.prep_timeout(&ACCEPT_PAUSE, 0, 0);
+        sqe.user_data = packUserData(.accept_resume, 0, listener_fd);
     }
 
     fn armRecv(self: *Worker, conn: *Conn) void {
@@ -333,8 +376,12 @@ const Worker = struct {
 
     fn handleAccept(self: *Worker, cqe: linux.io_uring_cqe) void {
         const rearm = (cqe.flags & linux.IORING_CQE_F_MORE) == 0;
+        if (cqe.res < 0) {
+            if (rearm) self.retryAccept(cqe.err(), self.listener_fd, &self.accept_pause);
+
+            return;
+        }
         defer if (rearm) self.armAccept();
-        if (cqe.res < 0) return;
 
         const conn_fd: std.posix.fd_t = cqe.res;
         const idx: usize = @intCast(conn_fd);
@@ -891,8 +938,12 @@ const Worker = struct {
 
     fn handleTlsAccept(self: *Worker, cqe: linux.io_uring_cqe) void {
         const rearm = (cqe.flags & linux.IORING_CQE_F_MORE) == 0;
+        if (cqe.res < 0) {
+            if (rearm) self.retryAccept(cqe.err(), self.tls_listener_fd, &self.tls_accept_pause);
+
+            return;
+        }
         defer if (rearm) self.armTlsAccept();
-        if (cqe.res < 0) return;
 
         const conn_fd: std.posix.fd_t = cqe.res;
         const table = if (self.tls_conns) |*tls_table| tls_table else {
@@ -1081,6 +1132,7 @@ const Worker = struct {
                     .tls_accept => self.handleTlsAccept(cqe),
                     .tls_recv => self.handleTlsRecv(cqe, decoded),
                     .tls_send => self.handleTlsSend(cqe, decoded),
+                    .accept_resume => self.armListener(decoded.fd),
                 }
             }
         }
@@ -1384,6 +1436,7 @@ fn workerMain(ctx: WorkerCtx) void {
         .large_body_recv_buf = ctx.config.large_body_recv_buf,
         .ws_recv_buf_size = ws_size,
         .ws_payload_buf = ws_payload_buf,
+        .config = &ctx.config,
     };
     worker.ring = initRing() catch |err| switch (err) {
         else => {
@@ -1893,6 +1946,22 @@ const TestWsRing = struct {
 };
 
 /// A ring for the WebSocket tests, or null when the kernel has none.
+/// Opcode of the only entry waiting in the submission queue.
+fn testStagedOp(ring: *IoUring) !linux.IORING_OP {
+    try std.testing.expectEqual(@as(u32, 1), ring.sq_ready());
+
+    return ring.sq.sqes[ring.sq.sqe_head & ring.sq.mask].opcode;
+}
+
+/// Completion of a multishot accept that ended with errno.
+fn testFailedAccept(errno: linux.E) linux.io_uring_cqe {
+    return .{
+        .user_data = 0,
+        .res = -@as(i32, @intFromEnum(errno)),
+        .flags = 0,
+    };
+}
+
 fn testRing() ?IoUring {
     return initRing() catch |err| switch (err) {
         else => {
@@ -2974,7 +3043,7 @@ test "zix http1: uring, dualListener needs both tls and tls_port" {
 }
 
 test "zix http1: uring, TLS ops round trip through user_data" {
-    const ops = [_]OpKind{ .tls_accept, .tls_recv, .tls_send };
+    const ops = [_]OpKind{ .tls_accept, .tls_recv, .tls_send, .accept_resume };
     for (ops) |op| {
         const decoded = unpackUserData(packUserData(op, 77, 123));
 
@@ -2982,5 +3051,69 @@ test "zix http1: uring, TLS ops round trip through user_data" {
         try std.testing.expectEqual(@as(u24, 77), decoded.gen);
         try std.testing.expectEqual(@as(linux.fd_t, 123), decoded.fd);
     }
+}
+
+test "zix http1: uring, handleAccept waits before the next accept when out of descriptors" {
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
+
+    var body_buf: [64]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var worker = testWorker(okHandler, std.testing.allocator, &body_buf, &arena);
+    worker.ring = testRing() orelse return error.SkipZigTest;
+    defer worker.ring.deinit();
+
+    worker.handleAccept(testFailedAccept(.MFILE));
+
+    try std.testing.expectEqual(linux.IORING_OP.TIMEOUT, try testStagedOp(&worker.ring));
+}
+
+test "zix http1: uring, handleAccept accepts again at once after a lost client" {
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
+
+    var body_buf: [64]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var worker = testWorker(okHandler, std.testing.allocator, &body_buf, &arena);
+    worker.ring = testRing() orelse return error.SkipZigTest;
+    defer worker.ring.deinit();
+
+    worker.handleAccept(testFailedAccept(.CONNABORTED));
+
+    try std.testing.expectEqual(linux.IORING_OP.ACCEPT, try testStagedOp(&worker.ring));
+}
+
+test "zix http1: uring, handleTlsAccept waits before the next accept when out of descriptors" {
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
+
+    var body_buf: [64]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var worker = testWorker(okHandler, std.testing.allocator, &body_buf, &arena);
+    worker.ring = testRing() orelse return error.SkipZigTest;
+    defer worker.ring.deinit();
+
+    worker.handleTlsAccept(testFailedAccept(.MFILE));
+
+    try std.testing.expectEqual(linux.IORING_OP.TIMEOUT, try testStagedOp(&worker.ring));
+}
+
+test "zix http1: uring, armListener accepts again when the pause is over" {
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
+
+    var body_buf: [64]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var worker = testWorker(okHandler, std.testing.allocator, &body_buf, &arena);
+    worker.ring = testRing() orelse return error.SkipZigTest;
+    defer worker.ring.deinit();
+
+    worker.armListener(worker.listener_fd);
+
+    try std.testing.expectEqual(linux.IORING_OP.ACCEPT, try testStagedOp(&worker.ring));
 }
 
