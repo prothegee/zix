@@ -392,7 +392,8 @@ group: std.Io.Group, defer group.cancel(io)
 loop:
     stream = server.accept(io)
         Canceled, SocketNotListening -> return
-        other error                  -> log WARN, keep accepting
+        other error                  -> log WARN, keep accepting (after 10 ms when
+                                        out of descriptors or memory)
     group.concurrent(io, dispatchConn, ConnArgs)    <- ConcurrencyUnavailable runs it inline
 ```
 
@@ -425,6 +426,7 @@ while !stop:
     epoll_wait(events, 512, 1000 ms)
     listener readable -> acceptAll:
         loop accept4(CLOEXEC) until EAGAIN (EINTR and ECONNABORTED retry)
+            out of descriptors or memory -> AcceptPause: unwatch the listener for 10 ms
             group.concurrent(io, dispatchConn, ConnArgs)   <- inline when no concurrency is left
 log "epoll worker N: M conns accepted"
 ```
@@ -488,12 +490,12 @@ The private `Conn` holds `fd`, `gen`, `buf` (64 KiB receive buffer), `filled`, `
 
 - `initRing`: 4096 SQ entries, 16384 CQ entries, `SINGLE_ISSUER | DEFER_TASKRUN | CQSIZE | CLAMP`, a plain ring when the kernel rejects the flags.
 - `waitOnce`: submit and wait for one completion, bounded by 1 second through `IORING_ENTER_EXT_ARG` when the kernel has it, so the loop sees `stop`.
-- `service` arms the multishot accept and the heartbeat timeout, then drains up to 512 CQEs per pass and routes each by the `user_data` tag. A failed accept or timeout arm is retried on the next pass.
+- `service` arms the multishot accept and the heartbeat timeout, then drains up to 512 CQEs per pass and routes each by the `user_data` tag. A failed accept or timeout arm is retried on the next pass. When an accept ends for lack of descriptors or memory, a 10 ms timeout (`accept_resume`) arms the next one.
 
 ### user_data codec (private)
 
 ```
-bits 63..56  OpKind (accept, recv, send, close, timeout)
+bits 63..56  OpKind (accept, recv, send, close, timeout, accept_resume)
 bits 55..32  gen (u24)
 bits 31..0   fd (bit cast from i32)
 ```
@@ -509,6 +511,7 @@ bits 31..0   fd (bit cast from i32)
 | send | a failure begins close. A short send moves `staged_off` and sends the rest. A full send closes when `closing`, otherwise arms recv |
 | timeout | `heartbeatTick` on every open session, `reap` the ones it logs out, re-arm the timer |
 | close | nothing to do |
+| accept_resume | the 10 ms pause after an accept without a free descriptor is over, arm the accept again |
 
 ### dispatch() (private)
 
