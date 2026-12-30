@@ -133,12 +133,12 @@ pub fn frameRespond(fd: std.posix.fd_t, payload: []const u8) Error!void
 | `readFrame` | membaca panjang 4 byte big-endian, menolak 0 (`Empty`) dan panjang di atas `buf.len` (`TooLarge`), lalu membaca payload |
 | `writeFrame` | menulis prefix dan payload, lalu flush. Payload di atas batas u32 adalah `TooLarge` |
 | `writeAllDirectFD` | loop POSIX `write`, mengulang `EINTR`, kegagalan lain atau write 0 byte adalah `BrokenPipe` |
-| `writeAllFD` | menambah ke `tl_resp_sink` saat terpasang, selain itu `writeAllDirectFD` |
+| `writeAllFD` | menambah ke `tl_resp_sink` saat terpasang untuk fd yang sama, selain itu `writeAllDirectFD` |
 | `frameRespond` | helper balasan `FrameFn`: prefix lalu payload lewat `writeAllFD` |
 
 Anggota `Error`: `ZixTcp_Frame_Closed`, `ZixTcp_Frame_ReadFailed`, `ZixTcp_Frame_WriteFailed`, `ZixTcp_Frame_BrokenPipe`, `ZixTcp_Frame_Empty`, `ZixTcp_Frame_TooLarge`.
 
-`tl_resp_sink` hanya diisi oleh worker `.URING`, di sekitar setiap batch pemanggilan `FrameFn`. Di frame loop blocking nilainya tetap null, sehingga balasan langsung ke socket.
+`tl_resp_sink` diisi oleh worker `.URING` di sekitar setiap batch pemanggilan `FrameFn`, dan oleh frame loop blocking di sekitar setiap pemanggilan. `FrameFn` yang menulis ke koneksi lain melewati sink, sehingga byte itu sampai ke koneksi tersebut.
 
 ---
 
@@ -187,6 +187,7 @@ pub fn dispatchConn(args: ConnArgs) void
 ```
 peer  = getPeerAddr(fd stream)               <- "1.2.3.4:5678" atau "-"
 start = std.Io.Timestamp.now(io, .awake)
+setNoDelay(fd stream)                        <- best effort, tidak di Windows
 frame_fn terisi -> serveFrames(stream, io, frame_fn)   <- menutup stream
 handler terisi  -> handler(stream, io)                 <- handler menutup stream
 keduanya kosong -> stream.close(io)
@@ -200,10 +201,14 @@ Frame loop blocking untuk server `FrameFn` di `.ASYNC` dan `.EPOLL`. Server `Fra
 ```
 defer stream.close(io)
 payload_buf = smp_allocator.alloc(FRAME_MAX_PAYLOAD)   <- kehabisan memori membuang koneksi
+sink = RespSink{ fd, buffer stack 4 KiB }              <- di-flush saat loop berakhir
 loop:
+    tidak ada frame utuh di buffer -> sink.flush()      <- balasan keluar sebelum read menunggu
     payload = frame.readFrame(reader, payload_buf)      <- error apa pun mengakhiri loop
-    frame_fn(payload, fd)
+    frame_fn(payload, fd) dengan tl_resp_sink = &sink
 ```
+
+Balasan untuk frame yang datang bersamaan keluar dalam satu write. Tanpa `TCP_NODELAY` dan sink, `frameRespond` membuat dua write kecil, dan kernel menahan yang kedua sampai client mengakui yang pertama (sekitar 40 ms per balasan).
 
 ### applyConnTimeout()
 
@@ -236,7 +241,8 @@ group: std.Io.Group, defer group.cancel(io)
 loop:
     stream = server.accept(io)
         Canceled, SocketNotListening -> return
-        error lain                   -> log WARN, tetap accept
+        error lain                   -> log WARN, tetap accept (setelah 10 ms bila
+                                        descriptor atau memori habis)
     applyConnTimeout(fd stream, recv_timeout_ms, send_timeout_ms)
     group.concurrent(io, dispatchConn, ConnArgs)    <- ConcurrencyUnavailable menjalankannya inline
 ```
@@ -271,6 +277,7 @@ while !stop:
     epoll_wait(events, 512, 1000 ms)
     listener readable -> acceptAll:
         loop accept4(CLOEXEC) sampai EAGAIN (EINTR dan ECONNABORTED diulang)
+            descriptor atau memori habis -> AcceptPause: listener tidak dipantau 10 ms
             applyConnTimeout(fd, recv_timeout_ms, send_timeout_ms)
             group.concurrent(io, dispatchConn, ConnArgs)   <- inline saat tidak ada sisa konkurensi
 ```
@@ -332,7 +339,7 @@ Anggota `Error`: `ZixTcp_UringWorker_OutOfMemory`, `ZixTcp_UringWorker_MapFailed
 ### Codec user_data (private)
 
 ```
-bit 63..56  OpKind (accept, recv, send, close)
+bit 63..56  OpKind (accept, recv, send, close, accept_resume)
 bit 55..32  gen (u24)
 bit 31..0   fd (bit cast dari i32)
 ```
@@ -347,6 +354,7 @@ bit 31..0   fd (bit cast dari i32)
 | recv | `res <= 0` memulai close. Selain itu menambah `filled`, menjalankan `dispatch`, lalu send, close, atau arm recv |
 | send | kegagalan memulai close. Send pendek memajukan `staged_off` dan mengirim sisanya. Send penuh menutup saat `closing`, selain itu arm recv |
 | close | tidak ada aksi |
+| accept_resume | jeda 10 ms setelah accept tanpa descriptor kosong selesai, arm accept lagi |
 
 ### dispatch() (private)
 
