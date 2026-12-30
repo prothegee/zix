@@ -16,7 +16,7 @@ Implemented. See ADR-023 for design rationale.
 - Structured per-event method signatures rather than printf-style with a category string.
 - Protocol-specific log types: `conn()`, `packet()`, `frame()`, `session()` give machine-parseable lines without post-processing.
 - File rotation: daily subdirectory + per-file sequence number, no external tooling required.
-- Zero allocation and no syscall on the caller's thread: a record is copied into a 64 KB write buffer and a background flush thread performs every write.
+- Zero allocation and no syscall on the caller's thread: a record is copied into a 128 KB write buffer and a background flush thread performs every write.
 - Caller owns the allocator, logger is `init`/`deinit` lifetime.
 
 ---
