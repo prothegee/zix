@@ -374,13 +374,13 @@ Each worker pins itself to a CPU (`cpu_affinity.pinToCpu`), installs its own res
 
 `.EPOLL` (level-triggered):
 
-- the listener event runs `acceptAll`: `accept4` until EAGAIN, a `MuxConn` per fd, registered for `EPOLLIN | EPOLLRDHUP`.
+- the listener event runs `acceptAll`: `accept4` until EAGAIN, a `MuxConn` per fd, registered for `EPOLLIN | EPOLLRDHUP`. Out of descriptors or memory, `acceptAll` returns the errno and `AcceptPause` (`multiplexers/AcceptPause.zig`) stops watching the listener for 10 ms.
 - a connection event runs `serveEvent`: `EPOLLHUP` / `EPOLLERR` close it, otherwise `process.onReadable` reads, processes, and flushes the stage in one write. `.close` unregisters, frees, and closes the fd.
 
 `.URING`:
 
 - one ring per worker (single issuer, deferred task run, 16 Ki CQ entries, falls back to a plain ring). No fallback to `.EPOLL`.
-- multishot accept. A re-arm lost to a full SQ is retried on the next pass (`accept_pending`).
+- multishot accept. A re-arm lost to a full SQ is retried on the next pass (`accept_pending`). When an accept ends for lack of descriptors or memory, a 10 ms timeout (`accept_resume`) arms the next one.
 - `user_data` packs the op (`accept`, `recv`, `send`), a 24-bit generation, and the fd, so a completion for an earlier connection on a reused fd is dropped.
 - a recv completion runs `process.processRing`, then sends `conn.stage` on the ring. Only one recv or one send is in flight per connection, so the read buffer and the stage are never touched while the kernel holds them. A partial send resends the rest.
 - a hang-up part way through a request stages a GOAWAY (`mux_dispatch.hangupGoaway`) and the connection closes after that send lands (`closing`). A send error closes at once.
