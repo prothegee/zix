@@ -392,7 +392,8 @@ group: std.Io.Group, defer group.cancel(io)
 loop:
     stream = server.accept(io)
         Canceled, SocketNotListening -> return
-        error lain                   -> log WARN, tetap accept
+        error lain                   -> log WARN, tetap accept (setelah 10 ms bila
+                                        descriptor atau memori habis)
     group.concurrent(io, dispatchConn, ConnArgs)    <- ConcurrencyUnavailable menjalankannya inline
 ```
 
@@ -425,6 +426,7 @@ while !stop:
     epoll_wait(events, 512, 1000 ms)
     listener readable -> acceptAll:
         loop accept4(CLOEXEC) sampai EAGAIN (EINTR dan ECONNABORTED diulang)
+            descriptor atau memori habis -> AcceptPause: listener tidak dipantau 10 ms
             group.concurrent(io, dispatchConn, ConnArgs)   <- inline saat konkurensi habis
 log "epoll worker N: M conns accepted"
 ```
@@ -488,12 +490,12 @@ Member `Error`: `ZixFix_UringWorker_OutOfMemory`, `ZixFix_UringWorker_MapFailed`
 
 - `initRing`: 4096 entri SQ, 16384 entri CQ, `SINGLE_ISSUER | DEFER_TASKRUN | CQSIZE | CLAMP`, ring biasa saat kernel menolak flag itu.
 - `waitOnce`: submit dan menunggu satu completion, dibatasi 1 detik lewat `IORING_ENTER_EXT_ARG` bila kernel punya, sehingga loop melihat `stop`.
-- `service` meng-arm multishot accept dan timeout heartbeat, lalu menguras sampai 512 CQE per pass dan mengarahkan masing-masing berdasarkan tag `user_data`. Arm accept atau timeout yang gagal diulang di pass berikutnya.
+- `service` meng-arm multishot accept dan timeout heartbeat, lalu menguras sampai 512 CQE per pass dan mengarahkan masing-masing berdasarkan tag `user_data`. Arm accept atau timeout yang gagal diulang di pass berikutnya. Saat accept berakhir karena descriptor atau memori habis, timeout 10 ms (`accept_resume`) yang memasang accept berikutnya.
 
 ### Codec user_data (private)
 
 ```
-bit 63..56  OpKind (accept, recv, send, close, timeout)
+bit 63..56  OpKind (accept, recv, send, close, timeout, accept_resume)
 bit 55..32  gen (u24)
 bit 31..0   fd (bit cast dari i32)
 ```
@@ -509,6 +511,7 @@ bit 31..0   fd (bit cast dari i32)
 | send | kegagalan memulai close. Send pendek menggeser `staged_off` dan mengirim sisanya. Send penuh menutup saat `closing`, selain itu meng-arm recv |
 | timeout | `heartbeatTick` di setiap sesi yang terbuka, `reap` sesi yang di-logout, arm ulang timer |
 | close | tidak ada yang dilakukan |
+| accept_resume | jeda 10 ms setelah accept tanpa descriptor kosong selesai, arm accept lagi |
 
 ### dispatch() (private)
 
