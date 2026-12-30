@@ -16,7 +16,7 @@ Sudah diimplementasi. Lihat ADR-023 untuk dasar keputusan desain.
 - Signature metode per-event yang terstruktur, bukan gaya printf dengan string kategori.
 - Tipe log spesifik per protokol: `conn()`, `packet()`, `frame()`, `session()` menghasilkan baris yang dapat di-parse oleh mesin tanpa pasca-pemrosesan.
 - Rotasi file: subdirektori harian plus nomor urut per berkas, tanpa perlu tooling eksternal.
-- Nol alokasi dan tanpa syscall di thread pemanggil: satu record disalin ke write buffer 64 KB, dan sebuah flush thread di latar belakang yang melakukan setiap penulisan.
+- Nol alokasi dan tanpa syscall di thread pemanggil: satu record disalin ke write buffer 128 KB, dan sebuah flush thread di latar belakang yang melakukan setiap penulisan.
 - Pemanggil memiliki allocator, lifetime logger adalah `init`/`deinit`.
 
 ---
