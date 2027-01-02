@@ -223,7 +223,7 @@ QUIC over UDP. Requires a TLS 1.3 context (no cleartext mode). `run()` checks th
 | logger | null | optional logger, lifecycle lines plus one access record per served request | | attach for logging | | | without one the lifecycle lines go to std.log and no access record is written |
 | handler_timeout_ms | 0 | handler deadline in ms, seeded onto `ctx.deadline_ns`, 0 = disabled | cooperative deadline | set to bound slow handlers | handlers cut sooner | slow handlers run longer | the handler checks `ctx.isExpired()`, the engine does not stop it |
 
-## WebRTC (`WebrtcServerConfig`)
+## WebRTC (`zix.Webrtc.ServerConfig`)
 
 ICE-lite, DTLS 1.2, SCTP data channels, optional SRTP media forwarding, all on one UDP port. Requires a TLS context whose key is ECDSA P-256 (no cleartext mode).
 
