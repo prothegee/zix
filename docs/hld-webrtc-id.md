@@ -10,7 +10,7 @@ Peer WebRTC pure-Zig: ICE-lite (RFC 8445) di atas STUN (RFC 8489), DTLS 1.2 (RFC
 - Satu keluarga engine yang konsisten: enum `DispatchModel` yang sama, `tlz.Context` yang sama, bentuk config datar yang sama seperti engine zix lainnya.
 - Pure-Zig dari RFC, dengan 32 RFC WebRTC generasi terkini dibaca, bukan library dibungkus.
 - Server adalah produknya, primitifnya tetap terbuka: blok bangunan STUN, ICE, SCTP, DCEP, SDP dan SRTP bersifat publik supaya peer atau harness test bisa membangun sisi seberang.
-- Pemisahan concern: satu berkas memiliki satu format wire. 84 berkas di bawah `src/udp/webrtc/`, plus berkas DTLS yang tinggal di `src/tlz/src/dtls/` bersebelahan dengan kode TLS yang primitifnya dipakai bersama.
+- Pemisahan concern: satu berkas memiliki satu format wire. Semuanya ada di bawah `src/zix/udp/webrtc/`, satu modul di samping direktori bernama sama yang memuat record-nya, plus berkas DTLS yang tinggal di `src/tlz/src/dtls/` bersebelahan dengan kode TLS yang primitifnya dipakai bersama.
 - Meneruskan media, tidak pernah mendekodenya. Engine ini tidak punya codec dan tidak punya pendapat tentang isi payload.
 
 ---
@@ -55,15 +55,14 @@ flowchart TD
 
 ```mermaid
 graph TD
-    zix["src/lib.zig"] --> W["udp/webrtc/Webrtc.zig\nzix.Webrtc"]
+    zix["src/zix/lib.zig"] --> W["udp/webrtc/Webrtc.zig\nzix.Webrtc"]
 
     W --> server["server.zig\nServer.init(handler, config)\nvalidate + run() switch"]
-    W --> config["config.zig\nWebrtcServerConfig, DispatchModel"]
-    W --> core["core.zig\nHandlerFn, Event, Message, Context"]
-    W --> dialer["dialer.zig\nthe client half, zix dials a peer"]
+    W --> config["ServerConfig.zig\nevery knob, flat"]
+    W --> contract["handler.zig, event.zig,\nMessage.zig, Context.zig\nwhat a handler gets and answers through"]
 
-    server --> dispatch["dispatch/\nworker.zig holds the loop\nasync / epoll / uring\ncommon.zig is substrate"]
-    dispatch --> datagram["../datagram.zig\nraw socket, sendmmsg batch"]
+    server --> dispatch["dispatch/\nWorker.zig holds the loop\nasync / epoll / uring\ngroup.zig starts one worker per core"]
+    dispatch --> datagram["../datagram/\nraw socket, sendmmsg batch"]
     dispatch --> table["table.zig\naddress to connection"]
     table --> connection["connection.zig\none answering peer"]
 
@@ -73,11 +72,11 @@ graph TD
     connection --> media["media/\nrtp, rtcp, srtp, srtcp,\nroutes, stream sets"]
 
     ice --> stun["stun/\nmessage, binding"]
-    dtls_session --> dtls["../../tls/dtls_*.zig\nrecord, handshake, hello,\ncookie, flight, exporter"]
-    dtls_session --> sctp["sctp/\n20 files, association driver"]
+    dtls_session --> dtls["src/tlz/src/dtls/\nrecord, handshake, hello,\ncookie, flight, exporter"]
+    dtls_session --> sctp["sctp/\n20 modules, association driver"]
     sctp --> datachannel["datachannel/\ndcep, channel, registry, reset"]
 
-    W --> sdp["sdp/\n18 files, offer reader\nand answer writer"]
+    W --> sdp["sdp/\n18 modules, offer reader\nand answer writer"]
     connection --> fanout["fanout.zig\nthe broadcast sink"]
 ```
 
@@ -96,11 +95,12 @@ Diakses lewat `const zix = @import("zix");`
 | `zix.Webrtc.Kind` | enum | Tipe payload: text atau binary, kosong atau tidak |
 | `zix.Webrtc.Context` | struct | Tempat handler menjawab, dibangun baru setiap panggilan |
 | `zix.Webrtc.OpenRequest` | struct | Yang diterima `ctx.openChannel` |
-| `zix.Webrtc.ServerConfig` | struct | Konfigurasi server (`WebrtcServerConfig`) |
+| `zix.Webrtc.ServerConfig` | struct | Konfigurasi server (`src/zix/udp/webrtc/ServerConfig.zig`) |
 | `zix.Webrtc.DispatchModel` | enum(u8) | Dipakai bersama engine lain (ADR-050) |
-| `zix.Webrtc.Dialer` | struct | Sisi client: zix memanggil peer lain |
 
 Primitif tingkat rendah, terbuka supaya peer atau harness test bisa membangun sisi seberang: `demux`, `stun`, `stun_binding`, `ice_lite`, `ice_check`, `ice_credentials`, `ice_candidate`, `sctp`, `sctp_chunk`, `sctp_packet`, `dcep`, `datachannel`, `payload`, `sdp_offer`, `sdp_answer`, `sdp_fingerprint`, `sdp_media_offer`, `sdp_media_answer`, `srtp`, `rtp`, `rtcp`, plus `dtls`, `dtls_client`, `dtls_record`, `dtls_handshake` dan `dtls_hello`.
+
+Sisi client, tempat zix memanggil peer lain, bukan bagian engine ini. Ia pindah ke `zix.Client.Webrtc` (belum di-port).
 
 ### Method Server
 
@@ -114,12 +114,14 @@ Primitif tingkat rendah, terbuka supaya peer atau harness test bisa membangun si
 
 | Error | Sebab |
 | :- | :- |
-| `error.ZixPortNotConfigured` | `config.port` bernilai 0 |
-| `error.ZixIceCredentialsRequired` | ufrag atau password lokal kosong |
-| `error.ZixIceCredentialsInvalid` | salah satunya di luar yang diizinkan RFC 8445 bagian 5.3 |
-| `error.ZixTlsRequired` | `config.tls` null, sementara WebRTC tidak punya mode cleartext |
-| `error.ZixUnsupportedCertificateKey` | kunci pada context itu bukan ECDSA P-256 |
-| `error.ZixDispatchModelUnsupported` | `.EPOLL` atau `.URING` di luar Linux |
+| `error.ZixWebrtc_Server_PortNotConfigured` | `config.port` bernilai 0 |
+| `error.ZixWebrtc_Server_IceCredentialsRequired` | ufrag atau password lokal kosong |
+| `error.ZixWebrtc_Server_IceCredentialsInvalid` | salah satunya di luar yang diizinkan RFC 8445 bagian 5.3 |
+| `error.ZixWebrtc_Server_TlsRequired` | `config.tls` null, sementara WebRTC tidak punya mode cleartext |
+| `error.ZixWebrtc_Server_UnsupportedCertificateKey` | kunci pada context itu bukan ECDSA P-256 |
+| `error.ZixWebrtc_Server_DispatchModelUnsupported` | `.EPOLL` atau `.URING` di luar Linux |
+
+Setelah pemeriksaan itu ia masih bisa gagal saat bind atau melayani: `ParseFailed` (`config.ip` bukan alamat IP), `SocketFailed`, `ReusePortFailed`, `BindFailed`, `OutOfMemory`, `SpawnFailed`, `SetupFailed`, `SendFailed`, `PollFailed`, dan `PollUnsupported`, semuanya di bawah `ZixWebrtc_Server_`.
 
 ### Method Context
 
@@ -133,12 +135,12 @@ Primitif tingkat rendah, terbuka supaya peer atau harness test bisa membangun si
 
 ---
 
-## WebrtcServerConfig
+## zix.Webrtc.ServerConfig
 
 Datar, seperti engine zix lainnya. Tabel field lengkap beserta nilai default ada di [Referensi Config zix](zix-config-id.md).
 
 ```zig
-pub const WebrtcServerConfig = struct {
+pub const ServerConfig = struct {
     io:             std.Io,             // milik pemanggil, harus hidup lebih lama dari server
     allocator:      std.mem.Allocator,  // general-purpose (mis. std.heap.smp_allocator)
     ip:             []const u8,         // alamat bind
@@ -162,11 +164,11 @@ pub const WebrtcServerConfig = struct {
 
 | Model | Bentuk | Platform |
 | :- | :- | :- |
-| `.ASYNC` | satu worker, `std.Io` sepanjang jalur | setiap platform yang didukung |
+| `.ASYNC` | satu worker, `std.Io` sepanjang jalur | Linux dan macOS. Windows menjawab `ZixWebrtc_Server_PollUnsupported` untuk saat ini |
 | `.EPOLL` | satu worker SO_REUSEPORT per core, level-triggered | Linux |
-| `.URING` | satu worker SO_REUSEPORT per core, ring sungguhan dengan 64 recvmsg one-shot plus satu timeout | Linux |
+| `.URING` | satu worker SO_REUSEPORT per core, ring sungguhan dengan 64 recvmsg one-shot dan penantian berbatas waktu | Linux |
 
-Ketiganya menjalankan badan loop yang sama, di `dispatch/worker.zig`. Urutan pengurasan datagram keluar satu peer adalah properti kebenaran, jadi ia dimiliki sekali dan tidak disalin per model.
+Ketiganya menjalankan badan loop yang sama, di `dispatch/Worker.zig`. Urutan pengurasan datagram keluar satu peer adalah properti kebenaran, jadi ia dimiliki sekali dan tidak disalin per model.
 
 Di sini sengaja **tidak ada `reuseport_cbpf`**, berbeda dari UDP raw dan HTTP/3. Steering CBPF memilih worker berdasarkan CPU penerima, sementara satu peer WebRTC adalah 4-tuple-nya, jadi steering bisa memecah satu sesi ke dua worker di tengah handshake. Hash default itulah yang menjaga datagram satu peer tetap di worker yang memegang state-nya. Field config-nya tidak ada.
 
@@ -223,11 +225,12 @@ flowchart TD
     G -->|yes| H["ask the SOURCE\nfor a keyframe"]
 ```
 
-Empat fakta yang perlu diketahui sebelum menyentuh jalur ini:
+Lima fakta yang perlu diketahui sebelum menyentuh jalur ini:
 
 - **Penyegelan ulang adalah keharusan, bukan pilihan desain.** Tidak ada dua peer yang berbagi kunci SRTP, jadi paket tidak bisa diteruskan apa adanya.
 - **Satu session SRTP per stream identifier, bukan per peer.** Rollover counter dan daftar replay bersifat per-SSRC. Audio dan video yang berbagi satu session membaca nomor urut satu sama lain sebagai lubang atau wrap lalu menolak paket yang sah.
 - **Buka sekali, segel N kali.** Membuka satu paket dua kali adalah replay atas index yang sudah diterima stream sumber.
+- **Paket yang telat tetap memakai nomornya sendiri.** Jaringan mengacak urutan paket, dan `.URING` juga, karena receive-nya selesai dalam urutan apa pun. Paket disegel di bawah index milik nomor urutnya, jadi satu paket telat tidak pernah menggeser rollover counter untuk paket di belakangnya. Satu index tidak pernah dipakai untuk dua paket.
 - **Engine meminta keyframe ke sumber ketika route baru diterima.** Tidak ada apa pun di browser yang memintanya mewakili penonton, jadi tanpa itu penonton yang bergabung di tengah stream akan tetap abu-abu.
 
 RTCP **dijawab, tidak pernah diteruskan**. Sebuah report menamai stream dengan identifier sebelum penulisan ulang, jadi meneruskannya berarti menggambarkan stream yang tidak pernah dilihat sisi seberang. Picture-loss indication dari penerima dibaca, dipetakan balik lewat route-nya ke sumber, lalu dibangun ulang untuk pengirim.
@@ -238,7 +241,7 @@ Keduanya berada di layer berbeda dan sebuah example menyalakan keduanya:
 
 | Switch | Yang dilakukannya |
 | :- | :- |
-| `WebrtcServerConfig.carry_media` | mengunci transport: handshake menegosiasikan `use_srtp` dan mengekspor kunci SRTP |
+| `zix.Webrtc.ServerConfig.carry_media` | mengunci transport: handshake menegosiasikan `use_srtp` dan mengekspor kunci SRTP |
 | `sdp/answer.zig Config.carry_media` | memberi tahu peer supaya mengirim media sejak awal |
 
 Server yang menyalakan salah satu saja akan menjanjikan media yang tidak ia bawa, atau mengunci jalur yang tidak akan dipakai siapa pun.
@@ -312,7 +315,7 @@ Masing-masing dengan alasannya, supaya tidak ada yang menurunkan ulang pertanyaa
 | `webrtc_signaling` | 9081 | relay room WebSocket, zix **bukan** peer |
 | `webrtc_stun` | 9082 | server STUN binding plus halaman yang membaca alamat reflexive-nya sendiri |
 | `webrtc_datachannel_echo` | 9083 | server terkecil, memantulkan yang dikirim peer |
-| `webrtc_native_pair` | 9084 (bind), memanggil 9083 | zix memanggil zix, tanpa browser |
+| `webrtc_native_pair` | 9084 (bind), memanggil 9083 | zix memanggil zix, tanpa browser. Belum di-port, ia datang bersama `zix.Client.Webrtc` |
 | `webrtc_datachannel_chat` | 9085 | satu pesan ke setiap browser lain di room |
 | `webrtc_file_transfer` | 9086 | channel biner yang membawa sebuah berkas |
 | `webrtc_sfu_broadcast` | 9087 | unit forwarding, satu pengirim dan banyak penonton |
