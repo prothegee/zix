@@ -10,7 +10,7 @@ Pure-Zig WebRTC peer: ICE-lite (RFC 8445) over STUN (RFC 8489), DTLS 1.2 (RFC 63
 - One coherent engine family: the same `DispatchModel` enum, the same `tlz.Context`, the same flat config shape as every other zix engine.
 - Pure-Zig from the RFCs, with 32 current-generation WebRTC RFCs read rather than a library wrapped.
 - The server is the product, the primitives are exposed: STUN, ICE, SCTP, DCEP, SDP and SRTP building blocks are public so a peer or a test harness can build the other side of the wire.
-- Separation of concern: one file owns one wire format. 84 files under `src/udp/webrtc/`, plus the DTLS files that live in `src/tlz/src/dtls/` beside the TLS code they share primitives with.
+- Separation of concern: one file owns one wire format. Everything lives under `src/zix/udp/webrtc/`, a module next to a directory of the same name that holds its records, plus the DTLS files that live in `src/tlz/src/dtls/` beside the TLS code they share primitives with.
 - Forward media, never decode it. The engine has no codec and no opinion about what a payload is.
 
 ---
@@ -55,15 +55,14 @@ flowchart TD
 
 ```mermaid
 graph TD
-    zix["src/lib.zig"] --> W["udp/webrtc/Webrtc.zig\nzix.Webrtc"]
+    zix["src/zix/lib.zig"] --> W["udp/webrtc/Webrtc.zig\nzix.Webrtc"]
 
     W --> server["server.zig\nServer.init(handler, config)\nvalidate + run() switch"]
-    W --> config["config.zig\nWebrtcServerConfig, DispatchModel"]
-    W --> core["core.zig\nHandlerFn, Event, Message, Context"]
-    W --> dialer["dialer.zig\nthe client half, zix dials a peer"]
+    W --> config["ServerConfig.zig\nevery knob, flat"]
+    W --> contract["handler.zig, event.zig,\nMessage.zig, Context.zig\nwhat a handler gets and answers through"]
 
-    server --> dispatch["dispatch/\nworker.zig holds the loop\nasync / epoll / uring\ncommon.zig is substrate"]
-    dispatch --> datagram["../datagram.zig\nraw socket, sendmmsg batch"]
+    server --> dispatch["dispatch/\nWorker.zig holds the loop\nasync / epoll / uring\ngroup.zig starts one worker per core"]
+    dispatch --> datagram["../datagram/\nraw socket, sendmmsg batch"]
     dispatch --> table["table.zig\naddress to connection"]
     table --> connection["connection.zig\none answering peer"]
 
@@ -73,11 +72,11 @@ graph TD
     connection --> media["media/\nrtp, rtcp, srtp, srtcp,\nroutes, stream sets"]
 
     ice --> stun["stun/\nmessage, binding"]
-    dtls_session --> dtls["../../tls/dtls_*.zig\nrecord, handshake, hello,\ncookie, flight, exporter"]
-    dtls_session --> sctp["sctp/\n20 files, association driver"]
+    dtls_session --> dtls["src/tlz/src/dtls/\nrecord, handshake, hello,\ncookie, flight, exporter"]
+    dtls_session --> sctp["sctp/\n20 modules, association driver"]
     sctp --> datachannel["datachannel/\ndcep, channel, registry, reset"]
 
-    W --> sdp["sdp/\n18 files, offer reader\nand answer writer"]
+    W --> sdp["sdp/\n18 modules, offer reader\nand answer writer"]
     connection --> fanout["fanout.zig\nthe broadcast sink"]
 ```
 
@@ -96,11 +95,12 @@ Access via `const zix = @import("zix");`
 | `zix.Webrtc.Kind` | enum | The payload type: text or binary, empty or not |
 | `zix.Webrtc.Context` | struct | What a handler answers through, built fresh per call |
 | `zix.Webrtc.OpenRequest` | struct | What `ctx.openChannel` takes |
-| `zix.Webrtc.ServerConfig` | struct | Server configuration (`WebrtcServerConfig`) |
+| `zix.Webrtc.ServerConfig` | struct | Server configuration (`src/zix/udp/webrtc/ServerConfig.zig`) |
 | `zix.Webrtc.DispatchModel` | enum(u8) | Shared with every other engine (ADR-050) |
-| `zix.Webrtc.Dialer` | struct | The client half: zix dials another peer |
 
 Low-level primitives, exposed so a peer or a test harness can build the other side: `demux`, `stun`, `stun_binding`, `ice_lite`, `ice_check`, `ice_credentials`, `ice_candidate`, `sctp`, `sctp_chunk`, `sctp_packet`, `dcep`, `datachannel`, `payload`, `sdp_offer`, `sdp_answer`, `sdp_fingerprint`, `sdp_media_offer`, `sdp_media_answer`, `srtp`, `rtp`, `rtcp`, plus `dtls`, `dtls_client`, `dtls_record`, `dtls_handshake` and `dtls_hello`.
+
+The client half, where zix dials another peer, is not part of this engine. It moves to `zix.Client.Webrtc` (not ported yet).
 
 ### Server methods
 
@@ -114,12 +114,14 @@ Low-level primitives, exposed so a peer or a test harness can build the other si
 
 | Error | Cause |
 | :- | :- |
-| `error.ZixPortNotConfigured` | `config.port` is 0 |
-| `error.ZixIceCredentialsRequired` | the local ufrag or password is empty |
-| `error.ZixIceCredentialsInvalid` | either is outside what RFC 8445 section 5.3 allows |
-| `error.ZixTlsRequired` | `config.tls` is null, and WebRTC has no cleartext mode |
-| `error.ZixUnsupportedCertificateKey` | that context's key is not ECDSA P-256 |
-| `error.ZixDispatchModelUnsupported` | `.EPOLL` or `.URING` off Linux |
+| `error.ZixWebrtc_Server_PortNotConfigured` | `config.port` is 0 |
+| `error.ZixWebrtc_Server_IceCredentialsRequired` | the local ufrag or password is empty |
+| `error.ZixWebrtc_Server_IceCredentialsInvalid` | either is outside what RFC 8445 section 5.3 allows |
+| `error.ZixWebrtc_Server_TlsRequired` | `config.tls` is null, and WebRTC has no cleartext mode |
+| `error.ZixWebrtc_Server_UnsupportedCertificateKey` | that context's key is not ECDSA P-256 |
+| `error.ZixWebrtc_Server_DispatchModelUnsupported` | `.EPOLL` or `.URING` off Linux |
+
+Past those checks it can still fail while binding or serving: `ParseFailed` (`config.ip` is not an IP address), `SocketFailed`, `ReusePortFailed`, `BindFailed`, `OutOfMemory`, `SpawnFailed`, `SetupFailed`, `SendFailed`, `PollFailed`, and `PollUnsupported`, all under `ZixWebrtc_Server_`.
 
 ### Context methods
 
@@ -133,12 +135,12 @@ Low-level primitives, exposed so a peer or a test harness can build the other si
 
 ---
 
-## WebrtcServerConfig
+## zix.Webrtc.ServerConfig
 
 Flat, like every other zix engine. The full field table with defaults lives in [zix Config Reference](zix-config-en.md).
 
 ```zig
-pub const WebrtcServerConfig = struct {
+pub const ServerConfig = struct {
     io:             std.Io,             // caller-owned, must outlive the server
     allocator:      std.mem.Allocator,  // general-purpose (e.g. std.heap.smp_allocator)
     ip:             []const u8,         // bind address
@@ -162,11 +164,11 @@ pub const WebrtcServerConfig = struct {
 
 | Model | Shape | Platform |
 | :- | :- | :- |
-| `.ASYNC` | one worker, `std.Io` throughout | every supported platform |
+| `.ASYNC` | one worker, `std.Io` throughout | Linux and macOS. Windows answers `ZixWebrtc_Server_PollUnsupported` for now |
 | `.EPOLL` | one SO_REUSEPORT worker per core, level-triggered | Linux |
-| `.URING` | one SO_REUSEPORT worker per core, a real ring with 64 one-shot recvmsg plus one timeout | Linux |
+| `.URING` | one SO_REUSEPORT worker per core, a real ring with 64 one-shot recvmsg and a timed wait | Linux |
 
-All three run the same loop body, in `dispatch/worker.zig`. The order a peer's outbound datagrams drain in is a correctness property, so it is owned once and not copied per model.
+All three run the same loop body, in `dispatch/Worker.zig`. The order a peer's outbound datagrams drain in is a correctness property, so it is owned once and not copied per model.
 
 There is deliberately **no `reuseport_cbpf`** here, unlike raw UDP and HTTP/3. CBPF steering picks a worker by receiving CPU, and a WebRTC peer is its 4-tuple, so steering could split one session across two workers in the middle of a handshake. The default hash is what keeps a peer's datagrams on the one worker holding its state. The config field does not exist.
 
@@ -223,11 +225,12 @@ flowchart TD
     G -->|yes| H["ask the SOURCE\nfor a keyframe"]
 ```
 
-Four facts worth knowing before touching this path:
+Five facts worth knowing before touching this path:
 
 - **Re-protection is unavoidable, not a design choice.** No two peers share an SRTP key, so a packet cannot be passed along as it arrived.
 - **One SRTP session per stream identifier, not per peer.** The rollover counter and the replay list are per-SSRC. Audio and video sharing one session read each other's sequence numbers as gaps or wraps and reject real packets.
 - **Open once, seal N times.** Opening a packet twice is a replay of an index the source stream already accepted.
+- **A late packet keeps its own number.** A network reorders packets, and so does `.URING`, whose receives complete in any order. The packet is sealed under the index its sequence number belongs to, so one late packet never moves the rollover counter for the packets behind it. An index is never used for two packets.
 - **The engine asks the source for a keyframe when a new route is admitted.** Nothing in a browser asks on a watcher's behalf, so without it a watcher joining mid-stream stays grey.
 
 RTCP is **answered, never forwarded**. A report names streams by their pre-rewrite identifiers, so relaying one describes a stream the far side never saw. A receiver's picture-loss indication is read, mapped back through its routes to the source, and rebuilt for the sender.
@@ -238,7 +241,7 @@ They are at different layers and an example sets both:
 
 | Switch | What it does |
 | :- | :- |
-| `WebrtcServerConfig.carry_media` | keys the transport: the handshake negotiates `use_srtp` and exports SRTP keys |
+| `zix.Webrtc.ServerConfig.carry_media` | keys the transport: the handshake negotiates `use_srtp` and exports SRTP keys |
 | `sdp/answer.zig Config.carry_media` | tells the peer to send media in the first place |
 
 A server that turns on one and not the other either promises media it will not carry, or keys a path nothing will use.
@@ -312,7 +315,7 @@ Each with a reason, so nobody re-derives the question:
 | `webrtc_signaling` | 9081 | a WebSocket room relay, zix is **not** a peer |
 | `webrtc_stun` | 9082 | a STUN binding server plus a page that reads its own reflexive address |
 | `webrtc_datachannel_echo` | 9083 | the smallest server, echoes what a peer sends |
-| `webrtc_native_pair` | 9084 (binds), dials 9083 | zix dialing zix, no browser involved |
+| `webrtc_native_pair` | 9084 (binds), dials 9083 | zix dialing zix, no browser involved. Not ported yet, it comes with `zix.Client.Webrtc` |
 | `webrtc_datachannel_chat` | 9085 | one message to every other browser in the room |
 | `webrtc_file_transfer` | 9086 | a binary channel carrying a file |
 | `webrtc_sfu_broadcast` | 9087 | the forwarding unit, one sender and many watchers |
