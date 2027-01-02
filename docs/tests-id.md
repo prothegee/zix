@@ -422,18 +422,20 @@ Setiap lapis WebRTC ditulis dari RFC-nya sendiri, jadi setiap berkas membawa tes
 berkas dan lapis yang punya vector terbit dipatok byte demi byte terhadapnya. `zix.Webrtc` juga
 mengekspor lapisnya sebagai primitif, sehingga peer atau harness test bisa membangun sisi seberang.
 
+Sejak 0.6.x pengujian ini ada di setiap berkas sumber di bawah `src/zix/udp/webrtc/` dan dijalankan lewat `src/zix/test.zig` (`zig build zix-unit_edge-test`). Pengujian dialer menyusul bersama `zix.Client.Webrtc`.
+
 | Modul | Cakupan |
 | :- | :- |
 | `udp/webrtc/demux.zig` | `refAllDecls` + perilaku: setiap byte pertama dirutekan ke kind RFC 7983 bagian 7 miliknya, termasuk rentang yang belum ada di teks RFC 5764 |
 | `udp/webrtc/stun/message.zig` | `refAllDecls` + perilaku: vector XOR-MAPPED-ADDRESS `192.0.2.1:32853` byte demi byte, framing ketat (byte sisa dan attribute terakhir tanpa padding ditolak), MESSAGE-INTEGRITY di atas panjang header yang ditulis ulang |
 | `udp/webrtc/stun/binding.zig` | `refAllDecls` + perilaku: aturan request RFC 8489 bagian 6.3.1, silent discard dan buffer terlalu kecil sama-sama melaporkan null |
 | `udp/webrtc/ice/*.zig` | `refAllDecls` + perilaku: sample request RFC 5769 bagian 2.1 memaku MAC, CRC dan dua tipe atribut sekaligus, pemisahan USERNAME dengan ufrag agent ini di depan, 487 untuk setiap tiebreaker, 400 dan 401 tanpa tanda tangan berbanding 420 dan 487 yang ditandatangani |
-| `udp/webrtc/sctp/*.zig` | `refAllDecls` + perilaku di 20 berkas: CRC32c ditulis little endian dengan polinomial Castagnoli, gap ack block sebagai offset, missing report hanya dihitung di bawah TSN tertinggi yang baru di-ack, handshake 4 arah penuh plus data, heartbeat, shutdown dan abort antara dua association di memori |
+| `udp/webrtc/sctp/*.zig` | `refAllDecls` + perilaku di 20 modul: CRC32c ditulis little endian dengan polinomial Castagnoli, gap ack block sebagai offset, missing report hanya dihitung di bawah TSN tertinggi yang baru di-ack, handshake 4 arah penuh plus data, heartbeat, shutdown dan abort antara dua association di memori |
 | `udp/webrtc/datachannel/*.zig` | `refAllDecls` + perilaku: tujuh payload type, round-trip DCEP OPEN dan ACK, paritas stream identifier menurut role DTLS, pesan dilaporkan mendahului penutupan, pemrosesan reset yang ditunda, dua peer bicara di memori |
-| `udp/webrtc/sdp/*.zig` | `refAllDecls` + perilaku di 18 berkas: CRLF dan LF telanjang sama-sama terbaca, pencarian media section mendahului level session, `a=sctp-port` yang hilang ditolak, session id dibatasi 62 bit, dan candidate ditulis di setiap media section yang dibawa |
-| `udp/webrtc/media/*.zig` | `refAllDecls` + perilaku: RFC 3711 B.2 dan B.3 serta RFC 2202 kasus 1 dipatok byte demi byte, label KDF di-XOR pada byte 7, satu profile membawa dua panjang tag, estimate ROC dipisah dari accept, index SRTCP berhenti alih-alih berputar |
-| `udp/webrtc/dispatch/*.zig` | `refAllDecls` + perilaku: `pass()` tiap model menjalankan sesi utuh terhadap socket sungguhan yang di-bind dengan `Dialer` sungguhan, sehingga perbedaan antar model adalah perbedaan pada loop |
-| `udp/webrtc/config.zig` / `server.zig` | `refAllDecls` + perilaku: setiap penolakan `run()` berurutan (port, credential ICE ada, credential ICE sah, TLS ada, kunci ECDSA P-256, dispatch model terhadap platform) |
+| `udp/webrtc/sdp/*.zig` | `refAllDecls` + perilaku di 18 modul: CRLF dan LF telanjang sama-sama terbaca, 34 format dalam satu video section, pencarian media section mendahului level session, `a=sctp-port` yang hilang ditolak, session id dibatasi 62 bit, dan candidate ditulis di setiap media section yang dibawa |
+| `udp/webrtc/media/*.zig` | `refAllDecls` + perilaku: RFC 3711 B.2 dan B.3 serta RFC 2202 kasus 1 dipatok byte demi byte, label KDF di-XOR pada byte 7, satu profile membawa dua panjang tag, estimate ROC dipisah dari accept, index SRTCP berhenti alih-alih berputar, paket telat disegel di bawah index-nya sendiri, satu index tidak pernah dipakai untuk dua paket |
+| `udp/webrtc/dispatch/*.zig` | `refAllDecls` + perilaku: `pass()` tiap model menjalankan sesi utuh terhadap socket sungguhan yang di-bind dengan `TestPeer`, sehingga perbedaan antar model adalah perbedaan pada loop |
+| `udp/webrtc/ServerConfig.zig` / `server.zig` | `refAllDecls` + perilaku: setiap penolakan `run()` berurutan (port, credential ICE ada, credential ICE sah, TLS ada, kunci ECDSA P-256, dispatch model terhadap platform) |
 | `tls/dtls_*.zig` | `refAllDecls` + perilaku: anti-replay diperiksa sebelum AEAD dan diperbarui sesudahnya, perakitan ulang dilacak bitmap sehingga fragment tumpang tindih tetap sah, record sequence dibawa melewati HelloVerifyRequest, ekspor RFC 5705 dalam bentuk seed tanpa context |
 
 ### zix.Logger
