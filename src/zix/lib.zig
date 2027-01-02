@@ -113,6 +113,9 @@ pub const Udp = @import("udp/Udp.zig");
 /// ZIX Http3
 pub const Http3 = @import("udp/http3/Http3.zig");
 
+/// ZIX Webrtc
+pub const Webrtc = @import("udp/webrtc/Webrtc.zig");
+
 /// ZIX Utils
 pub const utils = @import("utils/Utils.zig");
 
@@ -186,6 +189,11 @@ test "zix: Udp, exports the typed and raw servers" {
 test "zix: Http3, exports the HTTP/3 server" {
     try std.testing.expect(@hasDecl(Http3, "Server"));
     try std.testing.expect(@hasDecl(Http3.Server, "run"));
+}
+
+test "zix: Webrtc, exports the WebRTC server" {
+    try std.testing.expect(@hasDecl(Webrtc, "Server"));
+    try std.testing.expect(@hasDecl(Webrtc.Server, "init"));
 }
 
 test "zix: utils, exports the compression facade" {
