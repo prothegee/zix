@@ -249,7 +249,7 @@ Only byte-identical primitives are shared, in `src/multiplexers/`. Today that is
 | TCP (raw stream) | yes | yes, Linux-only | framed callback only, per-connection handler folds to `.EPOLL` |
 | FIX 4.x | yes | yes, Linux-only | yes, Linux-only |
 | UDP (raw) | yes (single worker) | yes, Linux-only | yes, Linux-only |
-| WebRTC | yes (single worker) | yes, Linux-only | yes, Linux-only |
+| WebRTC | yes (single worker), Windows not yet | yes, Linux-only | yes, Linux-only |
 | UDS (stream) | yes (io.concurrent() per connection) | n/a | n/a |
 
 Http3 under `.EPOLL` / `.URING` runs real per-core workers (cross-core CID steering for mid-connection migration is v2, ADR-049 phase 3).
