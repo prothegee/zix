@@ -273,6 +273,42 @@ const EXAMPLES = .{
         "examples/http3_static.zig",
         "http3",
     },
+    // webrtc
+    .{
+        "zix-example-webrtc_signaling",
+        "examples/webrtc/webrtc_signaling.zig",
+        "webrtc",
+    },
+    .{
+        "zix-example-webrtc_stun",
+        "examples/webrtc/webrtc_stun.zig",
+        "webrtc",
+    },
+    .{
+        "zix-example-webrtc_datachannel_echo",
+        "examples/webrtc/webrtc_datachannel_echo.zig",
+        "webrtc",
+    },
+    .{
+        "zix-example-webrtc_datachannel_chat",
+        "examples/webrtc/webrtc_datachannel_chat.zig",
+        "webrtc",
+    },
+    .{
+        "zix-example-webrtc_file_transfer",
+        "examples/webrtc/webrtc_file_transfer.zig",
+        "webrtc",
+    },
+    .{
+        "zix-example-webrtc_sfu_broadcast",
+        "examples/webrtc/webrtc_sfu_broadcast.zig",
+        "webrtc",
+    },
+    .{
+        "zix-example-webrtc_video_call",
+        "examples/webrtc/webrtc_video_call.zig",
+        "webrtc",
+    },
 };
 
 // --------------------------------------------------------- //
@@ -308,7 +344,7 @@ pub fn addSteps(
     const group_grpc = b.step("zix-example-grpc", "ZIX: Build all grpc examples");
     const group_udp = b.step("zix-example-udp", "ZIX: Build all udp examples");
     const group_http3 = b.step("zix-example-http3", "ZIX: Build all http3 examples");
-    // const group_webrtc = b.step("zix-example-webrtc", "ZIX: Build all webrtc examples");
+    const group_webrtc = b.step("zix-example-webrtc", "ZIX: Build all webrtc examples");
     const group_uds = b.step("zix-example-uds", "ZIX: Build all uds examples");
     const group_tls = b.step("zix-example-tls", "ZIX: Build all tls examples");
     const group_channel = b.step("zix-example-channel", "ZIX: Build all channel examples");
@@ -320,7 +356,7 @@ pub fn addSteps(
     step.dependOn(group_grpc);
     step.dependOn(group_udp);
     step.dependOn(group_http3);
-    // step.dependOn(group_webrtc);
+    step.dependOn(group_webrtc);
     step.dependOn(group_uds);
     step.dependOn(group_tls);
     step.dependOn(group_channel);
@@ -361,6 +397,8 @@ pub fn addSteps(
             group_fix
         else if (comptime std.mem.eql(u8, pair[2], "http3"))
             group_http3
+        else if (comptime std.mem.eql(u8, pair[2], "webrtc"))
+            group_webrtc
         // const group = if (comptime std.mem.eql(u8, pair[2], "tcp"))
         //     group_tcp
         // else if (comptime std.mem.eql(u8, pair[2], "fix"))
