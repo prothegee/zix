@@ -223,7 +223,7 @@ QUIC di atas UDP. Membutuhkan TLS 1.3 context (tidak ada mode cleartext). `run()
 | logger | null | logger opsional, baris lifecycle plus satu access record per request yang dilayani | | pasang untuk logging | | | tanpa logger baris lifecycle masuk ke std.log dan access record tidak ditulis |
 | handler_timeout_ms | 0 | deadline handler dalam ms, mengisi `ctx.deadline_ns`, 0 = mati | deadline kooperatif | atur untuk membatasi handler lambat | handler dipotong lebih cepat | handler lambat berjalan lebih lama | handler memeriksa `ctx.isExpired()`, engine tidak menghentikannya |
 
-## WebRTC (`WebrtcServerConfig`)
+## WebRTC (`zix.Webrtc.ServerConfig`)
 
 ICE-lite, DTLS 1.2, data channel SCTP, forwarding media SRTP opsional, semuanya di satu port UDP. Butuh TLS context yang kuncinya ECDSA P-256 (tidak ada mode cleartext).
 
