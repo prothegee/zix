@@ -2,7 +2,7 @@
 
 Internal implementation details for the WebRTC engine. For design rationale see [`docs/hld-webrtc-en.md`](hld-webrtc-en.md).
 
-The engine is layered. Each layer is a separate wire format with its own RFC, and one file owns one format. Every deterministic module carries its tests in-file, and the layers with published test vectors are pinned byte for byte against them.
+The engine is layered. Each layer is a separate wire format with its own RFC, and one module owns one format. A module sits next to a directory of the same name that holds its records: `sctp/association.zig` next to `sctp/association/Association.zig`. Paths below are under `src/zix/udp/webrtc/`. Every deterministic module carries its tests in-file, and the layers with published test vectors are pinned byte for byte against them.
 
 ---
 
@@ -118,7 +118,7 @@ The server driver: flights 2, 4 and 6.
 
 ### dtls/client.zig
 
-The client half, so `examples/webrtc/webrtc_native_pair.zig` can dial. It is **not** certificate validating: RFC 8122 carries the fingerprint out of band and nothing checks against one yet.
+The client half, so a zix peer can dial (`zix.Client.Webrtc` and its `webrtc_native_pair` example, not ported yet). It is **not** certificate validating: RFC 8122 carries the fingerprint out of band and nothing checks against one yet.
 
 ---
 
@@ -133,9 +133,9 @@ The per-peer DTLS sequencer, the WebRTC side of the handshake.
 
 ## Layer: SCTP
 
-Twenty files under `sctp/`, grouped by concern rather than by RFC section. Do not consolidate them back.
+Twenty modules under `sctp/`, grouped by concern rather than by RFC section. Do not consolidate them back.
 
-| Group | Files |
+| Group | Modules |
 | :- | :- |
 | wire | `checksum`, `chunk`, `parameter`, `packet` |
 | control | `init`, `cookie`, `error_cause`, `teardown`, `heartbeat` |
@@ -162,7 +162,7 @@ Traps worth keeping:
 
 ## Layer: data channels
 
-Seven files under `datachannel/`.
+Seven modules under `datachannel/`.
 
 - `payload.zig`: the seven PPIDs and the empty-message convention.
 - `dcep.zig`: the OPEN and ACK codec.
@@ -186,7 +186,7 @@ Decisions: one reset request names **one** stream (the reader accepts a list, si
 
 ## Layer: SDP
 
-Eighteen files under `sdp/`, split into the container codecs and the media-section codecs.
+Eighteen modules under `sdp/`, split into the container codecs and the media-section codecs.
 
 | File | Owns |
 | :- | :- |
@@ -215,7 +215,8 @@ Traps worth keeping:
 - A missing `a=sctp-port` is an error (RFC 8841 section 5.1). A missing `a=max-message-size` defaults to 64 KB, and a value of 0 means any size.
 - `MAX_SESSION_ID` caps the origin session id at 62 bits, because RFC 8829 section 5.2.1 wants one that fits a **signed** 64-bit integer. A full-range `u64` makes Firefox refuse the whole answer about half the time.
 - **`media_answer.zig` writes `a=candidate` plus `end-of-candidates` in every carried section.** A browser reads remote candidates off the BUNDLE-tagged section, which is a media section when media is offered. Without it the peer has credentials and no address, and ICE fails with zero datagrams sent.
-- `offer.zig` requires a data channel section and answers `error.ZixNoDataChannel` without one, so a browser page must `createDataChannel` alongside its media.
+- `format.zig` reads up to `MAX_FORMATS = 64` formats in one section. Chrome offers 34 to receive video, and a section past the ceiling is refused whole.
+- `offer.zig` requires a data channel section and answers `error.ZixWebrtc_SdpOffer_NoDataChannel` without one, so a browser page must `createDataChannel` alongside its media.
 
 Policy: media is refused by default. Offered formats are **echoed, not chosen between**, because this engine has no codecs and therefore no opinion. `rtx` (RFC 4588) is dropped, because it needs a packet history that does not exist. Feedback is answered only where it is both offered and implemented, which is `nack` and `nack pli` only. `a=rtcp-mux` is required, since there is one socket.
 
@@ -223,7 +224,7 @@ Policy: media is refused by default. Offered formats are **echoed, not chosen be
 
 ## Layer: media
 
-Sixteen files under `media/`. The `use_srtp` extension itself is `dtls/use_srtp.zig` in `src/tlz/src/`, counted with the DTLS files above, because it is a TLS extension and not a WebRTC concept.
+Sixteen modules under `media/`. The `use_srtp` extension itself is `dtls/use_srtp.zig` in `src/tlz/src/`, counted with the DTLS files above, because it is a TLS extension and not a WebRTC concept.
 
 | File | Owns |
 | :- | :- |
@@ -245,6 +246,8 @@ Traps worth keeping:
 - The KDF label byte is XORed into `master_salt` at **byte 7**, because the 7-byte key id and the 14-byte salt are aligned at their low ends. A wrong offset gives random-looking keys that match nothing.
 - `SRTP_AES128_CM_HMAC_SHA1_32` has an **80-bit RTCP tag and a 32-bit RTP tag**. One profile, two tag lengths, and using one number breaks RTCP only.
 - The ROC is guessed and never sent, so `estimate` is pure and `accept` is a second call made **after** authentication. Otherwise a forged sequence number drags the counter forward and locks out the real stream.
+- **Sending uses the same `estimate` and `accept` as receiving.** A forwarder is handed packets in the order the network delivered them, so a late one must go out under its own index. Counting every smaller number as a wrap moves the counter for every packet behind it, and the receiver then drops them all.
+- `protect` keeps a replay list too, and answers `Replayed` for an index already used, because two packets under one index share keystream. A packet from before the very first one is refused the same way: it has no counter to go under.
 - SRTCP tags **after** appending the flag-and-index word.
 - The SRTCP index **stops** at 2^31 rather than wrapping, because a reused index reuses a counter block.
 
@@ -256,7 +259,7 @@ One session **per stream identifier**, not per peer, because the rollover counte
 
 ### route.zig
 
-`MAX_ROUTES = 8` per receiving peer. A `Route` holds `source_ssrc`, its `forward.Mapping`, the last sequence and timestamp it sent, and `started`.
+`MAX_ROUTES = 8` per receiving peer. A `Route` holds `source_ssrc`, its `forward.Mapping`, the newest sequence and timestamp it sent, and `started`. A late packet does not move them back, because a source switch continues after the newest number.
 
 `Table.admit(source_ssrc)` defaults to the identity mapping. `switchSource(carried_ssrc, source_ssrc, first)` swap-removes any existing entry feeding that carried SSRC, so one output stream has exactly one source and a keyframe request is never sent to a peer that stopped.
 
@@ -277,7 +280,7 @@ Both stream sets (`inbound` keyed by `client_write_*`, `outbound` by `server_wri
 
 ---
 
-## connection.zig
+## connection.zig and connection/
 
 One answering peer, and the file that ties the layers together.
 
@@ -291,12 +294,14 @@ One answering peer, and the file that ties the layers together.
 
 ## dispatch/
 
-- `worker.zig` owns the loop for all three models: `serve`, `sweep`, `flush`, `waitMs`, `sweepDue`, plus `forwardMedia`, `forwardKeyframeRequest`, `requestKeyframe` and `queueDatagram`. The drain order is a correctness property, so it lives here once.
-- `common.zig` is substrate only: `optionsFrom`, socket setup, buffer sizing. `sendBufBytes` is `@max(max_recv_buf + srtp.MAX_OVERHEAD, path_max_bytes + DTLS_OVERHEAD + 64)`.
-- `async.zig`, `epoll.zig`, `uring.zig` each own their real loop and nothing else. URING submits 64 one-shot `recvmsg` plus one timeout, and sends flush with `sendmmsg`. Multishot, a provided buffer ring, and the double-buffered send ring HTTP/3 carries are deliberately absent: no measurement asks for them and this engine has no baseline to defend yet.
-- `test_session.zig` is test-only scaffolding holding the dialing half, shared by both Linux models so a difference between them is a difference in the loop. The precedent for a test-only file under `src/` is `src/driver/*/tests/`.
+- `Worker.zig` owns the loop for all three models: `serve`, `sweep`, `flush`, `waitMs`, `sweepDue`, plus `forwardMedia`, `forwardKeyframeRequest`, `requestKeyframe` and `queueDatagram`. The drain order is a correctness property, so it lives here once.
+- `options.zig` turns the config into connection options, `bind.zig` opens the sockets, `secrets.zig` draws the per-peer secrets, and `group.zig` starts one worker per core and stops all of them when one fails to set up. `options.sendBufBytes` is `@max(max_recv_buf + srtp.MAX_OVERHEAD, path_max_bytes + DTLS_OVERHEAD + 64)`.
+- Every socket is bound before any worker starts, so a taken port is an error from `run()`.
+- `async.zig`, `epoll.zig`, `uring.zig` each own their real loop and nothing else (`epoll/Listener.zig` and `uring/Ring.zig` hold the per-worker state). URING keeps 64 one-shot `recvmsg` in flight and waits with a timeout on `io_uring_enter` (kernel 5.11 or newer), and sends flush with `sendmmsg`. Multishot, a provided buffer ring, and the double-buffered send ring HTTP/3 carries are deliberately absent: no measurement asks for them and this engine has no baseline to defend yet.
+- `TestPeer.zig` and `test_support.zig` are test-only: the dialing half and the shared handlers and config. Every model is tested with the same peer, so a difference between them is a difference in the loop.
+- The 64 receives of `.URING` complete in any order, so a burst can reach the worker reordered. Every layer above takes that, as it has to for a real network.
 
-Each model's loop body is a `pass()` method (one wait plus whatever it brought), so a test can bind a real socket and drive a whole session against it with the real `Dialer`, under `zig build test-all` rather than only on a runner leg.
+Each model's loop body is a `pass()` method (one wait plus whatever it brought), so a test can bind a real socket and drive a whole session against it with `TestPeer`, under `zig build zix-unit_edge-test`.
 
 ---
 
@@ -304,19 +309,21 @@ Each model's loop body is a `pass()` method (one wait plus whatever it brought),
 
 - `table.zig`: address to connection, and it owns the connections. Lookup is a walk over `max_peers` (tens, not thousands), so there is no hash keyed peer table yet.
 - `timer.zig`: the four deadlines, `DTLS_RETRANSMIT`, `SCTP_RETRANSMIT`, `ICE_CONSENT`, `IDLE`.
-- `fanout.zig`: just the `Sink` (`*anyopaque` plus one deliver function, the same idiom as `TlsSink` in `src/tcp/http1/core.zig`). The walk itself lives in `worker.zig`, because the peer table is the worker's own and `core.zig` cannot import it (the table imports the connection, which imports core).
+- `fanout.zig`: just the `Sink` (`*anyopaque` plus one deliver function, so the sender needs no import). The walk itself lives in `dispatch/Worker.zig`, because the peer table is the worker's own and `Context.zig` cannot import it (the table imports the connection, which imports the context).
 
 ---
 
-## server.zig and config.zig
+## server.zig and ServerConfig.zig
 
-`server.zig` validates before it binds anything, in this order: port, ICE credentials present, ICE credentials legal, TLS context present, key is ECDSA P-256, then dispatch model against the platform. `WebrtcServerImpl(handler)` bakes the handler in at comptime, the same shape every other engine uses.
+`server.zig` validates before it binds anything, in this order: port, ICE credentials present, ICE credentials legal, TLS context present, key is ECDSA P-256, then dispatch model against the platform. `Server.init(handler, config)` bakes the handler in at comptime.
 
-`config.zig` publishes `SRTP_PROFILES` with the 80-bit tag first. The 32-bit profile saves six bytes a packet and gives up authentication strength for them, so it is answered only to a peer that offers nothing else. The NULL profiles are not in the list at all: they authenticate without encrypting, which is not something to agree to on a path that was just given a certificate.
+`ServerConfig.zig` publishes `SRTP_PROFILES` with the 80-bit tag first. The 32-bit profile saves six bytes a packet and gives up authentication strength for them, so it is answered only to a peer that offers nothing else. The NULL profiles are not in the list at all: they authenticate without encrypting, which is not something to agree to on a path that was just given a certificate.
 
 ---
 
 ## Testing
+
+Unit and edge tests live in each source file and run with `zig build zix-unit_edge-test`. The tier files below belong to the old tree and are not ported yet, and neither is `webrtc_native_pair`.
 
 | Tier | File | What it covers |
 | :- | :- | :- |
