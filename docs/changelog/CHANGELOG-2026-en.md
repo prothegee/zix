@@ -556,6 +556,30 @@ __**Update:**__
 
     ---
 
+- **`zix.Webrtc`** (server):
+    - Ported to `src/zix/udp/webrtc/` for Zig 0.17, under `.ASYNC`, `.EPOLL`, and `.URING`, with
+      data channels and media forwarding. `core.zig` is split into `handler.zig`, `event.zig`,
+      `Message.zig`, and `Context.zig`, and `dispatch/common.zig` into `options.zig`, `bind.zig`,
+      `secrets.zig`, and `group.zig`.
+    - Breaking: errors follow `ZixWebrtc_<Module>_<Condition>`. `error.ZixPortNotConfigured`,
+      `ZixIceCredentialsRequired`, `ZixIceCredentialsInvalid`, `ZixTlsRequired`,
+      `ZixUnsupportedCertificateKey`, and `ZixDispatchModelUnsupported` keep their condition
+      under `ZixWebrtc_Server_`. What a handler gets back from `ctx.send`, `ctx.openChannel`, and
+      `ctx.close` is under `ZixWebrtc_Context_`, for example `error.ZixNoSuchChannel` is now
+      `ZixWebrtc_Context_NoSuchChannel`.
+    - Breaking: a record in its own file owns its `Error` set, so the primitives (`sctp`,
+      `datachannel`, `srtp`, `rtp`) no longer export one set for all of them.
+    - Breaking: `zix.Webrtc.Dialer` and `zix.Webrtc.DialerOptions` are removed, the client half
+      moves to `zix.Client.Webrtc` (not ported yet).
+    - `.ASYNC` on Windows answers `ZixWebrtc_Server_PollUnsupported` for now.
+    - `.EPOLL` and `.URING` bind every socket before a worker starts, and one worker that fails
+      to set up stops the others: `run()` returns the error.
+    - Examples under `examples/webrtc`, built with `zig build zix-example-webrtc`:
+      `webrtc_signaling`, `webrtc_stun`, `webrtc_datachannel_echo`, `webrtc_datachannel_chat`,
+      `webrtc_file_transfer`, `webrtc_sfu_broadcast`, and `webrtc_video_call`.
+
+    ---
+
 - **`zix.Channel`**:
     - Ported to `src/zix/channel/` for Zig 0.17.
     - Breaking: `zix.Channel` is a type-erased struct:
@@ -675,6 +699,17 @@ __**Fix:**__
       handshake never finished. The batch is now flushed first.
     - `sendSlotSize` cast `max_datagram_size` with `@intCast`, a panic past `usize` on a 32-bit
       target. It now uses `std.math.cast`, capped at the send ceiling.
+
+- **`zix.Webrtc`** (found by the port):
+    - Forwarded video stopped for good after one packet arrived out of order: the sending side
+      counted the smaller number as a wrap, and the receiver dropped every packet after it. A
+      late packet now keeps its own index. `.URING` reorders a burst by itself, so it stopped
+      within a second there.
+    - `srtp` never encrypts two packets under one index, which would share keystream. The second
+      one is refused with `ZixWebrtc_MediaSrtp_Replayed`.
+    - A Chrome watcher was refused: it offers 34 video formats and the limit was 32. It is 64 now.
+    - `webrtc_video_call` page: a tab that loaded the page without joining sent an empty offer,
+      and that pair never connected.
 
 - `generator` range tests used `or`, so the bound assertion always passed.
   They now use `and`.
