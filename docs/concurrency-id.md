@@ -248,7 +248,7 @@ Hanya primitive byte-identical yang dibagikan, di `src/multiplexers/`. Saat ini 
 | TCP (raw stream) | ya | ya, Linux-only | hanya callback framed, handler per-connection melipat ke `.EPOLL` |
 | FIX 4.x | ya | ya, Linux-only | ya, Linux-only |
 | UDP (raw) | ya (single worker) | ya, Linux-only | ya, Linux-only |
-| WebRTC | ya (single worker) | ya, Linux-only | ya, Linux-only |
+| WebRTC | ya (single worker), Windows belum | ya, Linux-only | ya, Linux-only |
 | UDS (stream) | ya (io.concurrent() per koneksi) | n/a | n/a |
 
 Http3 di bawah `.EPOLL` / `.URING` menjalankan worker per-core sungguhan (CID steering lintas core untuk migrasi mid-connection adalah v2, ADR-049 fase 3).
