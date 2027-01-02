@@ -575,6 +575,30 @@ __**Update:**__
 
     ---
 
+- **`zix.Webrtc`** (server):
+    - Di-port ke `src/zix/udp/webrtc/` untuk Zig 0.17, pada `.ASYNC`, `.EPOLL`, dan `.URING`,
+      dengan data channel dan forwarding media. `core.zig` dipecah ke `handler.zig`,
+      `event.zig`, `Message.zig`, dan `Context.zig`, dan `dispatch/common.zig` ke `options.zig`,
+      `bind.zig`, `secrets.zig`, dan `group.zig`.
+    - Breaking: error mengikuti `ZixWebrtc_<Module>_<Condition>`. `error.ZixPortNotConfigured`,
+      `ZixIceCredentialsRequired`, `ZixIceCredentialsInvalid`, `ZixTlsRequired`,
+      `ZixUnsupportedCertificateKey`, dan `ZixDispatchModelUnsupported` mempertahankan
+      kondisinya di bawah `ZixWebrtc_Server_`. Yang diterima handler dari `ctx.send`,
+      `ctx.openChannel`, dan `ctx.close` ada di bawah `ZixWebrtc_Context_`, misalnya
+      `error.ZixNoSuchChannel` sekarang `ZixWebrtc_Context_NoSuchChannel`.
+    - Breaking: record di berkasnya sendiri memiliki set `Error`-nya sendiri, jadi primitive
+      (`sctp`, `datachannel`, `srtp`, `rtp`) tidak lagi mengekspor satu set untuk semuanya.
+    - Breaking: `zix.Webrtc.Dialer` dan `zix.Webrtc.DialerOptions` dihapus, sisi client pindah
+      ke `zix.Client.Webrtc` (belum di-port).
+    - `.ASYNC` di Windows menjawab `ZixWebrtc_Server_PollUnsupported` untuk saat ini.
+    - `.EPOLL` dan `.URING` mem-bind semua socket sebelum worker berjalan, dan satu worker yang
+      gagal disiapkan menghentikan yang lain: `run()` mengembalikan error-nya.
+    - Example di bawah `examples/webrtc`, di-build dengan `zig build zix-example-webrtc`:
+      `webrtc_signaling`, `webrtc_stun`, `webrtc_datachannel_echo`, `webrtc_datachannel_chat`,
+      `webrtc_file_transfer`, `webrtc_sfu_broadcast`, dan `webrtc_video_call`.
+
+    ---
+
 - **`zix.Channel`**:
     - Di-port ke `src/zix/channel/` untuk Zig 0.17.
     - Breaking: `zix.Channel` adalah struct type-erased:
@@ -700,6 +724,17 @@ __**Fix:**__
       balasan dan handshake tidak pernah selesai. Batch sekarang di-flush lebih dulu.
     - `sendSlotSize` meng-cast `max_datagram_size` dengan `@intCast`, panic melewati
       `usize` di target 32-bit. Sekarang memakai `std.math.cast`, dibatasi ceiling kirim.
+
+- **`zix.Webrtc`** (ditemukan oleh port):
+    - Video yang diteruskan berhenti selamanya setelah satu paket tiba tidak berurutan: sisi
+      pengirim menghitung nomor yang lebih kecil sebagai wrap, lalu penerima membuang setiap
+      paket sesudahnya. Paket yang telat sekarang mempertahankan index-nya sendiri. `.URING`
+      mengacak urutan satu burst dengan sendirinya, jadi di sana berhenti dalam satu detik.
+    - `srtp` tidak pernah mengenkripsi dua paket di bawah satu index, yang akan berbagi
+      keystream. Paket kedua ditolak dengan `ZixWebrtc_MediaSrtp_Replayed`.
+    - Penonton Chrome ditolak: ia menawarkan 34 format video dan batasnya 32. Sekarang 64.
+    - Halaman `webrtc_video_call`: tab yang membuka halaman tanpa bergabung mengirim offer
+      kosong, dan pasangan itu tidak pernah terhubung.
 
 - Test range `generator` memakai `or`, sehingga assertion batas selalu lolos.
   Sekarang memakai `and`.
