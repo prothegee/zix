@@ -453,6 +453,343 @@ test {
     _ = @import("udp/http3/serve/respond.zig");
     _ = @import("udp/http3/serve/serve.zig");
 
+    _ = @import("udp/webrtc/Context.zig");
+    _ = @import("udp/webrtc/Message.zig");
+    _ = @import("udp/webrtc/ServerConfig.zig");
+    _ = @import("udp/webrtc/Webrtc.zig");
+    _ = @import("udp/webrtc/clock.zig");
+    _ = @import("udp/webrtc/connection.zig");
+    _ = @import("udp/webrtc/demux.zig");
+    _ = @import("udp/webrtc/dtls_session.zig");
+    _ = @import("udp/webrtc/event.zig");
+    _ = @import("udp/webrtc/fanout.zig");
+    _ = @import("udp/webrtc/handler.zig");
+    _ = @import("udp/webrtc/log.zig");
+    _ = @import("udp/webrtc/server.zig");
+    _ = @import("udp/webrtc/table.zig");
+    _ = @import("udp/webrtc/timer.zig");
+
+    _ = @import("udp/webrtc/connection/Connection.zig");
+    _ = @import("udp/webrtc/connection/Options.zig");
+    _ = @import("udp/webrtc/connection/Outcome.zig");
+    _ = @import("udp/webrtc/connection/Secrets.zig");
+
+    _ = @import("udp/webrtc/datachannel/channel.zig");
+    _ = @import("udp/webrtc/datachannel/dcep.zig");
+    _ = @import("udp/webrtc/datachannel/payload.zig");
+    _ = @import("udp/webrtc/datachannel/peer.zig");
+    _ = @import("udp/webrtc/datachannel/registry.zig");
+    _ = @import("udp/webrtc/datachannel/reset.zig");
+    _ = @import("udp/webrtc/datachannel/stream_id.zig");
+
+    _ = @import("udp/webrtc/datachannel/channel/Channel.zig");
+    _ = @import("udp/webrtc/datachannel/channel/Fields.zig");
+    _ = @import("udp/webrtc/datachannel/channel/Options.zig");
+    _ = @import("udp/webrtc/datachannel/channel/state.zig");
+
+    _ = @import("udp/webrtc/datachannel/dcep/Open.zig");
+    _ = @import("udp/webrtc/datachannel/dcep/channel_type.zig");
+    _ = @import("udp/webrtc/datachannel/dcep/message_type.zig");
+    _ = @import("udp/webrtc/datachannel/dcep/priority.zig");
+
+    _ = @import("udp/webrtc/datachannel/payload/Message.zig");
+    _ = @import("udp/webrtc/datachannel/payload/identifier.zig");
+    _ = @import("udp/webrtc/datachannel/payload/kind.zig");
+
+    _ = @import("udp/webrtc/datachannel/peer/Config.zig");
+    _ = @import("udp/webrtc/datachannel/peer/Incoming.zig");
+    _ = @import("udp/webrtc/datachannel/peer/OpenRequest.zig");
+    _ = @import("udp/webrtc/datachannel/peer/Peer.zig");
+
+    _ = @import("udp/webrtc/datachannel/registry/Limits.zig");
+    _ = @import("udp/webrtc/datachannel/registry/Registry.zig");
+
+    _ = @import("udp/webrtc/datachannel/reset/Answered.zig");
+    _ = @import("udp/webrtc/datachannel/reset/Completed.zig");
+    _ = @import("udp/webrtc/datachannel/reset/Deferred.zig");
+    _ = @import("udp/webrtc/datachannel/reset/Driver.zig");
+    _ = @import("udp/webrtc/datachannel/reset/Handled.zig");
+    _ = @import("udp/webrtc/datachannel/reset/Release.zig");
+
+    _ = @import("udp/webrtc/dispatch/TestPeer.zig");
+    _ = @import("udp/webrtc/dispatch/Worker.zig");
+    _ = @import("udp/webrtc/dispatch/WorkerCtx.zig");
+    _ = @import("udp/webrtc/dispatch/async.zig");
+    _ = @import("udp/webrtc/dispatch/bind.zig");
+    _ = @import("udp/webrtc/dispatch/options.zig");
+    _ = @import("udp/webrtc/dispatch/secrets.zig");
+    _ = @import("udp/webrtc/dispatch/test_support.zig");
+
+    _ = @import("udp/webrtc/dtls_session/Options.zig");
+    _ = @import("udp/webrtc/dtls_session/Outcome.zig");
+    _ = @import("udp/webrtc/dtls_session/Session.zig");
+    _ = @import("udp/webrtc/dtls_session/state.zig");
+
+    _ = @import("udp/webrtc/fanout/Sink.zig");
+
+    _ = @import("udp/webrtc/ice/candidate.zig");
+    _ = @import("udp/webrtc/ice/check.zig");
+    _ = @import("udp/webrtc/ice/credentials.zig");
+    _ = @import("udp/webrtc/ice/lite.zig");
+
+    _ = @import("udp/webrtc/ice/candidate/Candidate.zig");
+    _ = @import("udp/webrtc/ice/candidate/component.zig");
+    _ = @import("udp/webrtc/ice/candidate/transport.zig");
+    _ = @import("udp/webrtc/ice/candidate/type.zig");
+
+    _ = @import("udp/webrtc/ice/check/Check.zig");
+    _ = @import("udp/webrtc/ice/check/Request.zig");
+    _ = @import("udp/webrtc/ice/check/role.zig");
+
+    _ = @import("udp/webrtc/ice/credentials/Credentials.zig");
+    _ = @import("udp/webrtc/ice/credentials/Username.zig");
+
+    _ = @import("udp/webrtc/ice/lite/Outcome.zig");
+    _ = @import("udp/webrtc/ice/lite/Responder.zig");
+
+    _ = @import("udp/webrtc/media/feedback.zig");
+    _ = @import("udp/webrtc/media/forward.zig");
+    _ = @import("udp/webrtc/media/mux.zig");
+    _ = @import("udp/webrtc/media/peer_media.zig");
+    _ = @import("udp/webrtc/media/profile.zig");
+    _ = @import("udp/webrtc/media/report.zig");
+    _ = @import("udp/webrtc/media/route.zig");
+    _ = @import("udp/webrtc/media/rtcp.zig");
+    _ = @import("udp/webrtc/media/rtp.zig");
+    _ = @import("udp/webrtc/media/srtcp.zig");
+    _ = @import("udp/webrtc/media/srtp.zig");
+    _ = @import("udp/webrtc/media/srtp_auth.zig");
+    _ = @import("udp/webrtc/media/srtp_cipher.zig");
+    _ = @import("udp/webrtc/media/srtp_index.zig");
+    _ = @import("udp/webrtc/media/srtp_key.zig");
+    _ = @import("udp/webrtc/media/stream_set.zig");
+
+    _ = @import("udp/webrtc/media/feedback/Entries.zig");
+    _ = @import("udp/webrtc/media/feedback/Feedback.zig");
+    _ = @import("udp/webrtc/media/feedback/Lost.zig");
+    _ = @import("udp/webrtc/media/feedback/Nack.zig");
+    _ = @import("udp/webrtc/media/feedback/payload_format.zig");
+    _ = @import("udp/webrtc/media/feedback/transport_format.zig");
+
+    _ = @import("udp/webrtc/media/forward/Mapping.zig");
+
+    _ = @import("udp/webrtc/media/peer_media/Opened.zig");
+    _ = @import("udp/webrtc/media/peer_media/PeerMedia.zig");
+
+    _ = @import("udp/webrtc/media/profile/Parameters.zig");
+
+    _ = @import("udp/webrtc/media/report/Blocks.zig");
+    _ = @import("udp/webrtc/media/report/NtpTimestamp.zig");
+    _ = @import("udp/webrtc/media/report/ReceiverReport.zig");
+    _ = @import("udp/webrtc/media/report/ReportBlock.zig");
+    _ = @import("udp/webrtc/media/report/SenderInfo.zig");
+    _ = @import("udp/webrtc/media/report/SenderReport.zig");
+
+    _ = @import("udp/webrtc/media/route/Route.zig");
+    _ = @import("udp/webrtc/media/route/Table.zig");
+
+    _ = @import("udp/webrtc/media/rtcp/Iterator.zig");
+    _ = @import("udp/webrtc/media/rtcp/Packet.zig");
+    _ = @import("udp/webrtc/media/rtcp/packet_type.zig");
+
+    _ = @import("udp/webrtc/media/rtp/Fields.zig");
+    _ = @import("udp/webrtc/media/rtp/Header.zig");
+    _ = @import("udp/webrtc/media/rtp/Packet.zig");
+
+    _ = @import("udp/webrtc/media/srtcp/Session.zig");
+
+    _ = @import("udp/webrtc/media/srtp/Session.zig");
+
+    _ = @import("udp/webrtc/media/srtp_index/Estimator.zig");
+    _ = @import("udp/webrtc/media/srtp_index/Index.zig");
+    _ = @import("udp/webrtc/media/srtp_index/ReplayList.zig");
+
+    _ = @import("udp/webrtc/media/srtp_key/SessionKeys.zig");
+    _ = @import("udp/webrtc/media/srtp_key/label.zig");
+
+    _ = @import("udp/webrtc/media/stream_set/Entry.zig");
+    _ = @import("udp/webrtc/media/stream_set/StreamSet.zig");
+
+    _ = @import("udp/webrtc/sctp/association.zig");
+    _ = @import("udp/webrtc/sctp/checksum.zig");
+    _ = @import("udp/webrtc/sctp/chunk.zig");
+    _ = @import("udp/webrtc/sctp/congestion.zig");
+    _ = @import("udp/webrtc/sctp/cookie.zig");
+    _ = @import("udp/webrtc/sctp/data.zig");
+    _ = @import("udp/webrtc/sctp/error_cause.zig");
+    _ = @import("udp/webrtc/sctp/forward_tsn.zig");
+    _ = @import("udp/webrtc/sctp/heartbeat.zig");
+    _ = @import("udp/webrtc/sctp/init.zig");
+    _ = @import("udp/webrtc/sctp/packet.zig");
+    _ = @import("udp/webrtc/sctp/parameter.zig");
+    _ = @import("udp/webrtc/sctp/reassembly.zig");
+    _ = @import("udp/webrtc/sctp/receive_queue.zig");
+    _ = @import("udp/webrtc/sctp/reconfig.zig");
+    _ = @import("udp/webrtc/sctp/rto.zig");
+    _ = @import("udp/webrtc/sctp/sack.zig");
+    _ = @import("udp/webrtc/sctp/send_queue.zig");
+    _ = @import("udp/webrtc/sctp/serial.zig");
+    _ = @import("udp/webrtc/sctp/teardown.zig");
+
+    _ = @import("udp/webrtc/sctp/association/Association.zig");
+    _ = @import("udp/webrtc/sctp/association/Config.zig");
+    _ = @import("udp/webrtc/sctp/association/Identity.zig");
+    _ = @import("udp/webrtc/sctp/association/Outcome.zig");
+    _ = @import("udp/webrtc/sctp/association/SendOptions.zig");
+    _ = @import("udp/webrtc/sctp/association/state.zig");
+
+    _ = @import("udp/webrtc/sctp/chunk/Chunk.zig");
+    _ = @import("udp/webrtc/sctp/chunk/Iterator.zig");
+    _ = @import("udp/webrtc/sctp/chunk/type.zig");
+    _ = @import("udp/webrtc/sctp/chunk/unknown_action.zig");
+
+    _ = @import("udp/webrtc/sctp/congestion/Config.zig");
+    _ = @import("udp/webrtc/sctp/congestion/Window.zig");
+    _ = @import("udp/webrtc/sctp/congestion/phase.zig");
+
+    _ = @import("udp/webrtc/sctp/cookie/Contents.zig");
+    _ = @import("udp/webrtc/sctp/cookie/Signer.zig");
+
+    _ = @import("udp/webrtc/sctp/data/Data.zig");
+
+    _ = @import("udp/webrtc/sctp/error_cause/Cause.zig");
+    _ = @import("udp/webrtc/sctp/error_cause/Iterator.zig");
+    _ = @import("udp/webrtc/sctp/error_cause/code.zig");
+
+    _ = @import("udp/webrtc/sctp/forward_tsn/ForwardTsn.zig");
+    _ = @import("udp/webrtc/sctp/forward_tsn/StreamEntry.zig");
+
+    _ = @import("udp/webrtc/sctp/heartbeat/Probe.zig");
+
+    _ = @import("udp/webrtc/sctp/init/Builder.zig");
+    _ = @import("udp/webrtc/sctp/init/Fixed.zig");
+    _ = @import("udp/webrtc/sctp/init/Initiation.zig");
+
+    _ = @import("udp/webrtc/sctp/packet/Packet.zig");
+    _ = @import("udp/webrtc/sctp/packet/Writer.zig");
+
+    _ = @import("udp/webrtc/sctp/parameter/Iterator.zig");
+    _ = @import("udp/webrtc/sctp/parameter/Parameter.zig");
+    _ = @import("udp/webrtc/sctp/parameter/type.zig");
+    _ = @import("udp/webrtc/sctp/parameter/unknown_action.zig");
+
+    _ = @import("udp/webrtc/sctp/reassembly/Limits.zig");
+    _ = @import("udp/webrtc/sctp/reassembly/Message.zig");
+    _ = @import("udp/webrtc/sctp/reassembly/Partial.zig");
+    _ = @import("udp/webrtc/sctp/reassembly/Pending.zig");
+    _ = @import("udp/webrtc/sctp/reassembly/Reassembler.zig");
+
+    _ = @import("udp/webrtc/sctp/receive_queue/ReceiveQueue.zig");
+    _ = @import("udp/webrtc/sctp/receive_queue/Run.zig");
+    _ = @import("udp/webrtc/sctp/receive_queue/outcome.zig");
+
+    _ = @import("udp/webrtc/sctp/reconfig/AddStreams.zig");
+    _ = @import("udp/webrtc/sctp/reconfig/IncomingReset.zig");
+    _ = @import("udp/webrtc/sctp/reconfig/OutgoingFields.zig");
+    _ = @import("udp/webrtc/sctp/reconfig/OutgoingReset.zig");
+    _ = @import("udp/webrtc/sctp/reconfig/Response.zig");
+    _ = @import("udp/webrtc/sctp/reconfig/result.zig");
+
+    _ = @import("udp/webrtc/sctp/rto/Config.zig");
+    _ = @import("udp/webrtc/sctp/rto/Estimator.zig");
+
+    _ = @import("udp/webrtc/sctp/sack/Fields.zig");
+    _ = @import("udp/webrtc/sctp/sack/GapAckBlock.zig");
+    _ = @import("udp/webrtc/sctp/sack/Sack.zig");
+
+    _ = @import("udp/webrtc/sctp/send_queue/Limits.zig");
+    _ = @import("udp/webrtc/sctp/send_queue/Outgoing.zig");
+    _ = @import("udp/webrtc/sctp/send_queue/Outstanding.zig");
+    _ = @import("udp/webrtc/sctp/send_queue/Reliability.zig");
+    _ = @import("udp/webrtc/sctp/send_queue/SackOutcome.zig");
+    _ = @import("udp/webrtc/sctp/send_queue/SendQueue.zig");
+    _ = @import("udp/webrtc/sctp/send_queue/state.zig");
+
+    _ = @import("udp/webrtc/sctp/teardown/Abort.zig");
+
+    _ = @import("udp/webrtc/sdp/address.zig");
+    _ = @import("udp/webrtc/sdp/answer.zig");
+    _ = @import("udp/webrtc/sdp/attribute.zig");
+    _ = @import("udp/webrtc/sdp/builder.zig");
+    _ = @import("udp/webrtc/sdp/candidate.zig");
+    _ = @import("udp/webrtc/sdp/direction.zig");
+    _ = @import("udp/webrtc/sdp/fingerprint.zig");
+    _ = @import("udp/webrtc/sdp/fmtp.zig");
+    _ = @import("udp/webrtc/sdp/format.zig");
+    _ = @import("udp/webrtc/sdp/line.zig");
+    _ = @import("udp/webrtc/sdp/media.zig");
+    _ = @import("udp/webrtc/sdp/media_answer.zig");
+    _ = @import("udp/webrtc/sdp/media_offer.zig");
+    _ = @import("udp/webrtc/sdp/offer.zig");
+    _ = @import("udp/webrtc/sdp/rtcp_feedback.zig");
+    _ = @import("udp/webrtc/sdp/rtpmap.zig");
+    _ = @import("udp/webrtc/sdp/session.zig");
+    _ = @import("udp/webrtc/sdp/setup.zig");
+
+    _ = @import("udp/webrtc/sdp/address/Connection.zig");
+    _ = @import("udp/webrtc/sdp/address/family.zig");
+
+    _ = @import("udp/webrtc/sdp/answer/Answer.zig");
+    _ = @import("udp/webrtc/sdp/answer/Config.zig");
+
+    _ = @import("udp/webrtc/sdp/attribute/Attribute.zig");
+    _ = @import("udp/webrtc/sdp/attribute/Iterator.zig");
+
+    _ = @import("udp/webrtc/sdp/builder/Builder.zig");
+
+    _ = @import("udp/webrtc/sdp/candidate/Parsed.zig");
+
+    _ = @import("udp/webrtc/sdp/fingerprint/Fingerprint.zig");
+    _ = @import("udp/webrtc/sdp/fingerprint/function.zig");
+
+    _ = @import("udp/webrtc/sdp/fmtp/Fmtp.zig");
+
+    _ = @import("udp/webrtc/sdp/format/Format.zig");
+    _ = @import("udp/webrtc/sdp/format/List.zig");
+
+    _ = @import("udp/webrtc/sdp/line/Iterator.zig");
+    _ = @import("udp/webrtc/sdp/line/Line.zig");
+    _ = @import("udp/webrtc/sdp/line/Walker.zig");
+    _ = @import("udp/webrtc/sdp/line/kind.zig");
+
+    _ = @import("udp/webrtc/sdp/media/Media.zig");
+
+    _ = @import("udp/webrtc/sdp/media_answer/Section.zig");
+    _ = @import("udp/webrtc/sdp/media_answer/Transport.zig");
+
+    _ = @import("udp/webrtc/sdp/media_offer/MediaOffer.zig");
+    _ = @import("udp/webrtc/sdp/media_offer/kind.zig");
+
+    _ = @import("udp/webrtc/sdp/offer/Offer.zig");
+    _ = @import("udp/webrtc/sdp/offer/Scope.zig");
+
+    _ = @import("udp/webrtc/sdp/rtcp_feedback/Entries.zig");
+    _ = @import("udp/webrtc/sdp/rtcp_feedback/Feedback.zig");
+
+    _ = @import("udp/webrtc/sdp/rtpmap/RtpMap.zig");
+
+    _ = @import("udp/webrtc/sdp/session/Description.zig");
+    _ = @import("udp/webrtc/sdp/session/Section.zig");
+
+    _ = @import("udp/webrtc/stun/binding.zig");
+    _ = @import("udp/webrtc/stun/message.zig");
+
+    _ = @import("udp/webrtc/stun/message/Attribute.zig");
+    _ = @import("udp/webrtc/stun/message/AttributeIterator.zig");
+    _ = @import("udp/webrtc/stun/message/Message.zig");
+    _ = @import("udp/webrtc/stun/message/Writer.zig");
+    _ = @import("udp/webrtc/stun/message/attribute_type.zig");
+    _ = @import("udp/webrtc/stun/message/class.zig");
+    _ = @import("udp/webrtc/stun/message/fingerprint_state.zig");
+    _ = @import("udp/webrtc/stun/message/integrity_state.zig");
+    _ = @import("udp/webrtc/stun/message/method.zig");
+
+    _ = @import("udp/webrtc/table/Slot.zig");
+    _ = @import("udp/webrtc/table/Table.zig");
+
+    _ = @import("udp/webrtc/timer/Deadlines.zig");
+    _ = @import("udp/webrtc/timer/kind.zig");
+
     _ = @import("uds/Config.zig");
     _ = @import("uds/Server.zig");
     _ = @import("uds/Uds.zig");
@@ -588,6 +925,12 @@ test {
         _ = @import("udp/http3/dispatch/UringTx.zig");
         _ = @import("udp/http3/dispatch/epoll.zig");
         _ = @import("udp/http3/dispatch/uring.zig");
+
+        _ = @import("udp/webrtc/dispatch/epoll.zig");
+        _ = @import("udp/webrtc/dispatch/epoll/Listener.zig");
+        _ = @import("udp/webrtc/dispatch/group.zig");
+        _ = @import("udp/webrtc/dispatch/uring.zig");
+        _ = @import("udp/webrtc/dispatch/uring/Ring.zig");
     }
 }
 
