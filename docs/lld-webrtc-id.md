@@ -2,7 +2,7 @@
 
 Detail implementasi internal untuk engine WebRTC. Untuk alasan desainnya lihat [`docs/hld-webrtc-id.md`](hld-webrtc-id.md).
 
-Engine ini berlapis. Setiap lapis adalah format wire terpisah dengan RFC-nya sendiri, dan satu berkas memiliki satu format. Setiap modul deterministik membawa test-nya di dalam berkas, dan lapis yang punya test vector terbit dipatok byte demi byte terhadapnya.
+Engine ini berlapis. Setiap lapis adalah format wire terpisah dengan RFC-nya sendiri, dan satu modul memiliki satu format. Sebuah modul berada di samping direktori bernama sama yang memuat record-nya: `sctp/association.zig` di samping `sctp/association/Association.zig`. Path di bawah ini relatif terhadap `src/zix/udp/webrtc/`. Setiap modul deterministik membawa test-nya di dalam berkas, dan lapis yang punya test vector terbit dipatok byte demi byte terhadapnya.
 
 ---
 
@@ -118,7 +118,7 @@ Driver sisi server: flight 2, 4 dan 6.
 
 ### dtls/client.zig
 
-Sisi client, supaya `examples/webrtc/webrtc_native_pair.zig` bisa memanggil. Ia **tidak** memvalidasi certificate: RFC 8122 membawa fingerprint di luar jalur dan belum ada yang memeriksanya.
+Sisi client, supaya peer zix bisa memanggil (`zix.Client.Webrtc` dan example `webrtc_native_pair`-nya, belum di-port). Ia **tidak** memvalidasi certificate: RFC 8122 membawa fingerprint di luar jalur dan belum ada yang memeriksanya.
 
 ---
 
@@ -133,9 +133,9 @@ Sequencer DTLS per peer, sisi WebRTC dari handshake.
 
 ## Lapis: SCTP
 
-Dua puluh berkas di bawah `sctp/`, dikelompokkan berdasarkan concern, bukan bagian RFC. Jangan digabung kembali.
+Dua puluh modul di bawah `sctp/`, dikelompokkan berdasarkan concern, bukan bagian RFC. Jangan digabung kembali.
 
-| Kelompok | Berkas |
+| Kelompok | Modul |
 | :- | :- |
 | wire | `checksum`, `chunk`, `parameter`, `packet` |
 | control | `init`, `cookie`, `error_cause`, `teardown`, `heartbeat` |
@@ -162,7 +162,7 @@ Jebakan yang perlu diingat:
 
 ## Lapis: data channel
 
-Tujuh berkas di bawah `datachannel/`.
+Tujuh modul di bawah `datachannel/`.
 
 - `payload.zig`: tujuh PPID dan konvensi pesan kosong.
 - `dcep.zig`: codec OPEN dan ACK.
@@ -186,7 +186,7 @@ Keputusan: satu reset request menyebut **satu** stream (reader menerima daftar, 
 
 ## Lapis: SDP
 
-Delapan belas berkas di bawah `sdp/`, terbagi menjadi codec container dan codec media section.
+Delapan belas modul di bawah `sdp/`, terbagi menjadi codec container dan codec media section.
 
 | Berkas | Memiliki |
 | :- | :- |
@@ -215,7 +215,8 @@ Jebakan yang perlu diingat:
 - `a=sctp-port` yang hilang adalah error (RFC 8841 bagian 5.1). `a=max-message-size` yang hilang berdefault 64 KB, dan nilai 0 berarti ukuran bebas.
 - `MAX_SESSION_ID` membatasi session id pada baris origin di 62 bit, karena RFC 8829 bagian 5.2.1 menuntut yang muat di integer 64 bit **bertanda**. `u64` rentang penuh membuat Firefox menolak seluruh answer sekitar separuh waktu.
 - **`media_answer.zig` menulis `a=candidate` plus `end-of-candidates` di setiap section yang dibawa.** Browser membaca candidate remote dari section bertanda BUNDLE, yang berupa media section ketika media ditawarkan. Tanpa itu peer punya credential dan tidak punya alamat, lalu ICE gagal tanpa satu datagram pun terkirim.
-- `offer.zig` mewajibkan adanya data channel section dan menjawab `error.ZixNoDataChannel` bila tidak ada, jadi halaman browser harus memanggil `createDataChannel` bersama media-nya.
+- `format.zig` membaca sampai `MAX_FORMATS = 64` format dalam satu section. Chrome menawarkan 34 untuk menerima video, dan section yang melewati batas ditolak seluruhnya.
+- `offer.zig` mewajibkan adanya data channel section dan menjawab `error.ZixWebrtc_SdpOffer_NoDataChannel` bila tidak ada, jadi halaman browser harus memanggil `createDataChannel` bersama media-nya.
 
 Kebijakan: media ditolak secara default. Format yang ditawarkan **diulang, bukan dipilih**, karena engine ini tidak punya codec sehingga tidak punya pendapat. `rtx` (RFC 4588) dibuang, karena butuh riwayat paket yang tidak ada. Feedback dijawab hanya bila ia ditawarkan **dan** diimplementasikan, yaitu `nack` dan `nack pli` saja. `a=rtcp-mux` diwajibkan, karena socket-nya satu.
 
@@ -223,7 +224,7 @@ Kebijakan: media ditolak secara default. Format yang ditawarkan **diulang, bukan
 
 ## Lapis: media
 
-Enam belas berkas di bawah `media/`. Ekstensi `use_srtp` sendiri berupa `dtls/use_srtp.zig` di `src/tlz/src/`, terhitung bersama berkas DTLS di atas, karena ia ekstensi TLS dan bukan konsep WebRTC.
+Enam belas modul di bawah `media/`. Ekstensi `use_srtp` sendiri berupa `dtls/use_srtp.zig` di `src/tlz/src/`, terhitung bersama berkas DTLS di atas, karena ia ekstensi TLS dan bukan konsep WebRTC.
 
 | Berkas | Memiliki |
 | :- | :- |
@@ -245,6 +246,8 @@ Jebakan yang perlu diingat:
 - Byte label KDF di-XOR ke `master_salt` pada **byte 7**, karena key id 7 byte dan salt 14 byte disejajarkan di ujung bawahnya. Offset yang salah menghasilkan kunci yang tampak acak dan tidak cocok dengan apa pun.
 - `SRTP_AES128_CM_HMAC_SHA1_32` punya **tag RTCP 80 bit dan tag RTP 32 bit**. Satu profile, dua panjang tag, dan memakai satu angka saja hanya merusak RTCP.
 - ROC ditebak dan tidak pernah dikirim, jadi `estimate` bersifat murni dan `accept` adalah panggilan kedua **setelah** autentikasi. Kalau tidak, nomor urut palsu akan menyeret counter maju dan mengunci stream yang asli.
+- **Pengiriman memakai `estimate` dan `accept` yang sama dengan penerimaan.** Forwarder menerima paket dalam urutan yang diantar jaringan, jadi paket yang telat harus keluar di bawah index-nya sendiri. Menghitung setiap nomor yang lebih kecil sebagai wrap menggeser counter untuk semua paket di belakangnya, lalu penerima membuang semuanya.
+- `protect` juga menyimpan daftar replay, dan menjawab `Replayed` untuk index yang sudah dipakai, karena dua paket di bawah satu index berbagi keystream. Paket dari sebelum paket pertama ditolak dengan cara yang sama: tidak ada counter untuknya.
 - SRTCP memberi tag **setelah** menambahkan word flag-dan-index.
 - Index SRTCP **berhenti** di 2^31 alih-alih berputar, karena index yang dipakai ulang berarti counter block yang dipakai ulang.
 
@@ -256,7 +259,7 @@ Satu session **per stream identifier**, bukan per peer, karena rollover counter 
 
 ### route.zig
 
-`MAX_ROUTES = 8` per peer penerima. Sebuah `Route` memegang `source_ssrc`, `forward.Mapping`-nya, sequence dan timestamp terakhir yang ia kirim, serta `started`.
+`MAX_ROUTES = 8` per peer penerima. Sebuah `Route` memegang `source_ssrc`, `forward.Mapping`-nya, sequence dan timestamp terbaru yang ia kirim, serta `started`. Paket yang telat tidak memundurkannya, karena pergantian sumber melanjutkan dari nomor terbaru.
 
 `Table.admit(source_ssrc)` berdefault ke pemetaan identitas. `switchSource(carried_ssrc, source_ssrc, first)` melakukan swap-remove pada entri yang sudah mengisi carried SSRC itu, sehingga satu stream keluaran punya tepat satu sumber dan permintaan keyframe tidak pernah dikirim ke peer yang sudah berhenti.
 
@@ -277,7 +280,7 @@ Kedua stream set (`inbound` berkunci `client_write_*`, `outbound` berkunci `serv
 
 ---
 
-## connection.zig
+## connection.zig dan connection/
 
 Satu peer yang menjawab, dan berkas yang mengikat semua lapis.
 
@@ -291,12 +294,14 @@ Satu peer yang menjawab, dan berkas yang mengikat semua lapis.
 
 ## dispatch/
 
-- `worker.zig` memegang loop untuk ketiga model: `serve`, `sweep`, `flush`, `waitMs`, `sweepDue`, plus `forwardMedia`, `forwardKeyframeRequest`, `requestKeyframe` dan `queueDatagram`. Urutan pengurasan adalah properti kebenaran, jadi ia tinggal di sini sekali saja.
-- `common.zig` hanya substrate: `optionsFrom`, penyiapan socket, pengukuran buffer. `sendBufBytes` adalah `@max(max_recv_buf + srtp.MAX_OVERHEAD, path_max_bytes + DTLS_OVERHEAD + 64)`.
-- `async.zig`, `epoll.zig`, `uring.zig` masing-masing memegang loop sungguhannya sendiri dan tidak lebih. URING mengirim 64 `recvmsg` one-shot plus satu timeout, dan pengiriman dikuras dengan `sendmmsg`. Multishot, provided buffer ring, dan send ring dua-buffer yang dibawa HTTP/3 sengaja tidak ada: belum ada pengukuran yang memintanya dan engine ini belum punya baseline untuk dipertahankan.
-- `test_session.zig` adalah perancah khusus test yang memegang sisi pemanggil, dipakai bersama oleh kedua model Linux sehingga perbedaan di antara keduanya adalah perbedaan pada loop. Preseden untuk berkas khusus test di bawah `src/` adalah `src/driver/*/tests/`.
+- `Worker.zig` memegang loop untuk ketiga model: `serve`, `sweep`, `flush`, `waitMs`, `sweepDue`, plus `forwardMedia`, `forwardKeyframeRequest`, `requestKeyframe` dan `queueDatagram`. Urutan pengurasan adalah properti kebenaran, jadi ia tinggal di sini sekali saja.
+- `options.zig` mengubah config menjadi opsi connection, `bind.zig` membuka socket, `secrets.zig` mengambil secret per peer, dan `group.zig` menjalankan satu worker per core lalu menghentikan semuanya ketika satu gagal disiapkan. `options.sendBufBytes` adalah `@max(max_recv_buf + srtp.MAX_OVERHEAD, path_max_bytes + DTLS_OVERHEAD + 64)`.
+- Semua socket di-bind sebelum worker mana pun berjalan, jadi port yang sudah terpakai adalah error dari `run()`.
+- `async.zig`, `epoll.zig`, `uring.zig` masing-masing memegang loop sungguhannya sendiri dan tidak lebih (`epoll/Listener.zig` dan `uring/Ring.zig` memegang state per worker). URING menjaga 64 `recvmsg` one-shot tetap berjalan dan menunggu dengan timeout pada `io_uring_enter` (kernel 5.11 atau lebih baru), dan pengiriman dikuras dengan `sendmmsg`. Multishot, provided buffer ring, dan send ring dua-buffer yang dibawa HTTP/3 sengaja tidak ada: belum ada pengukuran yang memintanya dan engine ini belum punya baseline untuk dipertahankan.
+- `TestPeer.zig` dan `test_support.zig` khusus untuk test: sisi pemanggil serta handler dan config bersama. Setiap model diuji dengan peer yang sama, sehingga perbedaan di antaranya adalah perbedaan pada loop.
+- 64 receive milik `.URING` selesai dalam urutan apa pun, jadi satu burst bisa sampai ke worker dengan urutan teracak. Setiap lapis di atasnya menerima itu, sebagaimana harus dilakukan untuk jaringan sungguhan.
 
-Badan loop tiap model adalah method `pass()` (satu tunggu plus apa pun yang ia bawa), sehingga sebuah test bisa mem-bind socket sungguhan dan menjalankan sesi utuh terhadapnya dengan `Dialer` sungguhan, di bawah `zig build test-all`, bukan hanya di leg runner.
+Badan loop tiap model adalah method `pass()` (satu tunggu plus apa pun yang ia bawa), sehingga sebuah test bisa mem-bind socket sungguhan dan menjalankan sesi utuh terhadapnya dengan `TestPeer`, di bawah `zig build zix-unit_edge-test`.
 
 ---
 
@@ -304,19 +309,21 @@ Badan loop tiap model adalah method `pass()` (satu tunggu plus apa pun yang ia b
 
 - `table.zig`: address ke connection, dan ia memiliki connection-nya. Pencarian berupa penelusuran atas `max_peers` (puluhan, bukan ribuan), jadi belum ada tabel peer berkunci hash.
 - `timer.zig`: empat deadline, `DTLS_RETRANSMIT`, `SCTP_RETRANSMIT`, `ICE_CONSENT`, `IDLE`.
-- `fanout.zig`: hanya `Sink` (`*anyopaque` plus satu fungsi deliver, idiom yang sama dengan `TlsSink` di `src/tcp/http1/core.zig`). Penelusurannya sendiri tinggal di `worker.zig`, karena tabel peer adalah milik worker dan `core.zig` tidak bisa mengimpornya (tabel mengimpor connection, yang mengimpor core).
+- `fanout.zig`: hanya `Sink` (`*anyopaque` plus satu fungsi deliver, sehingga pengirim tidak butuh import). Penelusurannya sendiri tinggal di `dispatch/Worker.zig`, karena tabel peer adalah milik worker dan `Context.zig` tidak bisa mengimpornya (tabel mengimpor connection, yang mengimpor context).
 
 ---
 
-## server.zig dan config.zig
+## server.zig dan ServerConfig.zig
 
-`server.zig` memvalidasi sebelum bind apa pun, dengan urutan: port, credential ICE ada, credential ICE sah, TLS context ada, kunci ECDSA P-256, lalu dispatch model terhadap platform. `WebrtcServerImpl(handler)` memanggang handler di comptime, bentuk yang sama dengan engine lain.
+`server.zig` memvalidasi sebelum bind apa pun, dengan urutan: port, credential ICE ada, credential ICE sah, TLS context ada, kunci ECDSA P-256, lalu dispatch model terhadap platform. `Server.init(handler, config)` memanggang handler di comptime.
 
-`config.zig` mempublikasikan `SRTP_PROFILES` dengan tag 80 bit di depan. Profile 32 bit menghemat enam byte per paket dan menukarnya dengan kekuatan autentikasi, jadi ia hanya dijawab kepada peer yang tidak menawarkan yang lain. Profile NULL sama sekali tidak ada di daftar: ia mengautentikasi tanpa mengenkripsi, dan itu bukan sesuatu yang disetujui di jalur yang baru saja diberi certificate.
+`ServerConfig.zig` mempublikasikan `SRTP_PROFILES` dengan tag 80 bit di depan. Profile 32 bit menghemat enam byte per paket dan menukarnya dengan kekuatan autentikasi, jadi ia hanya dijawab kepada peer yang tidak menawarkan yang lain. Profile NULL sama sekali tidak ada di daftar: ia mengautentikasi tanpa mengenkripsi, dan itu bukan sesuatu yang disetujui di jalur yang baru saja diberi certificate.
 
 ---
 
 ## Pengujian
+
+Unit dan edge test tinggal di setiap berkas sumber dan dijalankan dengan `zig build zix-unit_edge-test`. Berkas tier di bawah ini milik tree lama dan belum di-port, begitu juga `webrtc_native_pair`.
 
 | Tier | Berkas | Yang dicakup |
 | :- | :- | :- |
